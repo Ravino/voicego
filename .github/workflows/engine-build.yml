@@ -1,0 +1,273 @@
+# Reusable deterministic native engine bundle build.
+#
+# Called per (engine, arch) by the publish workflow and by monorepo CI.  The
+# reusable workflow is secret-free and receives only contents: read.  It does
+# not depend on workflow-level caller env; all inputs are passed explicitly.
+name: engine-build
+
+on:
+    workflow_call:
+        inputs:
+            engine:
+                description: Engine name (validated against the planner allowlist)
+                required: true
+                type: string
+            arch:
+                description: Target architecture (amd64 or arm64)
+                required: true
+                type: string
+            runner:
+                description: GitHub Actions runner label for this architecture
+                required: true
+                type: string
+            upload:
+                description: Upload the built native artifact
+                required: false
+                type: boolean
+                default: true
+            artifact_prefix:
+                description: Artifact name prefix (native or repro-native)
+                required: false
+                type: string
+                default: native
+            mode:
+                description: Build mode (publish builds deterministic native bundles; ci runs targeted engine checks)
+                required: false
+                type: string
+                default: publish
+
+permissions:
+    contents: read
+
+jobs:
+    ci:
+        name: engine ci / ${{ inputs.engine }}
+        if: inputs.mode == 'ci'
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 60
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Prepare CI scratch root
+              run: |
+                  set -euo pipefail
+                  root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+                  mkdir -p "$root"
+                  chmod 700 "$root"
+
+            - name: Validate engine CI request
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  case "${ARCH}" in amd64) ;; *) echo "engine CI supports amd64 only: ${ARCH}" >&2; exit 1 ;; esac
+                  python3 -B scripts/plugin_ci_commands.py info --engine "${ENGINE}"
+
+            - name: Restore lock-pinned input cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: build/pins/cache
+                  key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+                  restore-keys: |
+                      voicego-pins-${{ runner.os }}-
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: "1.26.12"
+                  cache: true
+
+            - name: Download Go modules for host toolchain
+              run: |
+                  set -euo pipefail
+                  go mod download
+                  go mod verify
+
+            - name: Resolve engine CI inputs
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  python3 -B scripts/plugin_ci_commands.py prepare                     --engine "${ENGINE}" --arch "${ARCH}" --cache-dir build/pins/cache
+
+            - name: Run engine tests
+              env:
+                  ENGINE: ${{ inputs.engine }}
+              run: |
+                  set -euo pipefail
+                  python3 -B scripts/plugin_ci_commands.py test --engine "${ENGINE}"
+
+            - name: Run isolated engine smoke when available
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  VOICEGO_TEST_TMP_ROOT: /tmp/vg
+                  TEST_TMP_ROOT: /tmp/vg
+              run: |
+                  set -euo pipefail
+                  python3 -B scripts/plugin_ci_commands.py smoke --engine "${ENGINE}"
+
+    build:
+        name: native bundle / ${{ inputs.engine }} / ${{ inputs.arch }}
+        if: inputs.mode != 'ci'
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 120
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Prepare CI scratch root
+              run: |
+                  set -euo pipefail
+                  root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+                  mkdir -p "$root"
+                  chmod 700 "$root"
+
+            - name: Validate build request
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  case "${ARCH}" in amd64|arm64) ;; *) echo "unsupported arch: ${ARCH}" >&2; exit 1 ;; esac
+                  case "${ENGINE}" in
+                    rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo|tremola) ;;
+                    *) echo "unsupported engine: ${ENGINE}" >&2; exit 1 ;;
+                  esac
+
+            - name: Restore lock-pinned input cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: build/pins/cache
+                  key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+                  restore-keys: |
+                      voicego-pins-${{ runner.os }}-
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: "1.26.12"
+                  cache: true
+
+            - name: Download Go modules for host toolchain
+              run: |
+                  set -euo pipefail
+                  go mod download
+                  go mod verify
+
+            - name: Prepare pinned native inputs
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
+                  mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
+                  case "${ENGINE}" in
+                    rhvoice|espeak|espeak-ng|piper-streaming)
+                      python3 -B scripts/resolve_plugin_inputs.py native \
+                        --lock plugins/upstreams.lock.json \
+                        --engine "${ENGINE}" \
+                        --out "build/native-inputs/${ENGINE}-${ARCH}" \
+                        --cache-dir build/pins/cache
+                      ;;
+                    piper)
+                      case "${ARCH}" in
+                        amd64) go_arch="x86_64" ;;
+                        arm64) go_arch="aarch64" ;;
+                        *) echo "unsupported piper arch: ${ARCH}" >&2; exit 1 ;;
+                      esac
+                      src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/${go_arch}-unknown-linux-gnu"
+                      test -d "${src}"
+                      cp -a "${src}/." "build/native-inputs/piper-${ARCH}/"
+                      for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
+                        test -s "build/native-inputs/piper-${ARCH}/${lib}"
+                      done
+                      ;;
+                    granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+                      python3 -B scripts/resolve_plugin_inputs.py engine \
+                        --lock plugins/upstreams.lock.json \
+                        --engine "${ENGINE}" \
+                        --arch "${ARCH}" \
+                        --out "build/native-inputs/${ENGINE}-${ARCH}" \
+                        --cache-dir build/pins/cache
+                      ;;
+                  esac
+
+            - name: Build native bundle twice and compare determinism
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  resolved_revision="$(python3 scripts/plugin_build_revisions.py resolve --engine "${ENGINE}" --repo .)"
+                  test -n "${resolved_revision}" || { echo "missing pinned build revision for ${ENGINE}" >&2; exit 1; }
+                  for run in run1 run2; do
+                    dir="build/native-runs/${ENGINE}-${ARCH}/${run}"
+                    out="${dir}/${ENGINE}-bundle"
+                    rm -rf "${dir}"
+                    mkdir -p "${dir}"
+                    bash scripts/build_native_bundles_container.sh \
+                      --engine "${ENGINE}" \
+                      --arch "${ARCH}" \
+                      --distro debian11 \
+                      --inputs "build/native-inputs/${ENGINE}-${ARCH}" \
+                      --out "${out}" \
+                      --go-version 1.26.12 \
+                      --revision "${resolved_revision}" \
+                      --source-date-epoch 0 \
+                      --jobs 4 \
+                      --force
+                  done
+                  python3 -B contrib/build/smoke/compare_native_builds.py \
+                    --engine "${ENGINE}" \
+                    --arch "${ARCH}" \
+                    --first "build/native-runs/${ENGINE}-${ARCH}/run1" \
+                    --second "build/native-runs/${ENGINE}-${ARCH}/run2"
+
+            - name: Collect first build artifacts
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  src="build/native-runs/${ENGINE}-${ARCH}/run1"
+                  dest="build/native-artifacts/native-${ENGINE}-${ARCH}"
+                  rm -rf "${dest}"
+                  mkdir -p "${dest}"
+                  cp -a "${src}/${ENGINE}-bundle" "${dest}/${ENGINE}-bundle"
+                  archive="$(find "${src}" -maxdepth 1 -name "${ENGINE}-*-linux-${ARCH}.tar.gz" -type f | head -n1)"
+                  test -n "${archive}"
+                  test -f "${archive}.sha256"
+                  cp -a "${archive}" "${archive}.sha256" \
+                    "${src}/${ENGINE}.host-requirements.json" \
+                    "${src}/${ENGINE}.elf-report.json" \
+                    "${src}/${ENGINE}.smoke.txt" \
+                    "${dest}/"
+
+            - name: Pack native build artifact
+              env:
+                  ENGINE: ${{ inputs.engine }}
+                  ARCH: ${{ inputs.arch }}
+              run: |
+                  set -euo pipefail
+                  rm -rf build/native-artifact-tar
+                  mkdir -p build/native-artifact-tar
+                  bash contrib/build/smoke/artifact_handoff.sh pack \
+                    build/native-artifacts "native-${ENGINE}-${ARCH}" \
+                    "build/native-artifact-tar/native-${ENGINE}-${ARCH}.tar"
+
+            - name: Upload native build artifact
+              if: inputs.upload
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ${{ inputs.artifact_prefix }}-${{ inputs.engine }}-${{ inputs.arch }}
+                  path: build/native-artifact-tar/native-${{ inputs.engine }}-${{ inputs.arch }}.tar
+                  retention-days: 14
+                  if-no-files-found: error

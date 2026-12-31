@@ -216,6 +216,16 @@ def load_workflow():
     return data
 
 
+def load_reusable(name: str) -> dict:
+    import yaml
+
+    path = REPO_ROOT / ".github" / "workflows" / name
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
+        raise AssertionError(f"reusable workflow {name} did not parse into jobs")
+    return data
+
+
 def find_step(workflow: dict, job: str, name: str) -> dict:
     for step in workflow["jobs"][job].get("steps", []):
         if step.get("name") == name:
@@ -272,7 +282,6 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "tremola").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
-    write_bytes(signed / "plugin-index-v2.json", b'{"schema_version":2,"fixture":true}\n')
     write_bytes(signed / "plugin-index-v2.json.sig", b"fixture-signature-bytes\n")
 
     engine_bundles = tuple(
@@ -546,6 +555,129 @@ def build_fixture(workspace: Path) -> dict:
         encoding="utf-8",
     )
 
+    # Build a schema-2 index referencing every fixture archive so the
+    # base-merge preflight can validate the SHA256SUMS union.
+    manifest_names = {
+        "rhvoice": "rhvoice-data-manifest.json",
+        "espeak": "espeak-data-manifest.json",
+        "espeak-ng": "espeak-ng-data-manifest.json",
+        "newfon": "newfon-rulex-data-manifest.json",
+        "granit": "granit-voice-data-manifest.json",
+        "lumen": "lumen-voice-data-manifest.json",
+        "vesper": "vesper-voice-data-manifest.json",
+        "zarya": "zarya-voice-data-manifest.json",
+        "kadet": "kadet-voice-data-manifest.json",
+        "largo": "largo-voice-data-manifest.json",
+        "tremola": "tremola-voice-data-manifest.json",
+        "piper-streaming": "piper-streaming-models-manifest.json",
+    }
+    versions_by_engine: dict[str, dict[str, list[dict]]] = {}
+    for name in engine_bundles:
+        # Engine names with hyphens (espeak-ng, piper-streaming) need prefix
+        # parsing rather than split.
+        for candidate in (
+            "espeak-ng",
+            "piper-streaming",
+            "rhvoice",
+            "espeak",
+            "newfon",
+            "piper",
+            "granit",
+            "lumen",
+            "vesper",
+            "zarya",
+            "kadet",
+            "largo",
+            "tremola",
+        ):
+            if name.startswith(candidate + "-"):
+                rest = name[len(candidate) + 1 :]
+                version, tail = rest.split("-linux-", 1)
+                arch = tail.split(".", 1)[0]
+                engine = candidate
+                break
+        info = json.loads(
+            json.dumps(
+                {
+                    "sha256": sha256_bytes((signed / name).read_bytes()),
+                    "size": (signed / name).stat().st_size,
+                }
+            )
+        )
+        versions_by_engine.setdefault(engine, {}).setdefault(version, []).append(
+            {
+                "variant": "bundled",
+                "os": "linux",
+                "arch": arch,
+                "url": "https://example.invalid/" + name,
+                "sha256": info["sha256"],
+                "size": info["size"],
+                "format": "tar.gz",
+            }
+        )
+    index_plugins: dict[str, dict] = {}
+    for engine in (
+        "rhvoice",
+        "espeak",
+        "espeak-ng",
+        "newfon",
+        "granit",
+        "lumen",
+        "vesper",
+        "zarya",
+        "kadet",
+        "largo",
+        "tremola",
+        "piper-streaming",
+        "piper",
+    ):
+        assets = []
+        mname = manifest_names.get(engine)
+        if mname and (data_stage / engine / mname).is_file():
+            doc = json.loads((data_stage / engine / mname).read_text(encoding="utf-8"))
+            for asset in doc.get("assets", []):
+                assets.append(
+                    {
+                        "id": asset["id"],
+                        "asset_version": asset["asset_version"],
+                        "artifacts": [
+                            {
+                                "variant": "data",
+                                "url": "https://example.invalid/" + asset["archive"],
+                                "sha256": asset["sha256"],
+                                "size": asset["size"],
+                            }
+                        ],
+                    }
+                )
+        index_plugins[engine] = {
+            "engine": engine,
+            "display_name": engine,
+            "description": engine,
+            "source_repo": "https://example.invalid/" + engine,
+            "publisher_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "tags": [],
+            "versions": {
+                version: {
+                    "plugin_version": version,
+                    "assets": version_assets,
+                }
+                for version, version_assets in sorted(
+                    versions_by_engine.get(engine, {}).items()
+                )
+            },
+            "assets": assets,
+        }
+    index_doc = {
+        "schema_version": 2,
+        "asset_contract_version": 1,
+        "requires_manifest_schema": 2,
+        "plugins": index_plugins,
+    }
+    write_bytes(
+        signed / "plugin-index-v2.json",
+        json.dumps(index_doc, indent=2, sort_keys=True).encode("utf-8") + b"\n",
+    )
     lines = []
     for path in sorted(signed.iterdir()):
         if path.name == "SHA256SUMS":
@@ -672,79 +804,64 @@ def test_yaml_and_shell_syntax(workflow: dict, tmp_root: Path) -> None:
     shell_dir = tmp_root / "shell-check"
     shell_dir.mkdir()
     count = 0
-    for job_name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
-            run = step.get("run")
-            if not isinstance(run, str):
-                continue
-            script_path = shell_dir / f"{count:03d}-{job_name}.sh"
-            script_path.write_text(run, encoding="utf-8")
-            proc = subprocess.run(
-                ["bash", "-n", str(script_path)],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise AssertionError(
-                    f"bash -n failed for {job_name}/{step.get('name')}: {proc.stderr}"
+    workflows = {
+        "plugin-catalog-publish.yml": workflow,
+        "engine-build.yml": load_reusable("engine-build.yml"),
+        "data-assets.yml": load_reusable("data-assets.yml"),
+    }
+    for wf_name, wf in workflows.items():
+        for job_name, job in wf["jobs"].items():
+            for step in job.get("steps", []) or []:
+                run = step.get("run")
+                if not isinstance(run, str):
+                    continue
+                script_path = shell_dir / f"{count:03d}-{wf_name}-{job_name}.sh"
+                script_path.write_text(run, encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-n", str(script_path)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
                 )
-            count += 1
+                if proc.returncode != 0:
+                    raise AssertionError(
+                        f"bash -n failed for {wf_name}/{job_name}/{step.get('name')}: {proc.stderr}"
+                    )
+                count += 1
     if count == 0:
         raise AssertionError("workflow has no run blocks checked")
-    print(f"yaml/shell: parsed {len(workflow['jobs'])} jobs; bash -n passed {count} run blocks")
+    print(f"yaml/shell: parsed {len(workflow['jobs'])} publish jobs; bash -n passed {count} run blocks")
 
 
 def test_pinned_build_revisions(workflow: dict) -> None:
+    engine_workflow = load_reusable("engine-build.yml")
     all_runs: list[tuple[str, str, str]] = []
-    for job_name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
-            run = step.get("run")
-            if isinstance(run, str):
-                all_runs.append((job_name, step.get("name", ""), run))
+    for wf in (workflow, engine_workflow, load_reusable("data-assets.yml")):
+        for job_name, job in wf["jobs"].items():
+            for step in job.get("steps", []) or []:
+                run = step.get("run")
+                if isinstance(run, str):
+                    all_runs.append((job_name, step.get("name", ""), run))
     for job_name, step_name, run in all_runs:
-        if "--revision" in run and "GITHUB_SHA" in run:
-            if re.search(r"--revision\s+[\"']?\$\{?GITHUB_SHA", run):
-                raise AssertionError(
-                    f"{job_name}/{step_name} still passes GITHUB_SHA as --revision"
-                )
-    native_step = find_step(
-        workflow, "build-native", "Build native bundle twice and compare determinism"
-    )
-    native_run = native_step["run"]
-    expected_resolve = (
-        'python3 scripts/plugin_build_revisions.py resolve '
-        '--engine "${ENGINE}" --repo .'
-    )
-    if expected_resolve not in native_run:
-        raise AssertionError("native build step does not resolve pinned revision")
-    if 'test -n "${resolved_revision}"' not in native_run:
-        raise AssertionError("native build step does not validate resolved revision")
-    if '--revision "${resolved_revision}"' not in native_run:
-        raise AssertionError("native builder is not passed the resolved revision")
-
-    catalog_steps = [
-        (job_name, step_name, run)
-        for job_name, step_name, run in all_runs
-        if "build_plugin_catalog.py" in run
-    ]
-    if len(catalog_steps) != 5:
-        raise AssertionError(
-            f"expected 5 catalog build steps, found {len(catalog_steps)}"
-        )
-    for job_name, step_name, run in catalog_steps:
-        if "--require-pinned-revisions" not in run:
+        if re.search(r"--revision\s+[\"']?\$\{?GITHUB_SHA", run):
             raise AssertionError(
-                f"{job_name}/{step_name} catalog build lacks --require-pinned-revisions"
+                f"{job_name}/{step_name} still passes GITHUB_SHA as --revision"
             )
-        if re.search(r"--revision(?=\s)", run):
-            raise AssertionError(
-                f"{job_name}/{step_name} catalog build still passes --revision"
-            )
-        if "--revision-pins" in run:
-            raise AssertionError(
-                f"{job_name}/{step_name} catalog build overrides --revision-pins"
-            )
+    native_run = find_step(
+        engine_workflow, "build", "Build native bundle twice and compare determinism"
+    )["run"]
+    for needle in (
+        'python3 scripts/plugin_build_revisions.py resolve --engine "${ENGINE}" --repo .',
+        'test -n "${resolved_revision}"',
+        '--revision "${resolved_revision}"',
+    ):
+        if needle not in native_run:
+            raise AssertionError(f"engine-build native step missing {needle!r}")
+    assemble_source = (SCRIPTS_DIR / "plugin_catalog_assemble.py").read_text(encoding="utf-8")
+    if "--require-pinned-revisions" not in assemble_source:
+        raise AssertionError("catalog assemble helper lacks --require-pinned-revisions")
+    if re.search(r"--revision(?!-pins)(?=\s)", assemble_source):
+        raise AssertionError("catalog assemble helper passes --revision")
     verify_lock_runs = [
         run
         for job_name, _step_name, run in all_runs
@@ -757,24 +874,19 @@ def test_pinned_build_revisions(workflow: dict) -> None:
         for run in verify_lock_runs
     ):
         raise AssertionError("verify-lock does not cross-check the external engine pins")
-    rows = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
-    if len(rows) != 26:
-        raise AssertionError(f"expected 26 native matrix rows, found {len(rows)}")
-    for engine in ("granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola"):
-        engine_rows = {(r["engine"], r["arch"]) for r in rows if r["engine"] == engine}
-        if engine_rows != {(engine, "amd64"), (engine, "arm64")}:
-            raise AssertionError(f"{engine} matrix rows mismatch: {engine_rows!r}")
-    prepare_run = find_step(workflow, "build-native", "Prepare pinned native inputs")["run"]
+    matrix_expr = workflow["jobs"]["build-native"]["strategy"]["matrix"]["include"]
+    if matrix_expr.strip() != "${{ fromJSON(needs.plan.outputs.build_matrix) }}":
+        raise AssertionError(f"build-native matrix is not plan-driven: {matrix_expr!r}")
+    prepare_run = find_step(engine_workflow, "build", "Prepare pinned native inputs")["run"]
     if (
         "resolve_plugin_inputs.py engine" not in prepare_run
         or "granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)" not in prepare_run
         or '--engine "${ENGINE}"' not in prepare_run
     ):
-        raise AssertionError("build-native does not resolve the external engine inputs")
+        raise AssertionError("engine-build does not resolve external engine inputs")
     print(
-        "pinned revisions: native builder resolves per-engine pin; all 10 catalog "
-        "builds require pinned revisions, never stamp GITHUB_SHA, and cross-check "
-        "the external engine lock pins"
+        "pinned revisions: reusable engine build resolves per-engine pin; catalog "
+        "assemble helper requires pinned revisions; plan-driven native matrix"
     )
 
 
@@ -784,12 +896,12 @@ def test_protected_environment_order(workflow: dict) -> None:
         raise AssertionError("sign-publish protected environment changed")
     if job.get("needs") != [
         "verify-lock",
-        "build-native",
-        "build-data-and-catalog",
+        "plan",
+        "assemble-catalog",
         "verify-reproduce",
         "smoke",
     ]:
-        raise AssertionError("sign-publish needs changed")
+        raise AssertionError(f"sign-publish needs changed: {job.get('needs')!r}")
     repro = workflow["jobs"].get("verify-reproduce")
     if repro is None:
         raise AssertionError("verify-reproduce job missing")
@@ -799,30 +911,60 @@ def test_protected_environment_order(workflow: dict) -> None:
         raise AssertionError("verify-reproduce must stay read-only")
     if repro.get("needs") != [
         "verify-lock",
-        "build-native",
-        "build-data-and-catalog",
+        "plan",
+        "assemble-catalog",
+        "reproduce-native",
+        "reproduce-data",
     ]:
-        raise AssertionError("verify-reproduce needs changed")
+        raise AssertionError(f"verify-reproduce needs changed: {repro.get('needs')!r}")
+    for matrix_job in ("reproduce-native", "reproduce-data"):
+        if workflow["jobs"][matrix_job].get("uses") not in (
+            "./.github/workflows/engine-build.yml",
+            "./.github/workflows/data-assets.yml",
+        ):
+            raise AssertionError(f"{matrix_job} does not call a reusable workflow")
     if "smoke" not in job["needs"] or "verify-reproduce" not in job["needs"]:
         raise AssertionError("publish must wait for smoke and reproduction")
     for job_name, job_def in workflow["jobs"].items():
         blob = json.dumps(job_def)
         if "secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM" in blob and job_name != "sign-publish":
             raise AssertionError(f"signing secret exposed to non-publish job {job_name}")
+    for reusable in ("engine-build.yml", "data-assets.yml"):
+        text = (REPO_ROOT / ".github" / "workflows" / reusable).read_text(encoding="utf-8")
+        if "secrets." in text or "VOICEGO_PLUGIN_SIGNING_KEY_PEM" in text:
+            raise AssertionError(f"reusable workflow {reusable} references secrets")
     names = [step.get("name") for step in job.get("steps", [])]
-    preflight = names.index("Preflight publish and verify signed inputs")
-    signing = names.index("Sign and publish verified catalog with builder --publish")
-    post = names.index("Post-verify published release")
-    if not (preflight < signing < post):
+    order = [
+        "Fetch fresh base and verify base digests",
+        "Archive previous mutable catalog trio",
+        "Upload previous mutable catalog trio",
+        "Sign schema-2 catalog with isolated temporary key",
+        "Verify signed catalog and write checksums",
+        "Preflight publish and verify signed inputs",
+        "Re-check base digests before publish",
+        "Sign and publish verified catalog with builder --publish",
+        "Post-verify published release",
+    ]
+    positions = [names.index(name) for name in order]
+    if positions != sorted(positions):
+        raise AssertionError("protected publish step order changed")
+    publish_idx = names.index("Sign and publish verified catalog with builder --publish")
+    preflight_idx = names.index("Preflight publish and verify signed inputs")
+    post_idx = names.index("Post-verify published release")
+    sign_idx = names.index("Sign schema-2 catalog with isolated temporary key")
+    if not (sign_idx < preflight_idx < publish_idx < post_idx):
         raise AssertionError("preflight/signing/post-verify order changed")
-    sign_step = job["steps"][signing]
-    secret = sign_step.get("env", {}).get("VOICEGO_PLUGIN_SIGNING_KEY_PEM")
-    if secret != "${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}":
-        raise AssertionError("signing secret wiring changed")
+    for step_idx in (sign_idx, publish_idx):
+        secret = job["steps"][step_idx].get("env", {}).get("VOICEGO_PLUGIN_SIGNING_KEY_PEM")
+        if secret != "${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}":
+            raise AssertionError("signing secret wiring changed")
+    rollback_step = job["steps"][names.index("Upload previous mutable catalog trio")]
+    if rollback_step.get("with", {}).get("retention-days") not in (30, "30"):
+        raise AssertionError("rollback trio artifact retention changed")
     python_setup = next(
         (
             step
-            for step in job["steps"][:preflight]
+            for step in job["steps"][:preflight_idx]
             if str(step.get("uses", "")).startswith("actions/setup-python@")
         ),
         None,
@@ -833,12 +975,14 @@ def test_protected_environment_order(workflow: dict) -> None:
     ):
         raise AssertionError("sign-publish verification must run on Python 3.13.5")
     print(
-        "protected env: plugin-catalog publish consumes verify-reproduce + smoke; "
-        "reproduce job has no environment or secret"
+        "protected env: plugin-catalog publish waits for smoke/reproduce; base "
+        "digests are verified before signing and again before publish; rollback "
+        "artifact archived; signing secret only in sign-publish"
     )
 
 
 SMOKE_MATRIX_KEYS = {"id", "arch", "runner", "image", "digest", "glibc", "role"}
+SMOKE_MATRIX_EXTRA_KEYS = {"engines", "canonical"}
 SMOKE_MATRIX_IDS = {
     "amd64": {
         "debian-10",
@@ -868,7 +1012,7 @@ SMOKE_MATRIX_RUNNERS = {
 }
 SMOKE_MATRIX_COUNT = sum(len(ids) for ids in SMOKE_MATRIX_IDS.values())
 FROM_JSON_EXPR = re.compile(
-    r"^\$\{\{\s*fromJson\(needs\.verify-lock\.outputs\.smoke_matrix\)\s*\}\}$"
+    r"^\$\{\{\s*fromJson\(needs\.plan\.outputs\.smoke_matrix\)\s*\}\}$"
 )
 
 
@@ -908,9 +1052,9 @@ def resolve_smoke_matrix(workflow: dict, matrix_output: str) -> list:
     ${{ fromJson(...) }}`` requires a bare rows array.  Mixing the two shapes
     leaves the matrix unexpanded, so validate the pairing explicitly.
     """
-    verify_outputs = workflow["jobs"]["verify-lock"].get("outputs", {})
-    if verify_outputs.get("smoke_matrix") != "${{ steps.smoke_lock.outputs.matrix }}":
-        raise AssertionError("verify-lock smoke_matrix output wiring changed")
+    plan_outputs = workflow["jobs"]["plan"].get("outputs", {})
+    if plan_outputs.get("smoke_matrix") != "${{ steps.plan.outputs.smoke_matrix }}":
+        raise AssertionError("plan smoke_matrix output wiring changed")
     matrix = workflow["jobs"]["smoke"].get("strategy", {}).get("matrix")
     if isinstance(matrix, str):
         if not FROM_JSON_EXPR.fullmatch(matrix.strip()):
@@ -1004,14 +1148,14 @@ def test_smoke_matrix_dynamic(workflow: dict, tmp_root: Path) -> None:
         for value in (step.get("env") or {}).values():
             if isinstance(value, str):
                 consumed.update(re.findall(r"\bmatrix\.([A-Za-z_][A-Za-z0-9_]*)", value))
-    if not consumed or not consumed <= SMOKE_MATRIX_KEYS:
+    if not consumed or not consumed <= (SMOKE_MATRIX_KEYS | SMOKE_MATRIX_EXTRA_KEYS):
         raise AssertionError(f"smoke job consumes unexpected matrix keys: {sorted(consumed)}")
 
     # Regression guard: the broken pairing (object output with matrix.include)
     # must be rejected by the resolver, not silently pass.
     broken = copy.deepcopy(workflow)
     broken["jobs"]["smoke"]["strategy"]["matrix"] = {
-        "include": "${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}"
+        "include": "${{ fromJson(needs.plan.outputs.smoke_matrix) }}"
     }
     try:
         resolve_smoke_matrix(broken, outputs["matrix"])
@@ -1047,12 +1191,20 @@ def run_shell_step(
 
 def test_smoke_arch_forwarding(workflow: dict) -> None:
     step = find_step(workflow, "smoke", "Run isolated smoke container")
-    if step.get("env", {}).get("SMOKE_ARCH") != "${{ matrix.arch }}":
+    env = step.get("env", {})
+    if env.get("SMOKE_ARCH") != "${{ matrix.arch }}":
         raise AssertionError("smoke container step does not forward matrix.arch via SMOKE_ARCH")
+    if env.get("SMOKE_ENGINES") != "${{ matrix.canonical != '' && matrix.canonical || matrix.engines }}":
+        raise AssertionError("smoke container step does not select canonical engine rows")
     run = step.get("run", "")
-    if "smoke_install_2_8.sh" not in run or '--arch "${SMOKE_ARCH}"' not in run:
-        raise AssertionError("smoke container step does not pass --arch ${SMOKE_ARCH}")
-    print("smoke arch: container step forwards --arch ${SMOKE_ARCH} to smoke_install_2_8.sh")
+    for needle in (
+        "smoke_install_2_8.sh",
+        '--arch "${SMOKE_ARCH}"',
+        '--engines "${SMOKE_ENGINES}"',
+    ):
+        if needle not in run:
+            raise AssertionError(f"smoke container step missing {needle!r}")
+    print("smoke arch: container step forwards --arch and --engines to smoke_install_2_8.sh")
 
 
 def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
@@ -1070,8 +1222,9 @@ def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
             "ru_RU-irina-medium",
         )
     }
+    data_workflow = load_reusable("data-assets.yml")
     found = 0
-    for job_name, job in workflow["jobs"].items():
+    for job_name, job in data_workflow["jobs"].items():
         steps = job.get("steps", [])
         for index, step in enumerate(steps):
             run = step.get("run", "")
@@ -1079,13 +1232,9 @@ def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
                 continue
             found += 1
             if f"--qualification-evidence {evidence_rel}" not in run:
-                raise AssertionError(
-                    f"{job_name}/{step.get('name')} does not pass {evidence_rel}"
-                )
+                raise AssertionError(f"{job_name}/{step.get('name')} misses evidence")
             if "--threads 4" not in run:
-                raise AssertionError(
-                    f"{job_name}/{step.get('name')} does not keep reference threads"
-                )
+                raise AssertionError(f"{job_name}/{step.get('name')} misses --threads 4")
             setup = None
             for previous in reversed(steps[:index]):
                 if str(previous.get("uses", "")).startswith("actions/setup-python@"):
@@ -1093,36 +1242,42 @@ def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
                     break
             if setup is None or setup.get("with", {}).get("python-version") != "3.13.5":
                 raise AssertionError(
-                    f"{job_name}/{step.get('name')} must run on Python 3.13.5 "
-                    "to match the r5 qualification reference host"
+                    f"{job_name}/{step.get('name')} must run on Python 3.13.5"
                 )
-    if found != 2:
-        raise AssertionError(
-            f"expected two piper-streaming asset build invocations, found {found}"
-        )
-    # The evidence directory is small and committed; check its required report
-    # names match the build contract without parsing large files here.
+    if found != 1:
+        raise AssertionError(f"expected one reusable piper-streaming build, found {found}")
+    if workflow["jobs"]["data-assets"].get("uses") != "./.github/workflows/data-assets.yml":
+        raise AssertionError("publish data-assets does not call the reusable workflow")
+    if workflow["jobs"]["reproduce-data"].get("uses") != "./.github/workflows/data-assets.yml":
+        raise AssertionError("reproduce-data does not reuse the same data workflow")
+    if workflow["jobs"]["reproduce-data"].get("with", {}).get("artifact_prefix") != "repro-data":
+        raise AssertionError("reproduce-data artifact prefix changed")
     names = {entry.name for entry in evidence_dir.iterdir()}
     missing = expected_reports - names
     if missing:
         raise AssertionError(f"committed r5 evidence is missing {sorted(missing)}")
     print(
-        "piper-streaming assets: both build/reproduce steps use pinned r5 "
-        "qualification evidence on Python 3.13.5 with --threads 4"
+        "piper-streaming assets: reusable data workflow builds from pinned r5 "
+        "qualification evidence on Python 3.13.5; reproduce-data reuses it"
     )
 
 
 def test_piper_streaming_ci_tests(workflow: dict) -> None:
     data_job = workflow["jobs"]["data-assets"]
+    if data_job.get("uses") != "./.github/workflows/data-assets.yml":
+        raise AssertionError("data-assets must call the reusable workflow")
     if data_job.get("permissions") != {"contents": "read"}:
         raise AssertionError("data-assets permissions changed")
-    data_names = [step.get("name") for step in data_job.get("steps", [])]
+    data_workflow = load_reusable("data-assets.yml")
+    data_names = [step.get("name") for step in data_workflow["jobs"]["build"].get("steps", [])]
     verify_name = "Verify built data assets against manifests and lock pins"
     if data_names.count(verify_name) != 1:
         raise AssertionError(
-            f"expected exactly one {verify_name!r} in data-assets, "
-            f"found {data_names.count(verify_name)}"
+            f"expected one {verify_name!r} in data-assets workflow"
         )
+    verify_run = find_step(data_workflow, "build", verify_name)["run"]
+    if "scripts/verify_data_assets.py" not in verify_run:
+        raise AssertionError("data verification is not using the shared script")
 
     gate_job = workflow["jobs"]["quality-gate"]
     if gate_job.get("permissions") != {"contents": "read"}:
@@ -1137,9 +1292,11 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     needs = piper_job.get("needs", [])
     if isinstance(needs, str):
         needs = [needs]
-    for dep in ("verify-lock", "build-native", "data-assets"):
+    for dep in ("verify-lock", "plan", "build-native", "data-assets"):
         if dep not in needs:
             raise AssertionError(f"piper-streaming-tests must need {dep}")
+    if "needs.plan.outputs.piper_tests == 'true'" not in str(piper_job.get("if", "")):
+        raise AssertionError("piper-streaming-tests is not plan-conditioned")
     steps = piper_job.get("steps", [])
     names = [step.get("name") for step in steps]
     contract_name = "Run piper-streaming contract test"
@@ -1156,7 +1313,6 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
         raise AssertionError("piper-streaming CI test step ordering changed")
     if stage_idx < modules_idx:
         raise AssertionError("real-tag staging runs before Go modules are downloaded")
-    by_name = {step.get("name"): step for step in steps if step.get("name")}
     piper_python = next(
         (
             step
@@ -1170,13 +1326,17 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
         or piper_python.get("with", {}).get("python-version") != "3.13.5"
     ):
         raise AssertionError("piper-streaming-tests must run on Python 3.13.5")
+    extract_run = find_step(workflow, "piper-streaming-tests", "Extract piper-streaming test inputs")["run"]
+    if "piper-test-inputs" not in extract_run or "plugin_catalog_base_release.py" not in extract_run:
+        raise AssertionError("piper tests do not use slim inputs with base fallback")
 
-    assemble = workflow["jobs"]["build-data-and-catalog"]
+    assemble = workflow["jobs"]["assemble-catalog"]
     assemble_needs = assemble.get("needs", [])
     if isinstance(assemble_needs, str):
         assemble_needs = [assemble_needs]
     for dep in (
         "verify-lock",
+        "plan",
         "build-native",
         "data-assets",
         "quality-gate",
@@ -1203,7 +1363,6 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
             raise AssertionError(f"contract test step missing {needle!r}")
     if "PIPER_STREAMING_SKIP_CONTRACT" in contract_run:
         raise AssertionError("contract test step must not skip the contract check")
-
     stage = steps[stage_idx]
     stage_run = stage.get("run", "")
     for needle in (
@@ -1218,7 +1377,6 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     ):
         if needle not in stage_run:
             raise AssertionError(f"real-tag staging step missing {needle!r}")
-
     real = steps[real_idx]
     real_run = real.get("run", "")
     for needle in (
@@ -1240,276 +1398,203 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
         if "secrets." in run:
             raise AssertionError("piper-streaming CI test step must not reference secrets")
     print(
-        "piper-streaming CI: data-assets and quality-gate run in parallel; "
-        "piper-streaming-tests runs contract/real tests after native + data artifacts"
+        "piper-streaming CI: reusable data workflow is read-only; piper tests "
+        "use slim inputs with base fallback and run contract/real checks"
     )
 
+
 def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
+    engine_wf = load_reusable("engine-build.yml")
+    data_wf = load_reusable("data-assets.yml")
     workspace = tmp_root / "artifact-handoff"
     workspace.mkdir()
     handoff = workspace / "contrib" / "build" / "smoke" / "artifact_handoff.sh"
     handoff.parent.mkdir(parents=True)
     shutil.copy2(REPO_ROOT / "contrib" / "build" / "smoke" / "artifact_handoff.sh", handoff)
-
-    uploads = {}
-    for job_name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
-            uses = step.get("uses")
-            if not isinstance(uses, str):
-                continue
-            if uses.startswith("actions/upload-artifact"):
-                uploads[(job_name, step.get("name"))] = step.get("with", {})
-            elif uses.startswith("actions/download-artifact"):
-                path = str(step.get("with", {}).get("path", ""))
-                if not path.startswith("build/artifact-downloads/"):
-                    raise AssertionError(
-                        f"artifact download in {job_name} does not use tar staging: {path}"
-                    )
-    for key in (
-        ("build-native", "Upload native build artifact"),
-        ("data-assets", "Upload data assets artifact"),
-        ("build-data-and-catalog", "Upload catalog staging tree"),
-        ("build-data-and-catalog", "Upload smoke staging tree"),
-        ("build-data-and-catalog", "Upload smoke tools"),
-        ("verify-reproduce", "Upload reproduced unsigned catalog"),
-    ):
-        path = str(uploads[key].get("path", ""))
-        if not path.endswith(".tar"):
-            raise AssertionError(f"artifact upload {key} is not tar-wrapped: {path}")
-
-    engine_names = (
-        "espeak",
-        "espeak-ng",
-        "rhvoice",
-        "piper",
-        "piper-streaming",
-        "newfon",
-        "granit",
-        "lumen",
-        "vesper",
-        "zarya",
-        "kadet",
-        "largo",
-        "tremola",
-    )
-    arches = ("amd64", "arm64")
-    native_names = [
-        f"native-{engine}-{arch}" for arch in arches for engine in engine_names
-    ]
-    for arch in arches:
-        for engine in engine_names:
-            bundle = (
-                workspace
-                / "build"
-                / "native-artifacts"
-                / f"native-{engine}-{arch}"
-                / f"{engine}-bundle"
-            )
-            (bundle / "bin").mkdir(parents=True)
-            (bundle / "bin" / f"{engine}-host").write_bytes(b"#!/bin/sh\nexit 0\n")
-            (bundle / "bin" / f"{engine}-host").chmod(0o755)
-            (bundle / "share").mkdir()
-            (bundle / "share" / "data.txt").write_bytes(b"data\n")
-            (bundle / "share" / "data.txt").chmod(0o644)
-
     downloads = workspace / "build" / "artifact-downloads"
-    native_pack = find_step(workflow, "build-native", "Pack native build artifact")
-    for arch in arches:
-        for engine in engine_names:
-            name = f"native-{engine}-{arch}"
-            proc = run_shell_step(
-                native_pack, workspace, extra_env={"ENGINE": engine, "ARCH": arch}
-            )
-            expect_success(proc, f"pack native {engine} {arch}")
-            src = workspace / "build" / "native-artifact-tar" / f"{name}.tar"
-            dst = downloads / "native" / f"{name}.tar"
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-            dst.chmod(0o644)
 
-    # Model actions/upload-artifact flattening every file to mode 0644.
+    for label, wf in (
+        ("publish", workflow),
+        ("engine", engine_wf),
+        ("data", data_wf),
+    ):
+        for job_name, job in wf["jobs"].items():
+            for step in job.get("steps", []) or []:
+                uses = str(step.get("uses", ""))
+                with_ = step.get("with", {})
+                if uses.startswith("actions/upload-artifact"):
+                    path = str(with_.get("path", ""))
+                    if not path.endswith(".tar"):
+                        raise AssertionError(
+                            f"{label}/{job_name}/{step.get('name')} upload is not tar-wrapped: {path}"
+                        )
+                elif uses.startswith("actions/download-artifact"):
+                    path = str(with_.get("path", ""))
+                    if not path.startswith("build/artifact-downloads/"):
+                        raise AssertionError(
+                            f"{label}/{job_name}/{step.get('name')} download path not staged: {path}"
+                        )
+
+    # Reusable native pack -> assemble extract preserves executable modes.
+    bundle = (
+        workspace
+        / "build"
+        / "native-artifacts"
+        / "native-rhvoice-amd64"
+        / "rhvoice-bundle"
+    )
+    (bundle / "bin").mkdir(parents=True)
+    binary = bundle / "bin" / "rhvoice-host"
+    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    (bundle / "share").mkdir()
+    data_file = bundle / "share" / "data.txt"
+    data_file.write_bytes(b"data\n")
+    data_file.chmod(0o644)
+    native_pack = find_step(engine_wf, "build", "Pack native build artifact")
+    expect_success(
+        run_shell_step(
+            native_pack,
+            workspace,
+            extra_env={"ENGINE": "rhvoice", "ARCH": "amd64"},
+        ),
+        "pack native artifact",
+    )
+    tar_name = "native-rhvoice-amd64.tar"
+    src = workspace / "build" / "native-artifact-tar" / tar_name
+    dst = downloads / "native" / tar_name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    dst.chmod(0o644)
+    plan = workspace / "build" / "publish-plan" / "plan.json"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(
+        json.dumps(
+            {
+                "build_matrix": [
+                    {"engine": "rhvoice", "arch": "amd64", "runner": "ubuntu-24.04"}
+                ],
+                "data_matrix": [],
+                "data_manifest_engines": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Actions artifact flattening to 0644.
     for path in (workspace / "build" / "native-artifacts").rglob("*"):
         if path.is_file():
             path.chmod(0o644)
-
     native_extract = find_step(
-        workflow, "build-data-and-catalog", "Extract native build artifacts"
+        workflow, "assemble-catalog", "Extract native build artifacts"
     )
-    expect_success(run_shell_step(native_extract, workspace), "extract native artifacts")
-    for arch in arches:
-        for engine in engine_names:
-            bundle = (
-                workspace
-                / "build"
-                / "native-artifacts"
-                / f"native-{engine}-{arch}"
-                / f"{engine}-bundle"
-            )
-            binary = bundle / "bin" / f"{engine}-host"
-            data = bundle / "share" / "data.txt"
-            if (binary.stat().st_mode & 0o777) != 0o755:
-                raise AssertionError(
-                    f"native executable mode not restored for {engine}/{arch}"
-                )
-            if (data.stat().st_mode & 0o777) != 0o644:
-                raise AssertionError(f"native data mode changed for {engine}/{arch}")
+    expect_success(run_shell_step(native_extract, workspace), "extract native artifact")
+    if (binary.stat().st_mode & 0o777) != 0o755:
+        raise AssertionError("native extraction did not restore executable mode")
+    if (data_file.stat().st_mode & 0o777) != 0o644:
+        raise AssertionError("native extraction changed data mode")
 
-    data_assets_piper = (
-        workspace / "build" / "data-assets" / "piper-streaming"
-    )
-    data_assets_piper.mkdir(parents=True)
-    data_assets_piper_archive = (
-        data_assets_piper / "piper-streaming-en_US-amy-low-1.0.0.tar.gz"
-    )
-    data_assets_piper_archive.write_bytes(b"archive\n")
-    data_assets_piper_archive.chmod(0o644)
-    pack_data_assets = find_step(workflow, "data-assets", "Pack data assets artifact")
-    expect_success(run_shell_step(pack_data_assets, workspace), "pack data assets")
-    data_assets_dst = (
-        downloads / "data-assets" / "data-assets.tar"
-    )
-    data_assets_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(
-        workspace / "build" / "artifact-tars" / "data-assets.tar",
-        data_assets_dst,
-    )
-    data_assets_dst.chmod(0o644)
-    data_assets_extract = find_step(
-        workflow, "build-data-and-catalog", "Extract data assets artifact"
-    )
-    expect_success(
-        run_shell_step(data_assets_extract, workspace), "extract data assets artifact"
-    )
-    extracted_archive = (
-        workspace
-        / "build"
-        / "data-assets"
-        / "piper-streaming"
-        / "piper-streaming-en_US-amy-low-1.0.0.tar.gz"
-    )
-    if extracted_archive.read_bytes() != b"archive\n":
-        raise AssertionError("data assets extraction changed contents")
-    if ((extracted_archive.stat().st_mode) & 0o777) != 0o644:
-        raise AssertionError("data assets extraction changed archive mode")
-
-    repro_dir = workspace / "build" / "catalog-repro-unsigned"
-    repro_dir.mkdir(parents=True)
-    (repro_dir / "plugin-index-v2.json").write_bytes(b"{}\n")
-    (repro_dir / "plugin-index-v2.json").chmod(0o644)
-
-    stage = workspace / "build" / "plugin-catalog-build"
-    for arch in arches:
-        for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
-            path = stage / rel
+    # Split contract/smoke-assets/tools pack, then smoke extraction.
+    contract = workspace / "build" / "contract-pack" / "catalog-contract"
+    contract.mkdir(parents=True)
+    (contract / "plan.json").write_text('{"build_matrix":[]}\n', encoding="utf-8")
+    smoke_stage = workspace / "build" / "smoke-pack" / "plugin-catalog-build"
+    (smoke_stage / "smoke-catalog").mkdir(parents=True)
+    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
+        (smoke_stage / "smoke-catalog" / name).write_text("{}\n", encoding="utf-8")
+    (smoke_stage / "catalog").mkdir(parents=True)
+    tools = workspace / "build" / "catalog-tools"
+    for arch in ("amd64", "arm64"):
+        cli = tools / "cli" / arch / "voicego"
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.write_bytes(b"#!/bin/sh\nexit 0\n")
+        cli.chmod(0o755)
+        (tools / "cli" / arch / "voicegod").write_bytes(b"#!/bin/sh\nexit 0\n")
+        (tools / "cli" / arch / "voicegod").chmod(0o755)
+        for tool in (
+            "ssip-probe",
+            "smoke-asset-server",
+            "smoke-elfcheck",
+            "smoke-runtime-check",
+        ):
+            path = tools / "smoke-tools" / arch / "bin" / tool
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
-    catalog = stage / "catalog" / "plugin-index-v2.json"
-    catalog.parent.mkdir(parents=True)
-    catalog.write_bytes(b"{}\n")
-    catalog.chmod(0o644)
-    tool_names = ("ssip-probe", "smoke-asset-server", "smoke-elfcheck", "smoke-runtime-check")
-    for arch in arches:
-        smoke_tools = workspace / "build" / "smoke-tools" / arch / "bin"
-        smoke_tools.mkdir(parents=True)
-        for tool in tool_names:
-            path = smoke_tools / tool
-            path.write_bytes(b"#!/bin/sh\nexit 0\n")
-            path.chmod(0o755)
-
-    build_smoke_stage = find_step(
-        workflow, "build-data-and-catalog", "Build slim smoke staging tree"
-    )
-    expect_success(
-        run_shell_step(build_smoke_stage, workspace), "build slim smoke staging tree"
-    )
-    pack_artifacts = find_step(
-        workflow, "build-data-and-catalog", "Pack catalog staging and smoke tools artifacts"
-    )
-    expect_success(run_shell_step(pack_artifacts, workspace), "pack catalog/smoke artifacts")
-    for name in ("plugin-catalog-build", "plugin-smoke-tools", "plugin-smoke-stage"):
-        dst = downloads / name / f"{name}.tar"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(workspace / "build" / "artifact-tars" / f"{name}.tar", dst)
-        dst.chmod(0o644)
-    for path in (workspace / "build" / "plugin-catalog-build").rglob("*"):
-        if path.is_file():
-            path.chmod(0o644)
-    for path in (workspace / "build" / "smoke-tools").rglob("*"):
-        if path.is_file():
-            path.chmod(0o644)
-    pack_repro = find_step(
-        workflow, "verify-reproduce", "Pack reproduced unsigned catalog artifact"
-    )
-    expect_success(
-        run_shell_step(pack_repro, workspace), "pack reproduced unsigned catalog"
-    )
-    repro_dst = downloads / "catalog-repro-unsigned" / "catalog-repro-unsigned.tar"
-    repro_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(
-        workspace / "build" / "artifact-tars" / "catalog-repro-unsigned.tar",
-        repro_dst,
-    )
-    repro_dst.chmod(0o644)
-
+    tars = workspace / "build" / "artifact-tars"
+    tars.mkdir(parents=True)
+    for src_root, member, name in (
+        (workspace / "build" / "contract-pack", "catalog-contract", "catalog-contract"),
+        (workspace / "build" / "smoke-pack", "plugin-catalog-build", "smoke-assets"),
+        (workspace / "build", "catalog-tools", "catalog-tools"),
+    ):
+        proc = subprocess.run(
+            [
+                "bash",
+                str(handoff),
+                "pack",
+                str(src_root),
+                member,
+                str(tars / f"{name}.tar"),
+            ],
+            cwd=workspace,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"pack {name} failed: {proc.stderr}")
+        dest = downloads / name / f"{name}.tar"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tars / f"{name}.tar", dest)
     smoke_extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
     expect_success(
-        run_shell_step(
-            smoke_extract,
-            workspace,
-            extra_env={"SMOKE_ARCH": "amd64"},
-            prefix="umask 077\n",
-        ),
-        "extract smoke artifacts under umask 077",
+        run_shell_step(smoke_extract, workspace, extra_env={"SMOKE_ARCH": "amd64"}),
+        "extract smoke artifacts",
     )
-    sign_extract = find_step(
-        workflow, "sign-publish", "Extract catalog staging and native artifacts"
-    )
-    for job_name in ("smoke", "sign-publish"):
-        if job_name == "sign-publish":
-            expect_success(
-                run_shell_step(sign_extract, workspace),
-                "extract sign-publish artifacts",
-            )
-    sign_extract_repro = find_step(
-        workflow, "sign-publish", "Extract reproduced unsigned catalog"
+    for rel in (
+        "build/plugin-catalog-build/cli/amd64/voicego",
+        "build/plugin-catalog-build/cli/amd64/voicegod",
+        "build/smoke-tools/amd64/bin/smoke-elfcheck",
+    ):
+        path = workspace / rel
+        if not path.is_file() or (path.stat().st_mode & 0o777) != 0o755:
+            raise AssertionError(f"smoke extraction did not preserve mode for {rel}")
+    if not (workspace / "build/plugin-catalog-build/smoke-catalog/trust-key.json").is_file():
+        raise AssertionError("smoke extraction missing trust key")
+
+    # Rollback artifact captures only the previous mutable trio.
+    base_trio = workspace / "build" / "base-trio"
+    base_trio.mkdir(parents=True)
+    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
+        (base_trio / name).write_text(f"previous {name}\n", encoding="utf-8")
+    rollback_pack = find_step(
+        workflow, "sign-publish", "Archive previous mutable catalog trio"
     )
     expect_success(
-        run_shell_step(sign_extract_repro, workspace),
-        "extract sign-publish reproduced unsigned catalog",
+        run_shell_step(
+            rollback_pack,
+            workspace,
+            extra_env={
+                "BASE_INDEX_SHA256": "0" * 64,
+                "BASE_TRIO_SHA256": "1" * 64,
+                "CATALOG_RELEASE_TAG": "plugin-catalog",
+                "CATALOG_RELEASE_REPO": "Ravino/voicego",
+            },
+        ),
+        "pack rollback trio",
     )
-    if (workspace / "build" / "catalog-repro-unsigned" / "plugin-index-v2.json").read_bytes() != b"{}\n":
-        raise AssertionError("sign-publish reproduced catalog content changed")
-    for job_name in ("smoke", "sign-publish"):
-        for arch in arches:
-            for rel in (f"cli/{arch}/voicego", f"cli/{arch}/voicegod"):
-                mode = ((stage / rel).stat().st_mode) & 0o777
-                if mode != 0o755:
-                    raise AssertionError(f"{job_name}: {rel} mode {oct(mode)} != 0o755")
-            for tool in tool_names:
-                path = workspace / "build" / "smoke-tools" / arch / "bin" / tool
-                mode = (path.stat().st_mode) & 0o777
-                if mode != 0o755:
-                    raise AssertionError(
-                        f"{job_name}: smoke-tools {arch}/{tool} mode {oct(mode)} != 0o755"
-                    )
-        if ((catalog.stat().st_mode) & 0o777) != 0o644:
-            raise AssertionError(f"{job_name}: catalog mode changed")
-        for arch in arches:
-            for engine in engine_names:
-                binary = (
-                    workspace
-                    / "build"
-                    / "native-artifacts"
-                    / f"native-{engine}-{arch}"
-                    / f"{engine}-bundle"
-                    / "bin"
-                    / f"{engine}-host"
-                )
-                if ((binary.stat().st_mode) & 0o777) != 0o755:
-                    raise AssertionError(
-                        f"{job_name}: native executable mode not restored for {engine}/{arch}"
-                    )
+    rollback_tar = workspace / "build/artifact-tars/plugin-catalog-previous.tar"
+    with tarfile.open(rollback_tar, "r") as tf:
+        names = set(tf.getnames())
+    expected_member = {
+        "plugin-catalog-previous/plugin-index-v2.json",
+        "plugin-catalog-previous/plugin-index-v2.json.sig",
+        "plugin-catalog-previous/SHA256SUMS",
+        "plugin-catalog-previous/rollback.json",
+    }
+    if not expected_member <= names:
+        raise AssertionError(f"rollback artifact members mismatch: {sorted(names)}")
 
     bad_tar = workspace / "build" / "malicious.tar"
     with tarfile.open(bad_tar, "w") as tf:
@@ -1524,7 +1609,7 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
             "unpack",
             str(bad_tar),
             str(workspace / "build" / "bad-dest"),
-            "plugin-catalog-build",
+            "catalog-contract",
         ],
         cwd=workspace,
         text=True,
@@ -1539,9 +1624,9 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
             "bash",
             str(handoff),
             "unpack",
-            str(downloads / "plugin-catalog-build" / "plugin-catalog-build.tar"),
+            str(rollback_tar),
             str(workspace / "build" / "wrong-dest"),
-            "smoke-tools",
+            "catalog-tools",
         ],
         cwd=workspace,
         text=True,
@@ -1550,8 +1635,8 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     )
     expect_failure(proc, "artifact wrong member rejected", "unexpected archive entry")
     print(
-        "artifact handoff: tar wrapping preserves exec modes through native/catalog/smoke "
-        "downloads and rejects traversal or wrong-member archives"
+        "artifact handoff: deterministic tar wrapping preserves exec modes, split "
+        "contract/smoke/tools handoff works, rollback trio archived, traversal rejected"
     )
 
 
@@ -1713,7 +1798,7 @@ def test_negative_cases(workflow: dict, tmp_root: Path) -> None:
     )
     (signed / "SHA256SUMS").write_text(text + legacy_line, encoding="ascii")
     proc = run_workflow_python(fixture, preflight_script)
-    expect_failure(proc, "legacy entry in SHA256SUMS", "SHA256SUMS references invalid file")
+    expect_failure(proc, "legacy entry in SHA256SUMS", "SHA256SUMS does not cover exactly the merged catalog asset references")
 
     # Post-verify rejects a frozen legacy asset changed between preflight and post.
     fixture = build_fixture(tmp_root / "post-tamper")
@@ -1890,191 +1975,89 @@ def write_data_asset_fixture_tree(data_root: Path) -> None:
 
 
 def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
-    workspace = tmp_root / "slim-smoke-stage"
-    workspace.mkdir()
-    stage = workspace / "build" / "plugin-catalog-build"
-    smoke_catalog = stage / "smoke-catalog"
-    smoke_catalog.mkdir(parents=True)
-    write_bytes(
-        smoke_catalog / "plugin-index-v2.json",
-        b'{"schema_version":2,"fixture":true}\n',
-    )
-    cli = stage / "cli" / "amd64" / "voicego"
-    write_bytes(cli, b"#!/bin/sh\nexit 0\n")
-    cli.chmod(0o755)
-    piper_models = stage / "smoke-assets" / "piper"
-    piper_models.mkdir(parents=True)
-    write_bytes(piper_models / "vits-piper-ru_RU-irina-medium.tar.bz2", b"irina\n")
-    write_bytes(piper_models / "vits-piper-en_US-amy-low.tar.bz2", b"amy\n")
-
-    specs = {
-        "rhvoice": (
-            "rhvoice-data-manifest.json",
-            (
-                ("rhvoice-lang-ru", "1.0.0", True),
-                ("rhvoice-voice-anna", "1.0.0", False),
-                ("rhvoice-voice-irina", "1.0.0", True),
-            ),
-        ),
-        "espeak": (
-            "espeak-data-manifest.json",
-            (("espeak-data", "1.0.1", True),),
-        ),
-        "espeak-ng": (
-            "espeak-ng-data-manifest.json",
-            (("espeak-ng-data", "1.0.0", True),),
-        ),
-        "newfon": (
-            "newfon-rulex-data-manifest.json",
-            (("newfon-rulex-data", "0.5.0", True),),
-        ),
-        "granit": (
-            "granit-voice-data-manifest.json",
-            (
-                ("granit-voice-miron16ct", "1.0.0", True),
-                ("granit-voice-miron16", "1.0.0", True),
-                ("granit-voice-miron11", "1.0.0", True),
-            ),
-        ),
-        "lumen": (
-            "lumen-voice-data-manifest.json",
-            (
-                ("lumen-voice-yar", "1.0.0", True),
-                ("lumen-voice-yar_premium", "1.0.0", False),
-                ("lumen-voice-kira", "1.0.0", False),
-                ("lumen-voice-kira_premium", "1.0.0", False),
-                ("lumen-voice-mila", "1.0.0", False),
-                ("lumen-voice-mila_premium", "1.0.0", False),
-            ),
-        ),
-        "vesper": (
-            "vesper-voice-data-manifest.json",
-            (
-                ("vesper-voice-mark", "1.0.0", True),
-                ("vesper-voice-taya", "1.0.0", True),
-            ),
-        ),
-        "zarya": (
-            "zarya-voice-data-manifest.json",
-            (
-                ("zarya-voice-sonya", "1.0.0", True),
-            ),
-        ),
-        "kadet": (
-            "kadet-voice-data-manifest.json",
-            (
-                ("kadet-voice-egor", "1.0.0", True),
-            ),
-        ),
-        "largo": (
-            "largo-voice-data-manifest.json",
-            (
-                ("largo-voice-lina", "1.0.0", True),
-                ("largo-voice-dan", "1.0.0", True),
-            ),
-        ),
-        "tremola": (
-            "tremola-voice-data-manifest.json",
-            (
-                ("tremola-voice-full", "1.0.0", True),
-            ),
-        ),
-        "piper-streaming": (
-            "piper-streaming-models-manifest.json",
-            (
-                ("piper-streaming-ru_RU-irina-medium", "1.0.0", True),
-                ("piper-streaming-de_DE-thorsten-medium", "1.0.0", False),
-            ),
-        ),
+    assemble = workflow["jobs"]["assemble-catalog"]
+    smoke = workflow["jobs"]["smoke"]
+    sign = workflow["jobs"]["sign-publish"]
+    uploads = {
+        step.get("with", {}).get("name")
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", []) or []
+        if str(step.get("uses", "")).startswith("actions/upload-artifact")
     }
-    catalog = stage / "catalog"
-    catalog.mkdir(parents=True)
-    write_bytes(catalog / "unreferenced-data.tar.gz", b"unused\n")
-    expected: set[str] = set()
-    for engine, (manifest_name, assets) in specs.items():
-        engine_dir = stage / "data-assets" / engine
-        engine_dir.mkdir(parents=True)
-        entries = []
-        for asset_id, version, selected in assets:
-            archive = f"{asset_id}-{version}.tar.gz"
-            payload = f"fixture {engine} {asset_id}\n".encode("ascii")
-            write_bytes(engine_dir / archive, payload)
-            write_bytes(engine_dir / (archive + ".sha256"), b"fixture\n")
-            write_bytes(catalog / archive, payload)
-            write_bytes(catalog / (archive + ".sha256"), b"fixture\n")
-            entries.append({"id": asset_id, "archive": archive})
-            if selected:
-                expected.update((archive, archive + ".sha256"))
-        (engine_dir / manifest_name).write_text(
-            json.dumps({"schema_version": 1, "assets": entries}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-    step = find_step(
-        workflow, "build-data-and-catalog", "Build slim smoke staging tree"
+    for required in (
+        "publish-plan",
+        "catalog-contract",
+        "smoke-assets",
+        "catalog-tools",
+        "plugin-catalog-previous",
+    ):
+        if required not in uploads:
+            raise AssertionError(f"missing required catalog artifact {required!r}")
+    for removed in (
+        "plugin-catalog-build",
+        "plugin-smoke-stage",
+        "plugin-smoke-tools",
+        "plugin-catalog-signed",
+    ):
+        if removed in uploads:
+            raise AssertionError(f"legacy heavy artifact still uploaded: {removed!r}")
+    assemble_runs = "\n".join(
+        step.get("run", "") for step in assemble.get("steps", []) if step.get("run")
     )
-    expect_success(
-        run_shell_step(step, workspace), "build slim smoke staging tree with assets"
-    )
-    slim = workspace / "build" / "smoke-pack" / "plugin-catalog-build"
-    actual = {
-        str(path.relative_to(slim / "catalog"))
-        for path in (slim / "catalog").rglob("*")
-        if path.is_file()
-    }
-    if actual != expected:
-        raise AssertionError(
-            f"slim catalog selection mismatch: extra={sorted(actual - expected)}, "
-            f"missing={sorted(expected - actual)}"
-        )
-    slim_piper = sorted(
-        path.name for path in (slim / "smoke-assets" / "piper").iterdir()
-    )
-    if slim_piper != ["vits-piper-ru_RU-irina-medium.tar.bz2"]:
-        raise AssertionError(f"slim piper models unexpected: {slim_piper}")
-    for rel in expected:
-        mode = ((slim / "catalog" / rel).stat().st_mode) & 0o777
-        if mode != 0o644:
-            raise AssertionError(f"slim catalog {rel} mode {oct(mode)} != 0o644")
-    if not (slim / "smoke-catalog" / "plugin-index-v2.json").is_file():
-        raise AssertionError("slim stage missing smoke catalog index")
-    if ((slim / "cli" / "amd64" / "voicego").stat().st_mode & 0o777) != 0o755:
-        raise AssertionError("slim stage changed CLI executable mode")
-
-    (stage / "data-assets" / "espeak" / "espeak-data-1.0.1.tar.gz").unlink()
-    (catalog / "espeak-data-1.0.1.tar.gz").unlink()
-    expect_failure(
-        run_shell_step(step, workspace),
-        "missing selected smoke archive",
-        "missing data archive espeak-data-1.0.1.tar.gz",
-    )
+    for needle in (
+        "plugin_catalog_base_release.py smoke-download-names",
+        "plugin_catalog_assemble.py build-catalog",
+        "--mode assemble",
+        "plugin_catalog_verify.py verify-catalog",
+        "rewrite_smoke_catalog.py",
+        "--catalog-url-base",
+        "--base-key-id",
+        "plugin_catalog_smoke_stage.py prepare",
+        "smoke-manifest.json",
+    ):
+        if needle not in assemble_runs:
+            raise AssertionError(f"assemble-catalog missing {needle!r}")
+    smoke_downloads = [
+        step.get("with", {}).get("name")
+        for step in smoke.get("steps", []) or []
+        if str(step.get("uses", "")).startswith("actions/download-artifact")
+    ]
+    if smoke_downloads != ["catalog-contract", "smoke-assets", "catalog-tools"]:
+        raise AssertionError(f"smoke downloads changed: {smoke_downloads!r}")
+    sign_downloads = [
+        step.get("with", {}).get("name") or step.get("with", {}).get("pattern")
+        for step in sign.get("steps", []) or []
+        if str(step.get("uses", "")).startswith("actions/download-artifact")
+    ]
+    if sign_downloads != ["catalog-contract", "catalog-tools", "native-*", "data-*"]:
+        raise AssertionError(f"sign downloads changed: {sign_downloads!r}")
+    # Split artifacts: contract/tools do not carry engine archives, smoke assets
+    # do not carry CLI binaries, and sign never downloads the full build stage.
+    for step in sign.get("steps", []) or []:
+        if str(step.get("uses", "")).startswith("actions/download-artifact"):
+            name = step.get("with", {}).get("name")
+            if name in ("plugin-catalog-build", "catalog-repro-unsigned"):
+                raise AssertionError(f"sign-publish still downloads heavy {name!r}")
+    triggers = workflow.get(True) or workflow.get("on") or {}
+    dispatch = triggers.get("workflow_dispatch", {})
+    for key in ("targets", "arches", "mode"):
+        if key not in dispatch.get("inputs", {}):
+            raise AssertionError(f"workflow_dispatch missing input {key!r}")
+    if "push" not in triggers:
+        raise AssertionError("workflow missing push trigger for pin/metadata changes")
     print(
-        "slim smoke stage: selected assets/sidecar copy, unused piper and catalog "
-        "entries excluded, and missing required assets fail closed"
+        "targeted artifacts: small catalog-contract + tools + smoke-assets, "
+        "rollback trio artifact, plan-driven matrices, no heavy stage handoff"
     )
 
 
 def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None:
-    built_script = extract_heredoc(
-        find_step(
-            workflow,
-            "data-assets",
-            "Verify built data assets against manifests and lock pins",
-        )["run"]
-    )
-    reproduce_script = extract_heredoc(
-        find_step(
-            workflow,
-            "verify-reproduce",
-            "Verify staged and reproduced data assets match",
-        )["run"]
-    )
+    script = SCRIPTS_DIR / "verify_data_assets.py"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 
-    def run(workspace: Path, script: str) -> subprocess.CompletedProcess:
+    def run(workspace: Path) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, "-B", "-"],
-            input=script,
+            [sys.executable, "-B", str(script)],
             cwd=workspace,
             env=env,
             text=True,
@@ -2091,30 +2074,24 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
         )
         return workspace
 
-    # Valid sidecars pass the data-dir verification and reach the lock check.
     workspace = make_built_workspace("valid")
-    proc = run(workspace, built_script)
+    proc = run(workspace)
     expect_failure(proc, "built data assets with sidecars", "lock does not declare built")
 
-    # Missing piper-streaming sidecar is rejected by the strict dir listing.
     workspace = make_built_workspace("missing-sidecar")
     piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
     next(iter(sorted(piper_dir.glob("*.tar.gz.sha256")))).unlink()
-    proc = run(workspace, built_script)
+    proc = run(workspace)
     expect_failure(proc, "missing sidecar", "piper-streaming data sidecar")
 
-    # Sidecar with a digest that does not match the archive is rejected.
     workspace = make_built_workspace("bad-sidecar")
     piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
     sidecar = next(iter(sorted(piper_dir.glob("*.tar.gz.sha256"))))
     archive = sidecar.with_name(sidecar.name[:-7])
-    sidecar.write_text(
-        f"{'0' * 64}  {archive.name}\n", encoding="ascii"
-    )
-    proc = run(workspace, built_script)
+    sidecar.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
+    proc = run(workspace)
     expect_failure(proc, "mismatched sidecar", "does not match archive")
 
-    # Sidecars are only expected for piper-streaming in build/data-assets.
     workspace = make_built_workspace("unexpected-sidecar")
     espeak_dir = workspace / "build" / "data-assets" / "espeak"
     archive = espeak_dir / "espeak-data-1.0.0.tar.gz"
@@ -2123,27 +2100,69 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
         espeak_dir / (archive.name + ".sha256"),
         f"{digest}  {archive.name}\n".encode("ascii"),
     )
-    proc = run(workspace, built_script)
+    proc = run(workspace)
     expect_failure(proc, "unexpected espeak sidecar", "data dir contents")
 
-    # The staged/reproduced comparison accepts matching sidecars on both sides.
-    workspace = tmp_root / "data-assets" / "reproduce-valid"
-    write_data_asset_fixture_tree(workspace / "build" / "plugin-catalog-build" / "data-assets")
-    write_data_asset_fixture_tree(workspace / "build" / "data-assets")
-    (workspace / "plugins").mkdir(parents=True, exist_ok=True)
-    (workspace / "plugins" / "upstreams.lock.json").write_text(
-        json.dumps({"entries": []}) + "\n", encoding="utf-8"
+    # Selected-engine mode ignores unselected lock output declarations.
+    workspace = make_built_workspace("selected-engine")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(script), "--engines", "espeak"],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
     )
-    proc = run(workspace, reproduce_script)
-    expect_failure(proc, "reproduced data assets with sidecars", "lock does not declare built")
+    expect_failure(proc, "selected engine lock check", "espeak-data")
+    if "lock does not declare built" not in proc.stderr:
+        raise AssertionError(f"selected-engine verification did not reach lock check: {proc.stderr}")
 
-    # Tampering with a reproduced sidecar is rejected.
-    repro_piper = workspace / "build" / "data-assets" / "piper-streaming"
-    sidecar = next(iter(sorted(repro_piper.glob("*.tar.gz.sha256"))))
-    archive = sidecar.with_name(sidecar.name[:-7])
-    sidecar.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
-    proc = run(workspace, reproduce_script)
-    expect_failure(proc, "reproduced mismatched sidecar", "does not match archive")
+    # Reproduce comparison helper verifies byte-identical artifacts and fails closed.
+    plan = tmp_root / "reproduce" / "plan.json"
+    plan.parent.mkdir(parents=True)
+    plan.write_text(
+        json.dumps(
+            {
+                "build_matrix": [
+                    {"engine": "rhvoice", "arch": "amd64", "runner": "ubuntu-24.04"}
+                ],
+                "data_matrix": [{"target": "core", "engines": "espeak", "runner": "ubuntu-24.04"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    original_native = tmp_root / "reproduce" / "orig-native"
+    repro_native = tmp_root / "reproduce" / "repro-native"
+    original_data = tmp_root / "reproduce" / "orig-data"
+    repro_data = tmp_root / "reproduce" / "repro-data"
+    for folder in (original_native, repro_native, original_data, repro_data):
+        folder.mkdir()
+    write_bytes(original_native / "native-rhvoice-amd64.tar", b"native\n")
+    write_bytes(repro_native / "native-rhvoice-amd64.tar", b"native\n")
+    write_bytes(original_data / "data-core.tar", b"data\n")
+    write_bytes(repro_data / "data-core.tar", b"data\n")
+    cmd = [
+        sys.executable,
+        "-B",
+        str(SCRIPTS_DIR / "plugin_catalog_reproduce.py"),
+        "compare-artifacts",
+        "--plan",
+        str(plan),
+        "--original-native",
+        str(original_native),
+        "--repro-native",
+        str(repro_native),
+        "--original-data",
+        str(original_data),
+        "--repro-data",
+        str(repro_data),
+    ]
+    proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
+    expect_success(proc, "artifact reproduction comparison", '"artifacts": 2')
+    (repro_data / "data-core.tar").write_bytes(b"drift\n")
+    proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
+    expect_failure(proc, "artifact reproduction drift", "reproduced data artifact differs")
 
     # verify_stage accepts the piper-streaming sidecar and rejects its absence.
     if str(REPO_ROOT / "contrib" / "build" / "smoke") not in sys.path:
@@ -2162,8 +2181,8 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     else:
         raise AssertionError("verify_stage accepted a directory without piper sidecar")
     print(
-        "data asset sidecars: verified presence, digest match, strict dir listing "
-        "and verify_stage acceptance"
+        "data asset sidecars: verified presence, digest match, strict dir listing, "
+        "selected-engine filtering, reproduction comparison and verify_stage acceptance"
     )
 
 

@@ -1,33 +1,47 @@
-# voicego plugin catalog publish — GitHub Actions (ADR-0019 Phase 4 / 2.8).
+# voicego plugin catalog publish — GitHub Actions (ADR-0023).
 #
-# Only workflow_dispatch on the canonical repository, default branch or a tag.
-# Secret-free chain: verify-lock -> build-native (Debian 11 builder matrix,
-# deterministic double build), with data-assets (pinned resolver data inputs
-# built inside the digest-pinned Debian 11 builder image with exact package
-# pins, host-requirements sidecars; piper-streaming model assets are split from
-# pinned upstream archives and bound to the committed r5 reference-host
-# qualification evidence, no live timing on CI runners), quality-gate (make
-# gate), and piper-streaming-tests running in parallel. build-data-and-catalog
-# then assembles the unsigned schema-2 catalog and static smoke CLI/daemon from
-# those verified artifacts. verify-reproduce independently rebuilds the catalog
-# without secrets in parallel with smoke (digest-pinned Debian/Ubuntu/Mint/Arch
-# containers with --network none and no host audio/session). Any smoke or
-# reproduction failure blocks publish. The protected `plugin-catalog`
-# environment then runs sign-publish: it verifies hashes and the staged
-# contract, compares the reproduced unsigned catalog byte-for-byte, signs with
-# a 0600 temporary key shredded by trap, verifies with the built CLI, uploads
-# immutable versioned assets without clobber, and re-verifies published digests
-# and the frozen schema-1 fingerprint. Configure environment secret
-# VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables VOICEGO_PLUGIN_TRUST_KEY_ID /
-# VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch. Human ordering for a release:
-# publish the voicego 2.8.1+ core release first (the refreshed catalog gates
-# newfon 0.6.0, kadet 1.0.0, tremola 1.0.0 and espeak-ng 1.0.0 on min_voicego 2.8.1; 2.8.0
-# hosts keep the previously published catalog), then dispatch this workflow,
-# wait for green sign-publish and verify the served v2 catalog.
+# Targeted, base-index-merged schema-2 catalog publish on the canonical
+# repository default branch.  plan verifies the published signed base and
+# emits build/data/smoke matrices; reusable secret-free workflows build only
+# changed targets in parallel; assemble merges untouched entries verbatim from
+# the verified base index into an unsigned contract; filtered smoke and
+# selected reproduction run in parallel; the protected `plugin-catalog`
+# environment runs sign-publish, which re-checks the base digests, signs only
+# new targets, uploads immutable assets without clobber, replaces the mutable
+# trio last and archives the previous trio for rollback.
 name: plugin-catalog-publish
 
 on:
   workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets: auto, all, or comma list of engine:<name>, data:<target>, models:piper"
+        required: false
+        default: auto
+        type: string
+      arches:
+        description: "Target arches: all, amd64, arm64, or comma list"
+        required: false
+        default: all
+        type: string
+      mode:
+        description: "publish or plan-only"
+        required: false
+        default: publish
+        type: choice
+        options:
+          - publish
+          - plan-only
+  push:
+    branches:
+      - main
+    paths:
+      - plugins/upstreams.lock.json
+      - plugins/build-revisions.json
+      - cmd/voicego-engine-*/engine.go
+      - cmd/voicego-engine-*/version.go
+      - scripts/plugin_catalog_metadata.py
+      - scripts/build_*_voice_assets.py
 
 permissions:
   contents: read
@@ -53,8 +67,7 @@ jobs:
     name: lock pins / smoke image matrix
     if: >-
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -318,201 +331,50 @@ jobs:
           )
           PY
 
-  build-native:
-    name: native bundle / ${{ matrix.engine }}
+  plan:
+    name: plan / verify base / targets
     needs: verify-lock
     if: >-
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {engine: rhvoice, arch: amd64, runner: ubuntu-24.04}
-          - {engine: espeak, arch: amd64, runner: ubuntu-24.04}
-          - {engine: espeak-ng, arch: amd64, runner: ubuntu-24.04}
-          - {engine: piper, arch: amd64, runner: ubuntu-24.04}
-          - {engine: piper-streaming, arch: amd64, runner: ubuntu-24.04}
-          - {engine: newfon, arch: amd64, runner: ubuntu-24.04}
-          - {engine: granit, arch: amd64, runner: ubuntu-24.04}
-          - {engine: lumen, arch: amd64, runner: ubuntu-24.04}
-          - {engine: vesper, arch: amd64, runner: ubuntu-24.04}
-          - {engine: zarya, arch: amd64, runner: ubuntu-24.04}
-          - {engine: kadet, arch: amd64, runner: ubuntu-24.04}
-          - {engine: largo, arch: amd64, runner: ubuntu-24.04}
-          - {engine: tremola, arch: amd64, runner: ubuntu-24.04}
-          - {engine: rhvoice, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: espeak, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: espeak-ng, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: piper, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: piper-streaming, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: newfon, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: granit, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: lumen, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: vesper, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: zarya, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: kadet, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: largo, arch: arm64, runner: ubuntu-24.04-arm}
-          - {engine: tremola, arch: arm64, runner: ubuntu-24.04-arm}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Prepare CI scratch root
-        run: |
-          set -euo pipefail
-          root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
-          mkdir -p "$root"
-          chmod 700 "$root"
-
-      - name: Restore lock-pinned input cache
-        uses: actions/cache/restore@v4
-        with:
-          path: build/pins/cache
-          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.12"
-          cache: true
-
-      - name: Download Go modules for host toolchain
-        run: |
-          set -euo pipefail
-          go mod download
-          go mod verify
-
-      - name: Prepare pinned native inputs
-        env:
-          ENGINE: ${{ matrix.engine }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
-          mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
-          case "${ENGINE}" in
-            rhvoice|espeak|espeak-ng|piper-streaming)
-              python3 -B scripts/resolve_plugin_inputs.py native \
-                --lock plugins/upstreams.lock.json \
-                --engine "${ENGINE}" \
-                --out "build/native-inputs/${ENGINE}-${ARCH}" \
-                --cache-dir build/pins/cache
-              ;;
-            piper)
-              case "${ARCH}" in
-                amd64) go_arch="x86_64" ;;
-                arm64) go_arch="aarch64" ;;
-                *) echo "unsupported piper arch: ${ARCH}" >&2; exit 1 ;;
-              esac
-              src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/${go_arch}-unknown-linux-gnu"
-              test -d "${src}"
-              cp -a "${src}/." "build/native-inputs/piper-${ARCH}/"
-              for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
-                test -s "build/native-inputs/piper-${ARCH}/${lib}"
-              done
-              ;;
-            granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
-              python3 -B scripts/resolve_plugin_inputs.py engine \
-                --lock plugins/upstreams.lock.json \
-                --engine "${ENGINE}" \
-                --arch "${ARCH}" \
-                --out "build/native-inputs/${ENGINE}-${ARCH}" \
-                --cache-dir build/pins/cache
-              ;;
-          esac
-
-      - name: Build native bundle twice and compare determinism
-        env:
-          ENGINE: ${{ matrix.engine }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          resolved_revision="$(python3 scripts/plugin_build_revisions.py resolve --engine "${ENGINE}" --repo .)"
-          test -n "${resolved_revision}" || { echo "missing pinned build revision for ${ENGINE}" >&2; exit 1; }
-          for run in run1 run2; do
-            dir="build/native-runs/${ENGINE}-${ARCH}/${run}"
-            out="${dir}/${ENGINE}-bundle"
-            rm -rf "${dir}"
-            mkdir -p "${dir}"
-            bash scripts/build_native_bundles_container.sh \
-              --engine "${ENGINE}" \
-              --arch "${ARCH}" \
-              --distro debian11 \
-              --inputs "build/native-inputs/${ENGINE}-${ARCH}" \
-              --out "${out}" \
-              --go-version 1.26.12 \
-              --revision "${resolved_revision}" \
-              --source-date-epoch 0 \
-              --jobs 4 \
-              --force
-          done
-          python3 -B contrib/build/smoke/compare_native_builds.py \
-            --engine "${ENGINE}" \
-            --arch "${ARCH}" \
-            --first "build/native-runs/${ENGINE}-${ARCH}/run1" \
-            --second "build/native-runs/${ENGINE}-${ARCH}/run2"
-
-      - name: Collect first build artifacts
-        env:
-          ENGINE: ${{ matrix.engine }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          src="build/native-runs/${ENGINE}-${ARCH}/run1"
-          dest="build/native-artifacts/native-${ENGINE}-${ARCH}"
-          rm -rf "${dest}"
-          mkdir -p "${dest}"
-          cp -a "${src}/${ENGINE}-bundle" "${dest}/${ENGINE}-bundle"
-          archive="$(find "${src}" -maxdepth 1 -name "${ENGINE}-*-linux-${ARCH}.tar.gz" -type f | head -n1)"
-          test -n "${archive}"
-          test -f "${archive}.sha256"
-          cp -a "${archive}" "${archive}.sha256" \
-            "${src}/${ENGINE}.host-requirements.json" \
-            "${src}/${ENGINE}.elf-report.json" \
-            "${src}/${ENGINE}.smoke.txt" \
-            "${dest}/"
-
-      - name: Pack native build artifact
-        env:
-          ENGINE: ${{ matrix.engine }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          rm -rf build/native-artifact-tar
-          mkdir -p build/native-artifact-tar
-          bash contrib/build/smoke/artifact_handoff.sh pack \
-            build/native-artifacts "native-${ENGINE}-${ARCH}" \
-            "build/native-artifact-tar/native-${ENGINE}-${ARCH}.tar"
-
-      - name: Upload native build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-${{ matrix.engine }}-${{ matrix.arch }}
-          path: build/native-artifact-tar/native-${{ matrix.engine }}-${{ matrix.arch }}.tar
-          retention-days: 14
-          if-no-files-found: error
-
-  data-assets:
-    name: data assets / piper-streaming
-    needs: verify-lock
-    if: >-
-      github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      arches: ${{ steps.plan.outputs.arches }}
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+      has_native: ${{ steps.plan.outputs.has_native }}
+      has_data: ${{ steps.plan.outputs.has_data }}
+      core_gate: ${{ steps.plan.outputs.core_gate }}
+      negative_smoke: ${{ steps.plan.outputs.negative_smoke }}
+      build_matrix: ${{ steps.plan.outputs.build_matrix }}
+      data_matrix: ${{ steps.plan.outputs.data_matrix }}
+      smoke_matrix: ${{ steps.plan.outputs.smoke_matrix }}
+      smoke_engines: ${{ steps.plan.outputs.smoke_engines }}
+      smoke_catalog_engines: ${{ steps.plan.outputs.smoke_catalog_engines }}
+      canonical_engine: ${{ steps.plan.outputs.canonical_engine }}
+      native_engines: ${{ steps.plan.outputs.native_engines }}
+      assemble_engines: ${{ steps.plan.outputs.assemble_engines }}
+      data_targets: ${{ steps.plan.outputs.data_targets }}
+      piper_native_built: ${{ steps.plan.outputs.piper_native_built }}
+      piper_data_built: ${{ steps.plan.outputs.piper_data_built }}
+      piper_tests: ${{ steps.plan.outputs.piper_tests }}
+      base_index_sha256: ${{ steps.plan.outputs.base_index_sha256 }}
+      base_trio_sha256: ${{ steps.plan.outputs.base_trio_sha256 }}
+      assemble_data_only_engines: ${{ steps.plan.outputs.assemble_data_only_engines }}
+      data_manifest_engines: ${{ steps.plan.outputs.data_manifest_engines }}
+      refresh_engines: ${{ steps.plan.outputs.refresh_engines }}
+      reproduce_native_json: ${{ steps.plan.outputs.reproduce_native_json }}
+      reproduce_data: ${{ steps.plan.outputs.reproduce_data }}
+      reuse_targets_json: ${{ steps.plan.outputs.reuse_targets_json }}
+      explanation: ${{ steps.plan.outputs.explanation }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Prepare CI scratch root
         run: |
@@ -521,637 +383,153 @@ jobs:
           mkdir -p "$root"
           chmod 700 "$root"
 
-      - name: Cache lock-pinned input archives
-        uses: actions/cache@v4
-        with:
-          path: build/pins/cache
-          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
-      - name: Cache lock-pinned piper model archives
-        uses: actions/cache@v4
-        with:
-          path: build/piper-streaming-work/upstream
-          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
-      - name: Validate pinned upstream lock
+      - name: Fetch signed base catalog and release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/plugin_upstreams.py validate \
-            --lock plugins/upstreams.lock.json \
-            --require-pinned
-
-      - name: Resolve and download pinned upstream data inputs
-        run: |
-          set -euo pipefail
-          rm -rf build/data-inputs
-          mkdir -p build/data-inputs
-          for engine in rhvoice espeak espeak-ng newfon; do
-            python3 -B scripts/resolve_plugin_inputs.py data \
-              --lock plugins/upstreams.lock.json \
-              --engine "${engine}" \
-              --out "build/data-inputs/${engine}" \
-              --cache-dir build/pins/cache \
-              --metadata-out "build/data-inputs/${engine}.resolution.json"
+          rm -rf build/base-trio build/base-fetch build/publish-plan
+          mkdir -p build/base-trio build/base-fetch build/publish-plan/base-trio
+          python3 -B scripts/plugin_catalog_base_release.py fetch-assets \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --tag "${CATALOG_RELEASE_TAG}" \
+            --out build/base-fetch/assets.json
+          gh release download "${CATALOG_RELEASE_TAG}" \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --pattern plugin-index-v2.json \
+            --pattern plugin-index-v2.json.sig \
+            --pattern SHA256SUMS \
+            --dir build/base-trio
+          for name in plugin-index-v2.json plugin-index-v2.json.sig SHA256SUMS; do
+            test -f "build/base-trio/${name}"
+            cp -a "build/base-trio/${name}" "build/publish-plan/base-trio/${name}"
           done
-          python3 -B contrib/build/smoke/write_selection_env.py \
-            --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
-            --metadata espeak=build/data-inputs/espeak.resolution.json \
-            --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
-            --metadata newfon=build/data-inputs/newfon.resolution.json \
-            --out build/data-inputs/selection.env
+          cp -a build/base-fetch/assets.json build/publish-plan/base-assets.json
 
-      - name: Build deterministic data assets in the pinned builder image
+      - name: Plan targeted publish
+        id: plan
+        env:
+          PLAN_TARGETS: ${{ inputs.targets || 'auto' }}
+          PLAN_ARCHES: ${{ inputs.arches || 'all' }}
+          PLAN_MODE: ${{ inputs.mode || 'publish' }}
+          EVENT_BEFORE: ${{ github.event.before || '' }}
         run: |
           set -euo pipefail
-          bash contrib/build/smoke/build_data_assets_container.sh \
-            --inputs build/data-inputs \
-            --selection-env build/data-inputs/selection.env \
-            --out build/data-assets \
-            --force \
-            --jobs 4
-
-      - name: Build granit voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_granit_voice_assets.py build-catalog \
+          python3 -B scripts/plugin_catalog_plan.py plan \
+            --repo . \
             --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/granit
+            --revisions plugins/build-revisions.json \
+            --base-dir build/publish-plan/base-trio \
+            --assets-json build/publish-plan/base-assets.json \
+            --trust-key-b64 "${CATALOG_PUBLIC_KEY_B64}" \
+            --trust-key-id "${CATALOG_KEY_ID}" \
+            --targets "${PLAN_TARGETS}" \
+            --arches "${PLAN_ARCHES}" \
+            --mode "${PLAN_MODE}" \
+            --out build/publish-plan/plan.json \
+            --github-output "${GITHUB_OUTPUT}" \
+            --smoke-lock contrib/build/smoke-images.lock \
+            --event-name "${GITHUB_EVENT_NAME}" \
+            --base-sha "${EVENT_BEFORE}" \
+            --head-sha "${GITHUB_SHA}"
 
-      - name: Build lumen voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_engine_voice_assets.py build-catalog \
-            --engine lumen \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/lumen
-
-      - name: Build vesper voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_engine_voice_assets.py build-catalog \
-            --engine vesper \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/vesper
-
-      - name: Build zarya voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_zarya_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/zarya
-
-      - name: Build kadet voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_kadet_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/kadet
-
-      - name: Build largo voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_largo_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/largo
-
-      - name: Build tremola voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_tremola_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/tremola
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13.5"
-          cache: 'pip'
-          cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
-
-      - name: Install piper-streaming split prerequisites
-        run: |
-          set -euo pipefail
-          python3 --version
-          python3 -m pip install --disable-pip-version-check --no-input \
-            -r contrib/build/smoke/requirements-piper-streaming.txt
-
-      - name: Build deterministic piper-streaming assets from recorded qualification evidence
-        run: |
-          set -euo pipefail
-          bash contrib/build/smoke/build_piper_streaming_assets.sh \
-            --lock plugins/upstreams.lock.json \
-            --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
-            --out build/data-assets/piper-streaming \
-            --work-dir build/piper-streaming-work \
-            --version 1.0.0 \
-            --threads 4
-
-      - name: Verify built data assets against manifests and lock pins
+      - name: Summarize plan
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
           import json
-          import posixpath
-          import re
-          import stat
-          import sys
-          import urllib.parse
+          import os
           from pathlib import Path
-
-          DATA_ROOT = Path("build/data-assets")
-          LOCK = Path("plugins/upstreams.lock.json")
-          SPECS = {
-              "rhvoice": {
-                  "recipe": "rhvoice-data-build-v1",
-                  "manifest": "rhvoice-data-manifest.json",
-                  "required": "rhvoice-lang-ru",
-                  "pattern": re.compile(
-                      r"^(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)$"
-                  ),
-                  "output_re": re.compile(
-                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
-                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": True,
-              },
-              "espeak": {
-                  "recipe": "espeak-classic-data-build-v1",
-                  "manifest": "espeak-data-manifest.json",
-                  "required": "espeak-data",
-                  "pattern": re.compile(r"^espeak-data$"),
-                  "output_re": re.compile(
-                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "espeak-ng": {
-                  "recipe": "espeak-ng-data-build-v1",
-                  "manifest": "espeak-ng-data-manifest.json",
-                  "required": "espeak-ng-data",
-                  "pattern": re.compile(r"^espeak-ng-data$"),
-                  "output_re": re.compile(
-                      r"^espeak-ng-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "newfon": {
-                  "recipe": "newfon-rulex-data-build-v1",
-                  "manifest": "newfon-rulex-data-manifest.json",
-                  "required": "newfon-rulex-data",
-                  "pattern": re.compile(r"^newfon-rulex-data$"),
-                  "output_re": re.compile(
-                      r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "granit": {
-                  "recipe": "granit-voice-pack-release-v1",
-                  "manifest": "granit-voice-data-manifest.json",
-                  "required": "granit-voice-miron16ct",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^granit-voice-(?:miron16ct|miron16|miron11)$"),
-                  "output_re": re.compile(
-                      r"^granit-voice-(?:miron16ct|miron16|miron11)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "granit-voice-miron16ct",
-                      "granit-voice-miron16",
-                      "granit-voice-miron11",
-                  },
-              },
-              "lumen": {
-                  "recipe": "lumen-voice-pack-release-v1",
-                  "manifest": "lumen-voice-data-manifest.json",
-                  "required": "lumen-voice-yar",
-                  "sidecars": True,
-                  "pattern": re.compile(
-                      r"^lumen-voice-(?:yar|yar_premium|kira|kira_premium|mila|mila_premium)$"
-                  ),
-                  "output_re": re.compile(
-                      r"^lumen-voice-(?:yar|yar_premium|kira|kira_premium|mila|mila_premium)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "lumen-voice-yar",
-                      "lumen-voice-yar_premium",
-                      "lumen-voice-kira",
-                      "lumen-voice-kira_premium",
-                      "lumen-voice-mila",
-                      "lumen-voice-mila_premium",
-                  },
-              },
-              "vesper": {
-                  "recipe": "vesper-voice-pack-release-v1",
-                  "manifest": "vesper-voice-data-manifest.json",
-                  "required": "vesper-voice-mark",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^vesper-voice-(?:mark|taya)$"),
-                  "output_re": re.compile(
-                      r"^vesper-voice-(?:mark|taya)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "vesper-voice-mark",
-                      "vesper-voice-taya",
-                  },
-              },
-              "zarya": {
-                  "recipe": "zarya-voice-pack-release-v1",
-                  "manifest": "zarya-voice-data-manifest.json",
-                  "required": "zarya-voice-sonya",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^zarya-voice-sonya$"),
-                  "output_re": re.compile(
-                      r"^zarya-voice-sonya-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "zarya-voice-sonya",
-                  },
-              },
-              "kadet": {
-                  "recipe": "kadet-voice-pack-release-v1",
-                  "manifest": "kadet-voice-data-manifest.json",
-                  "required": "kadet-voice-egor",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^kadet-voice-egor$"),
-                  "output_re": re.compile(
-                      r"^kadet-voice-egor-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "kadet-voice-egor",
-                  },
-              },
-              "largo": {
-                  "recipe": "largo-voice-pack-release-v1",
-                  "manifest": "largo-voice-data-manifest.json",
-                  "required": "largo-voice-lina",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^largo-voice-(?:lina|dan)$"),
-                  "output_re": re.compile(
-                      r"^largo-voice-(?:lina|dan)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "largo-voice-lina",
-                      "largo-voice-dan",
-                  },
-              },
-              "tremola": {
-                  "recipe": "tremola-voice-pack-release-v1",
-                  "manifest": "tremola-voice-data-manifest.json",
-                  "required": "tremola-voice-full",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^tremola-voice-full$"),
-                  "output_re": re.compile(
-                      r"^tremola-voice-full-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "tremola-voice-full",
-                  },
-              },
-              "piper-streaming": {
-                  "recipe": "split-streaming-bundle-v1",
-                  "manifest": "piper-streaming-models-manifest.json",
-                  "required": "piper-streaming-ru_RU-irina-medium",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
-                  "output_re": re.compile(
-                      r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "piper-streaming-de_DE-thorsten-medium",
-                      "piper-streaming-en_US-amy-low",
-                      "piper-streaming-en_US-lessac-medium",
-                      "piper-streaming-ru_RU-dmitri-medium",
-                      "piper-streaming-ru_RU-irina-medium",
-                  },
-              },
-          }
-
-          def fail(message: str) -> None:
-              print(f"data asset verification failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def check_regular(path: Path, what: str) -> None:
-              try:
-                  mode = path.lstat().st_mode
-              except OSError as exc:
-                  fail(f"cannot stat {what} {path}: {exc}")
-              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-                  fail(f"{what} must be a regular non-symlink file: {path}")
-
-          def check_dir(path: Path, what: str) -> None:
-              try:
-                  mode = path.lstat().st_mode
-              except OSError as exc:
-                  fail(f"cannot stat {what} {path}: {exc}")
-              if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-                  fail(f"{what} must be a real directory: {path}")
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          check_dir(DATA_ROOT, "data asset root")
-          built: dict[str, dict[str, dict]] = {}
-          for engine, spec in SPECS.items():
-              root = DATA_ROOT / engine
-              check_dir(root, f"{engine} data asset dir")
-              manifest_path = root / spec["manifest"]
-              check_regular(manifest_path, f"{engine} manifest")
-              try:
-                  doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-              except Exception as exc:
-                  fail(f"invalid {engine} manifest {manifest_path}: {exc}")
-              if not isinstance(doc, dict):
-                  fail(f"{engine} manifest must be a JSON object")
-              if doc.get("schema_version") != 1:
-                  fail(f"{engine} manifest schema_version must be 1")
-              if doc.get("dry_run"):
-                  fail(f"{engine} manifest is a dry-run preview")
-              recipe = doc.get("recipe", doc.get("build_recipe"))
-              if recipe != spec["recipe"]:
-                  fail(f"{engine} manifest recipe {recipe!r} != {spec['recipe']!r}")
-              assets = doc.get("assets")
-              if not isinstance(assets, list) or not assets:
-                  fail(f"{engine} manifest assets must be a non-empty list")
-              engine_assets: dict[str, dict] = {}
-              expected_names = {spec["manifest"]}
-              for index, asset in enumerate(assets):
-                  where = f"{engine} manifest assets[{index}]"
-                  if not isinstance(asset, dict):
-                      fail(f"{where} must be an object")
-                  asset_id = asset.get("id")
-                  version = asset.get("asset_version")
-                  if not isinstance(asset_id, str) or not spec["pattern"].match(asset_id):
-                      fail(f"{where} has invalid id {asset_id!r}")
-                  if not isinstance(version, str) or not re.fullmatch(
-                      r"[0-9]+\.[0-9]+\.[0-9]+", version
-                  ):
-                      fail(f"{where} has invalid asset_version {version!r}")
-                  archive = asset.get("archive")
-                  expected_archive = f"{asset_id}-{version}.tar.gz"
-                  if archive != expected_archive:
-                      fail(f"{where} archive {archive!r} != {expected_archive!r}")
-                  sha = asset.get("sha256")
-                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                      fail(f"{where} has invalid sha256")
-                  size = asset.get("size")
-                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                      fail(f"{where} has invalid size")
-                  if asset_id in engine_assets:
-                      fail(f"{engine} manifest duplicates asset id {asset_id!r}")
-                  archive_path = root / archive
-                  check_regular(archive_path, f"{engine} data archive")
-                  actual_sha = sha256_file(archive_path)
-                  actual_size = archive_path.stat().st_size
-                  if actual_sha != sha or actual_size != size:
-                      fail(
-                          f"{engine} archive {archive} mismatch: manifest {sha}/{size}, "
-                          f"actual {actual_sha}/{actual_size}"
-                      )
-                  engine_assets[asset_id] = {
-                      "archive": archive,
-                      "sha256": sha,
-                      "size": size,
-                  }
-                  expected_names.add(archive)
-                  if spec.get("sidecars"):
-                      sidecar = archive + ".sha256"
-                      sidecar_path = root / sidecar
-                      check_regular(sidecar_path, f"{engine} data sidecar")
-                      if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
-                          fail(
-                              f"{engine} data sidecar {sidecar} does not match "
-                              f"archive {archive} sha256"
-                          )
-                      expected_names.add(sidecar)
-              if spec["required"] not in engine_assets:
-                  fail(f"{engine} manifest is missing required asset {spec['required']!r}")
-              if engine == "rhvoice":
-                  voices = [aid for aid in engine_assets if aid.startswith("rhvoice-voice-")]
-                  if not voices:
-                      fail("rhvoice manifest contains no rhvoice-voice-* asset")
-              if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
-                  fail("espeak manifest must contain only espeak-data")
-              if engine == "espeak-ng" and set(engine_assets) != {"espeak-ng-data"}:
-                  fail("espeak-ng manifest must contain only espeak-ng-data")
-              if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
-                  fail("newfon manifest must contain only newfon-rulex-data")
-              if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
-                  fail("piper-streaming manifest asset ids do not match the expected five voices")
-              if engine == "granit" and set(engine_assets) != spec["expected_ids"]:
-                  fail("granit manifest asset ids do not match the expected three Miron voices")
-              if engine == "lumen" and set(engine_assets) != spec["expected_ids"]:
-                  fail("lumen manifest asset ids do not match the expected six Lumen voices")
-              if engine == "vesper" and set(engine_assets) != spec["expected_ids"]:
-                  fail("vesper manifest asset ids do not match the expected two Vesper voices")
-              if engine == "zarya" and set(engine_assets) != spec["expected_ids"]:
-                  fail("zarya manifest asset ids do not match the expected Sonya voice")
-              if engine == "kadet" and set(engine_assets) != spec["expected_ids"]:
-                  fail("kadet manifest asset ids do not match the expected Egor voice")
-              if engine == "largo" and set(engine_assets) != spec["expected_ids"]:
-                  fail("largo manifest asset ids do not match the expected Lina and Dan voices")
-              if engine == "tremola" and set(engine_assets) != spec["expected_ids"]:
-                  fail("tremola manifest asset ids do not match the expected full voice pack")
-              actual_names = set()
-              for child in root.iterdir():
-                  check_regular(child, f"{engine} data dir entry")
-                  actual_names.add(child.name)
-              if actual_names != expected_names:
-                  fail(
-                      f"{engine} data dir contents {sorted(actual_names)} != expected "
-                      f"{sorted(expected_names)}"
-                  )
-              built[engine] = engine_assets
-
-          lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
-          seen_outputs = {engine: set() for engine in SPECS}
-          for entry in lock_doc.get("entries", []):
-              if not isinstance(entry, dict):
-                  continue
-              artifacts = entry.get("expected_artifacts", []) or []
-              if not isinstance(artifacts, list):
-                  fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
-              for artifact in artifacts:
-                  if not isinstance(artifact, dict):
-                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts entry must be an object")
-                  artifact_id = artifact.get("id")
-                  archive = artifact.get("archive")
-                  url = artifact.get("url")
-                  url_base = None
-                  if isinstance(url, str):
-                      url_base = posixpath.basename(urllib.parse.urlparse(url).path)
-                      if not url_base:
-                          fail(f"lock artifact {artifact_id!r}: url has no file name")
-                  if isinstance(archive, str) and archive:
-                      if url_base is not None and url_base != archive:
-                          fail(
-                              f"lock artifact {artifact_id!r}: archive {archive!r} != "
-                              f"URL basename {url_base!r}"
-                          )
-                      base = archive
-                  else:
-                      base = url_base
-
-                  target_engine = None
-                  target_asset_id = None
-                  target_asset = None
-                  if isinstance(artifact_id, str):
-                      for engine in SPECS:
-                          if artifact_id in built[engine]:
-                              target_engine = engine
-                              target_asset_id = artifact_id
-                              target_asset = built[engine][artifact_id]
-                              break
-                  if target_engine is None and isinstance(base, str):
-                      for engine in SPECS:
-                          for candidate_id, asset in built[engine].items():
-                              if base == asset["archive"]:
-                                  target_engine = engine
-                                  target_asset_id = candidate_id
-                                  target_asset = asset
-                                  break
-                          if target_engine is not None:
-                              break
-
-                  output_like_engines: list[str] = []
-                  if target_engine is not None:
-                      output_like_engines = [target_engine]
-                  elif isinstance(base, str):
-                      for engine, spec in SPECS.items():
-                          output_like = bool(spec["output_re"].match(base))
-                          if engine == "rhvoice" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  ("rhvoice-lang-", "rhvoice-voice-")
-                              )
-                          if engine == "espeak" and artifact_id == "espeak-data":
-                              output_like = True
-                          if engine == "espeak-ng" and artifact_id == "espeak-ng-data":
-                              output_like = True
-                          if engine == "newfon" and artifact_id == "newfon-rulex-data":
-                              output_like = True
-                          if engine == "piper-streaming" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  "piper-streaming-"
-                              )
-                          if engine == "granit" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  "granit-voice-"
-                              )
-                          if engine in ("lumen", "vesper", "zarya", "kadet", "largo", "tremola") and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(f"{engine}-voice-")
-                          if output_like:
-                              output_like_engines.append(engine)
-                  elif isinstance(artifact_id, str):
-                      if artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-")):
-                          output_like_engines.append("rhvoice")
-                      elif artifact_id == "espeak-data":
-                          output_like_engines.append("espeak")
-                      elif artifact_id == "espeak-ng-data":
-                          output_like_engines.append("espeak-ng")
-                      elif artifact_id == "newfon-rulex-data":
-                          output_like_engines.append("newfon")
-                      elif artifact_id.startswith("piper-streaming-"):
-                          output_like_engines.append("piper-streaming")
-                      elif artifact_id.startswith("granit-voice-"):
-                          output_like_engines.append("granit")
-                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-", "kadet-voice-", "tremola-voice-")):
-                          output_like_engines.append(artifact_id.split("-", 1)[0])
-
-                  if target_engine is None:
-                      if output_like_engines:
-                          fail(
-                              f"lock entry {entry.get('id')!r} expects "
-                              f"{', '.join(output_like_engines)} output artifact "
-                              f"{artifact_id!r} ({base!r}) that was not built"
-                          )
-                      continue
-
-                  if base != target_asset["archive"]:
-                      fail(
-                          f"lock artifact {artifact_id!r} name {base!r} != built "
-                          f"archive {target_asset['archive']!r}"
-                      )
-                  needs_pin = artifact.get("needs_pin", False)
-                  if not isinstance(needs_pin, bool):
-                      fail(f"lock artifact {artifact_id!r}: needs_pin must be boolean")
-                  if needs_pin:
-                      if artifact.get("sha256") is not None or artifact.get("size") is not None:
-                          fail(
-                              f"lock artifact {artifact_id!r} is marked needs_pin but "
-                              "declares sha256/size"
-                          )
-                      seen_outputs[target_engine].add(target_asset_id)
-                      continue
-                  sha = artifact.get("sha256")
-                  size = artifact.get("size")
-                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                      fail(f"lock artifact {artifact_id!r}: invalid pinned sha256")
-                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                      fail(f"lock artifact {artifact_id!r}: invalid pinned size")
-                  if sha != target_asset["sha256"] or size != target_asset["size"]:
-                      fail(
-                          f"lock expected artifact {artifact_id!r} ({base}) "
-                          "sha256/size does not match the built data archive"
-                      )
-                  seen_outputs[target_engine].add(target_asset_id)
-          for engine, assets in built.items():
-              missing = sorted(set(assets) - seen_outputs[engine])
-              if missing:
-                  fail(
-                      f"lock does not declare built {engine} output artifact(s): "
-                      + ", ".join(missing)
-                  )
-
-          print(
-              "verified data assets: "
-              + ", ".join(
-                  f"{engine}={len(assets)}" for engine, assets in sorted(built.items())
-              )
-          )
+          plan = json.loads(Path("build/publish-plan/plan.json").read_text(encoding="utf-8"))
+          lines = [
+              f"mode={plan['mode']} has_changes={plan['has_changes']}",
+              f"native={len(plan['build_matrix'])} data={len(plan['data_matrix'])} smoke={len(plan['smoke_matrix'])}",
+              f"base_index_sha256={plan['base_index_sha256']}",
+              f"base_trio_sha256={plan['base_trio_sha256']}",
+              f"explanation={plan['explanation']}",
+          ]
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
           PY
 
-      - name: Pack data assets artifact
+      - name: Pack publish plan artifact
         run: |
           set -euo pipefail
           rm -rf build/artifact-tars
           mkdir -p build/artifact-tars
           bash contrib/build/smoke/artifact_handoff.sh pack \
-            build data-assets build/artifact-tars/data-assets.tar
+            build publish-plan build/artifact-tars/publish-plan.tar
 
-      - name: Upload data assets artifact
+      - name: Upload publish plan artifact
         uses: actions/upload-artifact@v4
         with:
-          name: data-assets
-          path: build/artifact-tars/data-assets.tar
-          retention-days: 14
+          name: publish-plan
+          path: build/artifact-tars/publish-plan.tar
+          retention-days: 7
           if-no-files-found: error
+
+
+  build-native:
+    name: native bundle / ${{ matrix.engine }} / ${{ matrix.arch }}
+    needs: [verify-lock, plan]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_native == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build_matrix) }}
+    uses: ./.github/workflows/engine-build.yml
+    with:
+      engine: ${{ matrix.engine }}
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
+      upload: true
+      artifact_prefix: native
+
+
+  data-assets:
+    name: data assets / ${{ matrix.target }}
+    needs: [verify-lock, plan]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_data == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
+    uses: ./.github/workflows/data-assets.yml
+    with:
+      target: ${{ matrix.target }}
+      engines: ${{ matrix.engines }}
+      runner: ${{ matrix.runner }}
+      upload: true
+      artifact_prefix: data
 
 
   quality-gate:
     name: quality gate
-    needs: verify-lock
+    needs: [verify-lock, plan]
     if: >-
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true' &&
+      needs.plan.outputs.core_gate == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1198,11 +576,16 @@ jobs:
 
   piper-streaming-tests:
     name: piper-streaming tests
-    needs: [verify-lock, build-native, data-assets]
+    needs: [verify-lock, plan, build-native, data-assets]
     if: >-
+      always() &&
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.piper_tests == 'true' &&
+      (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') &&
+      (needs.data-assets.result == 'success' || needs.data-assets.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1230,31 +613,72 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: publish-plan
+          path: build/artifact-downloads/publish-plan
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.piper_native_built == 'true'
+        with:
           name: native-piper-streaming-amd64
           path: build/artifact-downloads/native-piper-streaming-amd64
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.piper_data_built == 'true'
         with:
-          name: data-assets
-          path: build/artifact-downloads/data-assets
+          name: piper-test-inputs
+          path: build/artifact-downloads/piper-test-inputs
 
       - name: Restore lock-pinned input cache
         uses: actions/cache/restore@v4
         with:
           path: build/pins/cache
           key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
+          restore-keys: |
+            voicego-pins-${{ runner.os }}-
 
       - name: Extract piper-streaming test inputs
+        env:
+          PIPER_NATIVE_BUILT: ${{ needs.plan.outputs.piper_native_built }}
+          PIPER_DATA_BUILT: ${{ needs.plan.outputs.piper_data_built }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rm -rf build/native-artifacts build/data-assets
-          mkdir -p build/native-artifacts build/data-assets
+          rm -rf build/native-artifacts build/data-assets build/publish-plan build/piper-base-inputs
+          mkdir -p build/native-artifacts build/data-assets/piper-streaming build/piper-base-inputs
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/native-piper-streaming-amd64/native-piper-streaming-amd64.tar \
-            build/native-artifacts native-piper-streaming-amd64
-          bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/data-assets/data-assets.tar \
-            build data-assets
+            build/artifact-downloads/publish-plan/publish-plan.tar \
+            build publish-plan
+          if [ "${PIPER_NATIVE_BUILT}" = "true" ]; then
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              build/artifact-downloads/native-piper-streaming-amd64/native-piper-streaming-amd64.tar \
+              build/native-artifacts native-piper-streaming-amd64
+          else
+            base_index="build/publish-plan/base-trio/plugin-index-v2.json"
+            archive="$(python3 -B scripts/plugin_catalog_base_release.py select-name \
+              --base-index "${base_index}" --engine piper-streaming --kind bundled --arch amd64)"
+            gh release download "${CATALOG_RELEASE_TAG}" \
+              --repo "${CATALOG_RELEASE_REPO}" \
+              --pattern "${archive}" \
+              --dir build/piper-base-inputs
+            mkdir -p build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
+            tar -xzf "build/piper-base-inputs/${archive}" \
+              -C build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
+          fi
+          if [ "${PIPER_DATA_BUILT}" = "true" ]; then
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              build/artifact-downloads/piper-test-inputs/piper-test-inputs.tar \
+              build data-assets
+          else
+            base_index="build/publish-plan/base-trio/plugin-index-v2.json"
+            data_archive="$(python3 -B scripts/plugin_catalog_base_release.py select-name \
+              --base-index "${base_index}" --engine piper-streaming --kind data \
+              --asset-id piper-streaming-en_US-amy-low)"
+            gh release download "${CATALOG_RELEASE_TAG}" \
+              --repo "${CATALOG_RELEASE_REPO}" \
+              --pattern "${data_archive}" \
+              --pattern "${data_archive}.sha256" \
+              --dir build/data-assets/piper-streaming
+          fi
           test -d build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
           test -f build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz
 
@@ -1383,493 +807,20 @@ jobs:
             bash scripts/test_piper_streaming_real.sh
 
 
-  build-data-and-catalog:
-    name: gate / data assets / unsigned catalog
-    needs: [verify-lock, build-native, data-assets, quality-gate, piper-streaming-tests]
+  assemble-catalog:
+    name: assemble merged catalog contract
+    needs: [verify-lock, plan, build-native, data-assets, quality-gate, piper-streaming-tests]
     if: >-
+      always() &&
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Prepare CI scratch root
-        run: |
-          set -euo pipefail
-          root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
-          mkdir -p "$root"
-          chmod 700 "$root"
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: native-*
-          path: build/artifact-downloads/native
-          merge-multiple: true
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: data-assets
-          path: build/artifact-downloads/data-assets
-
-      - name: Restore lock-pinned piper model cache
-        uses: actions/cache/restore@v4
-        with:
-          path: build/piper-streaming-work/upstream
-          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
-      - name: Extract native build artifacts
-        run: |
-          set -euo pipefail
-          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 26
-          rm -rf build/native-artifacts
-          mkdir -p build/native-artifacts
-          for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              name="native-${engine}-${arch}"
-              archive="build/artifact-downloads/native/${name}.tar"
-              test -f "${archive}"
-              bash contrib/build/smoke/artifact_handoff.sh unpack \
-                "${archive}" build/native-artifacts "${name}"
-              test -d "build/native-artifacts/${name}/${engine}-bundle"
-            done
-          done
-
-      - name: Extract data assets artifact
-        run: |
-          set -euo pipefail
-          rm -rf build/data-assets
-          mkdir -p build/data-assets
-          bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/data-assets/data-assets.tar \
-            build data-assets
-          test -f build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.12"
-          cache: true
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13.5"
-
-      - name: Download Go modules
-        run: |
-          set -euo pipefail
-          go mod download
-          go mod verify
-
-      - name: Build voicego CLI
-        run: |
-          set -euo pipefail
-          rm -f voicego
-          make voicego-cli \
-            PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
-            PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
-            CLI_VERSION="${GITHUB_SHA}"
-
-      - name: Assemble staging tree and build unsigned catalog
-        run: |
-          set -euo pipefail
-          stage="build/plugin-catalog-build"
-          rm -rf "${stage}" build/prepared-native
-          mkdir -p \
-            "${stage}/bundles" \
-            "${stage}/espeak" \
-            "${stage}/host-requirements" \
-            "${stage}/cli" \
-            "${stage}/data-assets" \
-            "${stage}/smoke-assets/piper" \
-            "${stage}/catalog"
-          for arch in amd64 arm64; do
-            mkdir -p \
-              "${stage}/bundles/${arch}" \
-              "${stage}/espeak/${arch}" \
-              "${stage}/host-requirements/${arch}" \
-              "${stage}/cli/${arch}"
-            python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
-              --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola \
-              --arch "${arch}" \
-              --out "build/prepared-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              cp -a "build/prepared-native/${arch}/${engine}" \
-                "${stage}/bundles/${arch}/${engine}"
-              cp -a "build/prepared-native/${arch}/host-requirements/${engine}.host-requirements.json" \
-                "${stage}/host-requirements/${arch}/${engine}.host-requirements.json"
-            done
-            cp -a "build/native-artifacts/native-espeak-${arch}/espeak.host-requirements.json" \
-              "${stage}/host-requirements/${arch}/espeak.host-requirements.json"
-            espeak_archive="$(find "build/native-artifacts/native-espeak-${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            cp -a "${espeak_archive}" "${espeak_archive}.sha256" "${stage}/espeak/${arch}/"
-          done
-          cp -a build/data-assets/. "${stage}/data-assets/"
-          for arch in amd64 arm64; do
-            case "${arch}" in
-              amd64) goarch=amd64 ;;
-              arm64) goarch=arm64 ;;
-            esac
-            rm -f voicego
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 make voicego-cli \
-              PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
-              PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
-              CLI_VERSION="${GITHUB_SHA}"
-            install -m 0755 voicego "${stage}/cli/${arch}/voicego"
-            rm -f voicego
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "${stage}/cli/${arch}/voicegod" ./cmd/voicegod
-            mkdir -p "build/smoke-tools/${arch}/bin"
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/smoke-tools/${arch}/bin/ssip-probe" ./contrib/build/smoke/ssip_probe
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/smoke-tools/${arch}/bin/smoke-asset-server" ./contrib/build/smoke/asset_server
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/smoke-tools/${arch}/bin/smoke-elfcheck" ./contrib/build/smoke/elfcheck
-            GOOS=linux GOARCH="${goarch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/smoke-tools/${arch}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
-          done
-          if [ -d build/piper-streaming-work/upstream ]; then
-            find build/piper-streaming-work/upstream -maxdepth 1 -type f \
-              ! -name '*.tmp' -exec cp -a {} "${stage}/smoke-assets/piper/" \;
-          fi
-          python3 -B contrib/build/smoke/fetch_piper_models.py \
-            --lock plugins/upstreams.lock.json \
-            --out "${stage}/smoke-assets/piper"
-          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
-          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
-          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
-          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
-          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
-          lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
-          vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
-          zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
-          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
-          largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
-          tremola_manifest="${stage}/data-assets/tremola/tremola-voice-data-manifest.json"
-          test -s "${rhvoice_manifest}"
-          test -s "${espeak_manifest}"
-          test -s "${espeak_ng_manifest}"
-          test -s "${newfon_manifest}"
-          test -s "${piper_streaming_manifest}"
-          test -s "${granit_manifest}"
-          test -s "${lumen_manifest}"
-          test -s "${vesper_manifest}"
-          test -s "${zarya_manifest}"
-          test -s "${kadet_manifest}"
-          test -s "${largo_manifest}"
-          test -s "${tremola_manifest}"
-          catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola
-            --data-manifest "rhvoice=${rhvoice_manifest}"
-            --data-manifest "espeak=${espeak_manifest}"
-            --data-manifest "espeak-ng=${espeak_ng_manifest}"
-            --data-manifest "newfon=${newfon_manifest}"
-            --data-manifest "piper-streaming=${piper_streaming_manifest}"
-            --data-manifest "granit=${granit_manifest}"
-            --data-manifest "lumen=${lumen_manifest}"
-            --data-manifest "vesper=${vesper_manifest}"
-            --data-manifest "zarya=${zarya_manifest}"
-            --data-manifest "kadet=${kadet_manifest}"
-            --data-manifest "largo=${largo_manifest}"
-            --data-manifest "tremola=${tremola_manifest}"
-            --require-pinned-revisions
-            --url-base "${CATALOG_URL_BASE}"
-            --out-dir "${stage}/catalog"
-            --work-dir build/catalog-work-unsigned
-            --force
-            --allow-unsigned
-          )
-          for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
-              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
-            done
-            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
-            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
-          done
-          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
-          test -f "${stage}/catalog/plugin-index-v2.json"
-          if [ -e "${stage}/catalog/plugin-index-v2.json.sig" ]; then
-            echo "unsigned catalog unexpectedly contains a signature" >&2
-            exit 1
-          fi
-          if find "${stage}/catalog" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
-            echo "unsigned catalog unexpectedly contains frozen v1 index files" >&2
-            exit 1
-          fi
-          python3 -B contrib/build/smoke/verify_stage.py \
-            --stage "${stage}" \
-            --arch amd64,arm64 \
-            --lock plugins/upstreams.lock.json
-
-      - name: Build ephemeral signed smoke catalog
-        run: |
-          set -euo pipefail
-          stage="build/plugin-catalog-build"
-          key="${RUNNER_TEMP}/voicego-smoke-ed25519-${GITHUB_RUN_ID:-local}.pem"
-          cleanup_smoke_key() {
-            if [ -e "${key}" ]; then
-              shred -u "${key}" 2>/dev/null || rm -f "${key}"
-            fi
-            rm -rf build/catalog-smoke-signed build/catalog-work-smoke
-          }
-          trap cleanup_smoke_key EXIT
-          (umask 077; openssl genpkey -algorithm Ed25519 -out "${key}")
-          chmod 600 "${key}"
-          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
-          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
-          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
-          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
-          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
-          lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
-          vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
-          zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
-          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
-          largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
-          tremola_manifest="${stage}/data-assets/tremola/tremola-voice-data-manifest.json"
-          test -s "${rhvoice_manifest}"
-          test -s "${espeak_manifest}"
-          test -s "${espeak_ng_manifest}"
-          test -s "${newfon_manifest}"
-          test -s "${piper_streaming_manifest}"
-          test -s "${granit_manifest}"
-          test -s "${lumen_manifest}"
-          test -s "${vesper_manifest}"
-          test -s "${zarya_manifest}"
-          test -s "${kadet_manifest}"
-          test -s "${largo_manifest}"
-          test -s "${tremola_manifest}"
-          catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola
-            --data-manifest "rhvoice=${rhvoice_manifest}"
-            --data-manifest "espeak=${espeak_manifest}"
-            --data-manifest "espeak-ng=${espeak_ng_manifest}"
-            --data-manifest "newfon=${newfon_manifest}"
-            --data-manifest "piper-streaming=${piper_streaming_manifest}"
-            --data-manifest "granit=${granit_manifest}"
-            --data-manifest "lumen=${lumen_manifest}"
-            --data-manifest "vesper=${vesper_manifest}"
-            --data-manifest "zarya=${zarya_manifest}"
-            --data-manifest "kadet=${kadet_manifest}"
-            --data-manifest "largo=${largo_manifest}"
-            --data-manifest "tremola=${tremola_manifest}"
-            --require-pinned-revisions
-            --url-base http://127.0.0.1:18080/
-            --out-dir build/catalog-smoke-signed
-            --work-dir build/catalog-work-smoke
-            --force
-            --signing-key "${key}"
-            --key-id smoke-ephemeral
-          )
-          for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
-              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
-            done
-            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
-            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
-          done
-          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
-          python3 -B contrib/build/smoke/rewrite_smoke_catalog.py \
-            --signed-dir build/catalog-smoke-signed \
-            --stage "${stage}" \
-            --arches amd64,arm64 \
-            --out "${stage}/smoke-catalog" \
-            --key "${key}" \
-            --key-id smoke-ephemeral \
-            --url-base http://127.0.0.1:18080/ \
-            --limit-assets lumen=lumen-voice-yar
-          test -f "${stage}/smoke-catalog/plugin-index-v2.json"
-          test -f "${stage}/smoke-catalog/plugin-index-v2.json.sig"
-          test -f "${stage}/smoke-catalog/trust-key.json"
-          if grep -q 'BEGIN .*PRIVATE KEY' "${stage}/smoke-catalog/trust-key.json"; then
-            echo "smoke catalog unexpectedly contains private key material" >&2
-            exit 1
-          fi
-          rm -rf build/catalog-smoke-signed build/catalog-work-smoke
-          if [ -e "${key}" ]; then
-            shred -u "${key}" 2>/dev/null || rm -f "${key}"
-          fi
-
-      - name: Build slim smoke staging tree
-        run: |
-          set -euo pipefail
-          stage="build/plugin-catalog-build"
-          slimroot="build/smoke-pack"
-          slim="${slimroot}/plugin-catalog-build"
-          rm -rf "${slimroot}"
-          mkdir -p "${slim}/catalog" "${slim}/smoke-assets/piper"
-          if [ -d "${stage}/smoke-catalog" ]; then
-            cp -al "${stage}/smoke-catalog" "${slim}/smoke-catalog"
-          fi
-          if [ -d "${stage}/cli" ]; then
-            cp -al "${stage}/cli" "${slim}/cli"
-          fi
-          piper_model="${stage}/smoke-assets/piper/vits-piper-ru_RU-irina-medium.tar.bz2"
-          if [ -f "${piper_model}" ]; then
-            cp -al "${piper_model}" "${slim}/smoke-assets/piper/"
-          fi
-          if [ -d "${stage}/data-assets" ]; then
-            python3 -B - "${stage}" "${slim}" <<'PY'
-          import json
-          import os
-          import shutil
-          import sys
-          from pathlib import Path
-
-          stage = Path(sys.argv[1])
-          slim = Path(sys.argv[2])
-          needed = {
-              "rhvoice": (
-                  "rhvoice-data-manifest.json",
-                  ("rhvoice-lang-ru", "rhvoice-voice-irina"),
-              ),
-              "espeak": ("espeak-data-manifest.json", ("espeak-data",)),
-              "espeak-ng": ("espeak-ng-data-manifest.json", ("espeak-ng-data",)),
-              "newfon": ("newfon-rulex-data-manifest.json", ("newfon-rulex-data",)),
-              "granit": (
-                  "granit-voice-data-manifest.json",
-                  ("granit-voice-miron16ct", "granit-voice-miron16", "granit-voice-miron11"),
-              ),
-              "lumen": (
-                  "lumen-voice-data-manifest.json",
-                  ("lumen-voice-yar",),
-              ),
-              "vesper": (
-                  "vesper-voice-data-manifest.json",
-                  ("vesper-voice-mark", "vesper-voice-taya"),
-              ),
-              "zarya": (
-                  "zarya-voice-data-manifest.json",
-                  ("zarya-voice-sonya",),
-              ),
-              "kadet": (
-                  "kadet-voice-data-manifest.json",
-                  ("kadet-voice-egor",),
-              ),
-              "largo": (
-                  "largo-voice-data-manifest.json",
-                  ("largo-voice-lina", "largo-voice-dan"),
-              ),
-              "tremola": (
-                  "tremola-voice-data-manifest.json",
-                  ("tremola-voice-full",),
-              ),
-              "piper-streaming": (
-                  "piper-streaming-models-manifest.json",
-                  ("piper-streaming-ru_RU-irina-medium",),
-              ),
-          }
-
-          def link_or_copy(src: Path, dest: Path) -> None:
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              try:
-                  os.link(src, dest)
-              except OSError:
-                  shutil.copyfile(src, dest)
-              os.chmod(dest, 0o644)
-
-          for engine, (manifest_name, asset_ids) in needed.items():
-              manifest_path = stage / "data-assets" / engine / manifest_name
-              doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-              by_id = {asset.get("id"): asset for asset in doc.get("assets", [])}
-              for asset_id in asset_ids:
-                  asset = by_id.get(asset_id)
-                  if not isinstance(asset, dict):
-                      raise SystemExit(f"smoke staging: missing {asset_id} in {manifest_name}")
-                  archive = asset.get("archive")
-                  if not isinstance(archive, str) or not archive:
-                      raise SystemExit(f"smoke staging: {asset_id} has no archive")
-                  src = stage / "data-assets" / engine / archive
-                  if not src.is_file():
-                      src = stage / "catalog" / archive
-                  if not src.is_file():
-                      raise SystemExit(f"smoke staging: missing data archive {archive}")
-                  link_or_copy(src, slim / "catalog" / archive)
-                  for sidecar in (
-                      stage / "data-assets" / engine / (archive + ".sha256"),
-                      stage / "catalog" / (archive + ".sha256"),
-                  ):
-                      if sidecar.is_file():
-                          link_or_copy(sidecar, slim / "catalog" / (archive + ".sha256"))
-                          break
-          PY
-          elif [ -d "${stage}/catalog" ]; then
-            # Lightweight workflow-simulation fixtures only provide the catalog index.
-            cp -al "${stage}/catalog/." "${slim}/catalog/"
-          fi
-          test -d "${slim}/catalog"
-
-      - name: Pack catalog staging and smoke tools artifacts
-        run: |
-          set -euo pipefail
-          rm -rf build/artifact-tars
-          mkdir -p build/artifact-tars
-          # Deduplicate identical data archives that appear in both the
-          # data-assets tree and the catalog output so the artifact tar stores
-          # each archive once (GNU tar encodes hardlinks as references).
-          for archive in build/plugin-catalog-build/data-assets/*/*.tar.gz; do
-            [ -f "${archive}" ] || continue
-            dest="build/plugin-catalog-build/catalog/$(basename "${archive}")"
-            if [ -f "${dest}" ] && [ ! -L "${dest}" ] && cmp -s "${archive}" "${dest}"; then
-              ln -f "${archive}" "${dest}"
-            fi
-          done
-          bash contrib/build/smoke/artifact_handoff.sh pack \
-            build plugin-catalog-build build/artifact-tars/plugin-catalog-build.tar
-          bash contrib/build/smoke/artifact_handoff.sh pack \
-            build smoke-tools build/artifact-tars/plugin-smoke-tools.tar
-          test -d build/smoke-pack/plugin-catalog-build
-          bash contrib/build/smoke/artifact_handoff.sh pack \
-            build/smoke-pack plugin-catalog-build \
-            build/artifact-tars/plugin-smoke-stage.tar
-
-      - name: Upload catalog staging tree
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-catalog-build
-          path: build/artifact-tars/plugin-catalog-build.tar
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload smoke staging tree
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-smoke-stage
-          path: build/artifact-tars/plugin-smoke-stage.tar
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload smoke tools
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-smoke-tools
-          path: build/artifact-tars/plugin-smoke-tools.tar
-          retention-days: 14
-          if-no-files-found: error
-
-
-  verify-reproduce:
-    name: reproduce / verify unsigned
-    needs: [verify-lock, build-native, build-data-and-catalog]
-    if: >-
-      github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true' &&
+      (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') &&
+      (needs.data-assets.result == 'success' || needs.data-assets.result == 'skipped') &&
+      (needs.quality-gate.result == 'success' || needs.quality-gate.result == 'skipped') &&
+      (needs.piper-streaming-tests.result == 'success' || needs.piper-streaming-tests.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1886,844 +837,590 @@ jobs:
           mkdir -p "$root"
           chmod 700 "$root"
 
-      - name: Restore lock-pinned input cache
-        uses: actions/cache/restore@v4
-        with:
-          path: build/pins/cache
-          key: voicego-pins-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
-      - name: Restore lock-pinned piper model cache
-        uses: actions/cache/restore@v4
-        with:
-          path: build/piper-streaming-work/upstream
-          key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-
       - uses: actions/download-artifact@v4
         with:
-          name: plugin-catalog-build
-          path: build/artifact-downloads/plugin-catalog-build
+          name: publish-plan
+          path: build/artifact-downloads/publish-plan
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_native == 'true'
         with:
           pattern: native-*
           path: build/artifact-downloads/native
           merge-multiple: true
 
-      - name: Extract catalog staging and native artifacts
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_data == 'true'
+        with:
+          pattern: data-*
+          path: build/artifact-downloads/data
+          merge-multiple: true
+
+      - name: Extract publish plan
         run: |
           set -euo pipefail
-          rm -rf build/plugin-catalog-build build/native-artifacts
-          mkdir -p build/plugin-catalog-build build/native-artifacts
+          rm -rf build/publish-plan
+          mkdir -p build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
-            build plugin-catalog-build
-          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 26
-          for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              name="native-${engine}-${arch}"
-              archive="build/artifact-downloads/native/${name}.tar"
-              test -f "${archive}"
-              bash contrib/build/smoke/artifact_handoff.sh unpack \
-                "${archive}" build/native-artifacts "${name}"
-              test -d "build/native-artifacts/${name}/${engine}-bundle"
-            done
-            test -x "build/plugin-catalog-build/cli/${arch}/voicego"
-            test -x "build/plugin-catalog-build/cli/${arch}/voicegod"
-          done
+            build/artifact-downloads/publish-plan/publish-plan.tar \
+            build publish-plan
+          test -f build/publish-plan/plan.json
+          test -f build/publish-plan/base-trio/plugin-index-v2.json
+          test -f build/publish-plan/base-trio/SHA256SUMS
 
-      - name: Validate pinned upstream lock
+      - name: Extract native build artifacts
+        if: needs.plan.outputs.has_native == 'true'
         run: |
           set -euo pipefail
-          python3 scripts/plugin_upstreams.py validate \
+          rm -rf build/native-artifacts
+          mkdir -p build/native-artifacts
+          expected="$(python3 -B -c 'import json; print(len(json.load(open("build/publish-plan/plan.json"))["build_matrix"]))')"
+          shopt -s nullglob
+          archives=(build/artifact-downloads/native/native-*.tar)
+          test "${#archives[@]}" -eq "${expected}"
+          for archive in "${archives[@]}"; do
+            name="$(basename "${archive}" .tar)"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" build/native-artifacts "${name}"
+            engine="${name#native-}"
+            engine="${engine%-*}"
+            test -d "build/native-artifacts/${name}/${engine}-bundle"
+          done
+
+      - name: Extract data assets artifacts
+        if: needs.plan.outputs.has_data == 'true'
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf "${stage}/data-assets"
+          mkdir -p "${stage}"
+          expected="$(python3 -B -c 'import json; print(len(json.load(open("build/publish-plan/plan.json"))["data_matrix"]))')"
+          shopt -s nullglob
+          archives=(build/artifact-downloads/data/data-*.tar)
+          test "${#archives[@]}" -eq "${expected}"
+          rm -rf build/data-extract
+          index=0
+          for archive in "${archives[@]}"; do
+            tmp="build/data-extract/${index}"
+            mkdir -p "${tmp}"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" "${tmp}" data-assets
+            cp -a "${tmp}/data-assets/." "${stage}/data-assets/"
+            index=$((index + 1))
+          done
+          rm -rf build/data-extract
+          python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path("build/publish-plan/plan.json").read_text(encoding="utf-8"))
+          wanted = set(plan.get("data_manifest_engines") or [])
+          root = Path("build/plugin-catalog-build/data-assets")
+          actual = {child.name for child in root.iterdir() if child.is_dir()}
+          if actual != wanted:
+              raise SystemExit(
+                  f"extracted data engines {sorted(actual)} != planned {sorted(wanted)}"
+              )
+          PY
+          engines="$(python3 -B -c 'import json; print(",".join(json.load(open("build/publish-plan/plan.json"))["data_manifest_engines"]))')"
+          python3 -B scripts/verify_data_assets.py \
+            --data-root "${stage}/data-assets" \
             --lock plugins/upstreams.lock.json \
-            --require-pinned
+            --engines "${engines}"
 
-      - name: Resolve and download pinned upstream data inputs
-        run: |
-          set -euo pipefail
-          rm -rf build/data-inputs
-          mkdir -p build/data-inputs
-          for engine in rhvoice espeak espeak-ng newfon; do
-            python3 -B scripts/resolve_plugin_inputs.py data \
-              --lock plugins/upstreams.lock.json \
-              --engine "${engine}" \
-              --out "build/data-inputs/${engine}" \
-              --cache-dir build/pins/cache \
-              --metadata-out "build/data-inputs/${engine}.resolution.json"
-          done
-          python3 -B contrib/build/smoke/write_selection_env.py \
-            --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
-            --metadata espeak=build/data-inputs/espeak.resolution.json \
-            --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
-            --metadata newfon=build/data-inputs/newfon.resolution.json \
-            --out build/data-inputs/selection.env
-
-      - name: Build deterministic data assets for reproduction in the pinned builder image
-        run: |
-          set -euo pipefail
-          bash contrib/build/smoke/build_data_assets_container.sh \
-            --inputs build/data-inputs \
-            --selection-env build/data-inputs/selection.env \
-            --out build/data-assets \
-            --force \
-            --jobs 4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.5"
-          cache: 'pip'
-          cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
 
-      - name: Install piper-streaming split prerequisites
+      - name: Download Go modules
         run: |
           set -euo pipefail
-          python3 --version
-          python3 -m pip install --disable-pip-version-check --no-input \
-            -r contrib/build/smoke/requirements-piper-streaming.txt
+          go mod download
+          go mod verify
 
-      - name: Reproduce deterministic piper-streaming assets from recorded qualification evidence
+      - name: Build catalog CLI and smoke tools
         run: |
           set -euo pipefail
-          bash contrib/build/smoke/build_piper_streaming_assets.sh \
-            --lock plugins/upstreams.lock.json \
-            --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
-            --out build/data-assets/piper-streaming \
-            --work-dir build/piper-streaming-work \
-            --version 1.0.0 \
-            --threads 4
+          rm -rf build/catalog-tools
+          mkdir -p build/catalog-tools
+          for arch in amd64 arm64; do
+            mkdir -p "build/catalog-tools/cli/${arch}" "build/catalog-tools/smoke-tools/${arch}/bin"
+            rm -f voicego
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 make voicego-cli \
+              PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
+              PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
+              CLI_VERSION="${GITHUB_SHA}"
+            install -m 0755 voicego "build/catalog-tools/cli/${arch}/voicego"
+            rm -f voicego
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/catalog-tools/cli/${arch}/voicegod" ./cmd/voicegod
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/catalog-tools/smoke-tools/${arch}/bin/ssip-probe" ./contrib/build/smoke/ssip_probe
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-asset-server" ./contrib/build/smoke/asset_server
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-elfcheck" ./contrib/build/smoke/elfcheck
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
+          done
 
-      - name: Reproduce granit voice data assets from the pinned release
+      - name: Build merged unsigned catalog
         run: |
           set -euo pipefail
-          python3 -B scripts/build_granit_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/granit
+          stage="build/plugin-catalog-build"
+          rm -rf "${stage}/catalog" build/catalog-work-unsigned
+          mkdir -p "${stage}/data-assets"
+          python3 -B scripts/plugin_catalog_assemble.py build-catalog \
+            --plan build/publish-plan/plan.json \
+            --stage "${stage}" \
+            --native-root build/native-artifacts \
+            --base-index build/publish-plan/base-trio/plugin-index-v2.json \
+            --base-sums build/publish-plan/base-trio/SHA256SUMS \
+            --out-dir "${stage}/catalog" \
+            --work-dir build/catalog-work-unsigned \
+            --url-base "${CATALOG_URL_BASE}" \
+            --mode assemble
+          test -f "${stage}/catalog/plugin-index-v2.json"
+          if [ -e "${stage}/catalog/plugin-index-v2.json.sig" ]; then
+            echo "unsigned catalog unexpectedly contains a signature" >&2
+            exit 1
+          fi
+          if find "${stage}/catalog" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
+            echo "unsigned catalog unexpectedly contains frozen v1 index files" >&2
+            exit 1
+          fi
+          python3 -B scripts/plugin_catalog_verify.py verify-catalog \
+            --catalog-dir "${stage}/catalog" \
+            --base-index build/publish-plan/base-trio/plugin-index-v2.json \
+            --base-sums build/publish-plan/base-trio/SHA256SUMS \
+            --plan build/publish-plan/plan.json \
+            --stage "${stage}"
 
-      - name: Reproduce lumen voice data assets from the pinned release
+      - name: Download base smoke assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 -B scripts/build_engine_voice_assets.py build-catalog \
-            --engine lumen \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/lumen
+          stage="build/plugin-catalog-build"
+          rm -rf build/base-downloads build/smoke-base-names.txt
+          mkdir -p build/base-downloads
+          python3 -B scripts/plugin_catalog_base_release.py smoke-download-names \
+            --base-index build/publish-plan/base-trio/plugin-index-v2.json \
+            --plan build/publish-plan/plan.json \
+            --out build/smoke-base-names.txt
+          if [ -s build/smoke-base-names.txt ]; then
+            args=()
+            while IFS= read -r name; do
+              [ -n "${name}" ] || continue
+              args+=(--pattern "${name}")
+            done < build/smoke-base-names.txt
+            gh release download "${CATALOG_RELEASE_TAG}" \
+              --repo "${CATALOG_RELEASE_REPO}" \
+              "${args[@]}" \
+              --dir build/base-downloads
+          fi
+          shopt -s nullglob
+          for file in build/base-downloads/*; do
+            [ -f "${file}" ] || continue
+            base="$(basename "${file}")"
+            case "${base}" in
+              *-linux-amd64.tar.gz*|*-linux-arm64.tar.gz*) continue ;;
+            esac
+            cp -a "${file}" "${stage}/catalog/${base}"
+          done
 
-      - name: Reproduce vesper voice data assets from the pinned release
+      - name: Build ephemeral signed smoke catalog
+        env:
+          SMOKE_CATALOG_ENGINES: ${{ needs.plan.outputs.smoke_catalog_engines }}
+          PLAN_ARCHES: ${{ needs.plan.outputs.arches }}
         run: |
           set -euo pipefail
-          python3 -B scripts/build_engine_voice_assets.py build-catalog \
-            --engine vesper \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/vesper
-
-      - name: Reproduce zarya voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_zarya_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/zarya
-
-      - name: Reproduce kadet voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_kadet_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/kadet
-
-      - name: Reproduce largo voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_largo_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/largo
-
-      - name: Reproduce tremola voice data assets from the pinned release
-        run: |
-          set -euo pipefail
-          python3 -B scripts/build_tremola_voice_assets.py build-catalog \
-            --lock plugins/upstreams.lock.json \
-            --cache-dir build/pins/cache \
-            --out build/data-assets/tremola
-
-      - name: Verify staged and reproduced data assets match
-        run: |
-          set -euo pipefail
-          python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
-          import json
-          import posixpath
-          import re
-          import stat
-          import sys
-          import urllib.parse
-          from pathlib import Path
-
-          ROOTS = [
-              ("staged", Path("build/plugin-catalog-build/data-assets")),
-              ("reproduced", Path("build/data-assets")),
-          ]
-          LOCK = Path("plugins/upstreams.lock.json")
-          SPECS = {
-              "rhvoice": {
-                  "recipe": "rhvoice-data-build-v1",
-                  "manifest": "rhvoice-data-manifest.json",
-                  "required": "rhvoice-lang-ru",
-                  "pattern": re.compile(
-                      r"^(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)$"
-                  ),
-                  "output_re": re.compile(
-                      r"^rhvoice-(?:lang-[a-z][a-z0-9-]*|voice-[a-z0-9][a-z0-9._-]*)"
-                      r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": True,
-              },
-              "espeak": {
-                  "recipe": "espeak-classic-data-build-v1",
-                  "manifest": "espeak-data-manifest.json",
-                  "required": "espeak-data",
-                  "pattern": re.compile(r"^espeak-data$"),
-                  "output_re": re.compile(
-                      r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "espeak-ng": {
-                  "recipe": "espeak-ng-data-build-v1",
-                  "manifest": "espeak-ng-data-manifest.json",
-                  "required": "espeak-ng-data",
-                  "pattern": re.compile(r"^espeak-ng-data$"),
-                  "output_re": re.compile(
-                      r"^espeak-ng-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "newfon": {
-                  "recipe": "newfon-rulex-data-build-v1",
-                  "manifest": "newfon-rulex-data-manifest.json",
-                  "required": "newfon-rulex-data",
-                  "pattern": re.compile(r"^newfon-rulex-data$"),
-                  "output_re": re.compile(
-                      r"^newfon-rulex-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-              },
-              "granit": {
-                  "recipe": "granit-voice-pack-release-v1",
-                  "manifest": "granit-voice-data-manifest.json",
-                  "required": "granit-voice-miron16ct",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^granit-voice-(?:miron16ct|miron16|miron11)$"),
-                  "output_re": re.compile(
-                      r"^granit-voice-(?:miron16ct|miron16|miron11)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "granit-voice-miron16ct",
-                      "granit-voice-miron16",
-                      "granit-voice-miron11",
-                  },
-              },
-              "lumen": {
-                  "recipe": "lumen-voice-pack-release-v1",
-                  "manifest": "lumen-voice-data-manifest.json",
-                  "required": "lumen-voice-yar",
-                  "sidecars": True,
-                  "pattern": re.compile(
-                      r"^lumen-voice-(?:yar|yar_premium|kira|kira_premium|mila|mila_premium)$"
-                  ),
-                  "output_re": re.compile(
-                      r"^lumen-voice-(?:yar|yar_premium|kira|kira_premium|mila|mila_premium)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "lumen-voice-yar",
-                      "lumen-voice-yar_premium",
-                      "lumen-voice-kira",
-                      "lumen-voice-kira_premium",
-                      "lumen-voice-mila",
-                      "lumen-voice-mila_premium",
-                  },
-              },
-              "vesper": {
-                  "recipe": "vesper-voice-pack-release-v1",
-                  "manifest": "vesper-voice-data-manifest.json",
-                  "required": "vesper-voice-mark",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^vesper-voice-(?:mark|taya)$"),
-                  "output_re": re.compile(
-                      r"^vesper-voice-(?:mark|taya)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "vesper-voice-mark",
-                      "vesper-voice-taya",
-                  },
-              },
-              "zarya": {
-                  "recipe": "zarya-voice-pack-release-v1",
-                  "manifest": "zarya-voice-data-manifest.json",
-                  "required": "zarya-voice-sonya",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^zarya-voice-sonya$"),
-                  "output_re": re.compile(
-                      r"^zarya-voice-sonya-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "zarya-voice-sonya",
-                  },
-              },
-              "kadet": {
-                  "recipe": "kadet-voice-pack-release-v1",
-                  "manifest": "kadet-voice-data-manifest.json",
-                  "required": "kadet-voice-egor",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^kadet-voice-egor$"),
-                  "output_re": re.compile(
-                      r"^kadet-voice-egor-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "kadet-voice-egor",
-                  },
-              },
-              "largo": {
-                  "recipe": "largo-voice-pack-release-v1",
-                  "manifest": "largo-voice-data-manifest.json",
-                  "required": "largo-voice-lina",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^largo-voice-(?:lina|dan)$"),
-                  "output_re": re.compile(
-                      r"^largo-voice-(?:lina|dan)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "largo-voice-lina",
-                      "largo-voice-dan",
-                  },
-              },
-              "tremola": {
-                  "recipe": "tremola-voice-pack-release-v1",
-                  "manifest": "tremola-voice-data-manifest.json",
-                  "required": "tremola-voice-full",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^tremola-voice-full$"),
-                  "output_re": re.compile(
-                      r"^tremola-voice-full-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "tremola-voice-full",
-                  },
-              },
-              "piper-streaming": {
-                  "recipe": "split-streaming-bundle-v1",
-                  "manifest": "piper-streaming-models-manifest.json",
-                  "required": "piper-streaming-ru_RU-irina-medium",
-                  "sidecars": True,
-                  "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
-                  "output_re": re.compile(
-                      r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
-                  ),
-                  "need_voice": False,
-                  "expected_ids": {
-                      "piper-streaming-de_DE-thorsten-medium",
-                      "piper-streaming-en_US-amy-low",
-                      "piper-streaming-en_US-lessac-medium",
-                      "piper-streaming-ru_RU-dmitri-medium",
-                      "piper-streaming-ru_RU-irina-medium",
-                  },
-              },
+          stage="build/plugin-catalog-build"
+          key="${RUNNER_TEMP}/voicego-smoke-ed25519-${GITHUB_RUN_ID:-local}.pem"
+          cleanup_smoke_key() {
+            if [ -e "${key}" ]; then
+              shred -u "${key}" 2>/dev/null || rm -f "${key}"
+            fi
+            rm -rf build/catalog-smoke-signed build/catalog-work-smoke
           }
+          trap cleanup_smoke_key EXIT
+          (umask 077; openssl genpkey -algorithm Ed25519 -out "${key}")
+          chmod 600 "${key}"
+          rm -rf build/catalog-smoke-signed build/catalog-work-smoke "${stage}/smoke-catalog"
+          mkdir -p build/base-downloads
+          python3 -B scripts/plugin_catalog_assemble.py build-catalog \
+            --plan build/publish-plan/plan.json \
+            --stage "${stage}" \
+            --native-root build/native-artifacts \
+            --base-index build/publish-plan/base-trio/plugin-index-v2.json \
+            --base-sums build/publish-plan/base-trio/SHA256SUMS \
+            --out-dir build/catalog-smoke-signed \
+            --work-dir build/catalog-work-smoke \
+            --url-base "${CATALOG_URL_BASE}" \
+            --mode smoke \
+            --signing-key "${key}" \
+            --key-id smoke-ephemeral
+          python3 -B - <<'PY' > build/smoke-limit-args
+          import sys
+          sys.path.insert(0, "scripts")
+          import plugin_catalog_base_release as br
+          for engine, ids in sorted(br.SMOKE_DATA_ASSETS.items()):
+              print("--limit-assets")
+              print(f"{engine}={','.join(ids)}")
+          PY
+          mapfile -t limit_args < build/smoke-limit-args
+          python3 -B contrib/build/smoke/rewrite_smoke_catalog.py \
+            --signed-dir build/catalog-smoke-signed \
+            --stage "${stage}" \
+            --arches "${PLAN_ARCHES}" \
+            --engines "${SMOKE_CATALOG_ENGINES}" \
+            --out "${stage}/smoke-catalog" \
+            --key "${key}" \
+            --key-id smoke-ephemeral \
+            --url-base http://127.0.0.1:18080/ \
+            --catalog-url-base "${CATALOG_URL_BASE}" \
+            --base-key-id "${CATALOG_KEY_ID}" \
+            --base-public-key "${CATALOG_PUBLIC_KEY_B64}" \
+            --base-dir build/base-downloads \
+            "${limit_args[@]}"
+          test -f "${stage}/smoke-catalog/plugin-index-v2.json"
+          test -f "${stage}/smoke-catalog/plugin-index-v2.json.sig"
+          test -f "${stage}/smoke-catalog/trust-key.json"
+          if grep -q 'BEGIN .*PRIVATE KEY' "${stage}/smoke-catalog/trust-key.json"; then
+            echo "smoke catalog unexpectedly contains private key material" >&2
+            exit 1
+          fi
+          rm -rf build/catalog-smoke-signed build/catalog-work-smoke
+          if [ -e "${key}" ]; then
+            shred -u "${key}" 2>/dev/null || rm -f "${key}"
+          fi
 
-          def fail(message: str) -> None:
-              print(f"data asset verification failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
+      - name: Fetch selected piper model for smoke
+        env:
+          SMOKE_CATALOG_ENGINES: ${{ needs.plan.outputs.smoke_catalog_engines }}
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf "${stage}/smoke-assets/piper"
+          mkdir -p "${stage}/smoke-assets/piper"
+          if printf '%s\n' "${SMOKE_CATALOG_ENGINES}" | tr ',' '\n' | grep -qx piper; then
+            python3 -B contrib/build/smoke/fetch_piper_models.py \
+              --lock plugins/upstreams.lock.json \
+              --out "${stage}/smoke-assets/piper" \
+              --only vits-piper-ru_RU-irina-medium.tar.bz2
+          fi
 
-          def check_regular(path: Path, what: str) -> None:
-              try:
-                  mode = path.lstat().st_mode
-              except OSError as exc:
-                  fail(f"cannot stat {what} {path}: {exc}")
-              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-                  fail(f"{what} must be a regular non-symlink file: {path}")
+      - name: Prepare slim smoke staging tree
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf build/smoke-pack
+          mkdir -p build/smoke-pack
+          python3 -B scripts/plugin_catalog_smoke_stage.py prepare \
+            --smoke-catalog "${stage}/smoke-catalog" \
+            --stage "${stage}" \
+            --out build/smoke-pack/plugin-catalog-build
+          test -d build/smoke-pack/plugin-catalog-build/smoke-catalog
+          test -d build/smoke-pack/plugin-catalog-build/catalog
+          test -d build/smoke-pack/plugin-catalog-build/smoke-assets/piper
 
-          def check_dir(path: Path, what: str) -> None:
-              try:
-                  mode = path.lstat().st_mode
-              except OSError as exc:
-                  fail(f"cannot stat {what} {path}: {exc}")
-              if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-                  fail(f"{what} must be a real directory: {path}")
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          snapshots: list[dict[str, dict]] = []
-          built_for_lock: dict[str, dict[str, dict]] = {}
-          for label, data_root in ROOTS:
-              check_dir(data_root, f"{label} data asset root")
-              built: dict[str, dict[str, dict]] = {}
-              snapshot: dict[str, dict] = {}
-              for engine, spec in SPECS.items():
-                  root = data_root / engine
-                  check_dir(root, f"{label} {engine} data asset dir")
-                  manifest_path = root / spec["manifest"]
-                  check_regular(manifest_path, f"{label} {engine} manifest")
-                  try:
-                      doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-                  except Exception as exc:
-                      fail(f"invalid {label} {engine} manifest {manifest_path}: {exc}")
-                  if not isinstance(doc, dict):
-                      fail(f"{label} {engine} manifest must be a JSON object")
-                  if doc.get("schema_version") != 1:
-                      fail(f"{label} {engine} manifest schema_version must be 1")
-                  if doc.get("dry_run"):
-                      fail(f"{label} {engine} manifest is a dry-run preview")
-                  recipe = doc.get("recipe", doc.get("build_recipe"))
-                  if recipe != spec["recipe"]:
-                      fail(f"{label} {engine} manifest recipe {recipe!r} != {spec['recipe']!r}")
-                  assets = doc.get("assets")
-                  if not isinstance(assets, list) or not assets:
-                      fail(f"{label} {engine} manifest assets must be a non-empty list")
-                  engine_assets: dict[str, dict] = {}
-                  expected_names = {spec["manifest"]}
-                  for index, asset in enumerate(assets):
-                      where = f"{label} {engine} manifest assets[{index}]"
-                      if not isinstance(asset, dict):
-                          fail(f"{where} must be an object")
-                      asset_id = asset.get("id")
-                      version = asset.get("asset_version")
-                      if not isinstance(asset_id, str) or not spec["pattern"].match(asset_id):
-                          fail(f"{where} has invalid id {asset_id!r}")
-                      if not isinstance(version, str) or not re.fullmatch(
-                          r"[0-9]+\.[0-9]+\.[0-9]+", version
-                      ):
-                          fail(f"{where} has invalid asset_version {version!r}")
-                      archive = asset.get("archive")
-                      expected_archive = f"{asset_id}-{version}.tar.gz"
-                      if archive != expected_archive:
-                          fail(f"{where} archive {archive!r} != {expected_archive!r}")
-                      sha = asset.get("sha256")
-                      if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                          fail(f"{where} has invalid sha256")
-                      size = asset.get("size")
-                      if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                          fail(f"{where} has invalid size")
-                      if asset_id in engine_assets:
-                          fail(f"{label} {engine} manifest duplicates asset id {asset_id!r}")
-                      archive_path = root / archive
-                      check_regular(archive_path, f"{label} {engine} data archive")
-                      actual_sha = sha256_file(archive_path)
-                      actual_size = archive_path.stat().st_size
-                      if actual_sha != sha or actual_size != size:
-                          fail(
-                              f"{label} {engine} archive {archive} mismatch: manifest "
-                              f"{sha}/{size}, actual {actual_sha}/{actual_size}"
-                          )
-                      engine_assets[asset_id] = {
-                          "archive": archive,
-                          "sha256": sha,
-                          "size": size,
-                      }
-                      expected_names.add(archive)
-                      if spec.get("sidecars"):
-                          sidecar = archive + ".sha256"
-                          sidecar_path = root / sidecar
-                          check_regular(sidecar_path, f"{label} {engine} data sidecar")
-                          if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode(
-                              "ascii"
-                          ):
-                              fail(
-                                  f"{label} {engine} data sidecar {sidecar} does not "
-                                  f"match archive {archive} sha256"
-                              )
-                          expected_names.add(sidecar)
-                      snapshot[archive] = {
-                          "sha256": actual_sha,
-                          "size": actual_size,
-                      }
-                  if spec["required"] not in engine_assets:
-                      fail(f"{label} {engine} manifest is missing required asset {spec['required']!r}")
-                  if engine == "rhvoice":
-                      voices = [aid for aid in engine_assets if aid.startswith("rhvoice-voice-")]
-                      if not voices:
-                          fail(f"{label} rhvoice manifest contains no rhvoice-voice-* asset")
-                  if engine == "espeak" and set(engine_assets) != {"espeak-data"}:
-                      fail(f"{label} espeak manifest must contain only espeak-data")
-                  if engine == "espeak-ng" and set(engine_assets) != {"espeak-ng-data"}:
-                      fail(f"{label} espeak-ng manifest must contain only espeak-ng-data")
-                  if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
-                      fail(f"{label} newfon manifest must contain only newfon-rulex-data")
-                  if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} piper-streaming manifest asset ids do not match "
-                          "the expected five voices"
-                      )
-                  if engine == "granit" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} granit manifest asset ids do not match "
-                          "the expected three Miron voices"
-                      )
-                  if engine == "lumen" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} lumen manifest asset ids do not match "
-                          "the expected six Lumen voices"
-                      )
-                  if engine == "vesper" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} vesper manifest asset ids do not match "
-                          "the expected two Vesper voices"
-                      )
-                  if engine == "zarya" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} zarya manifest asset ids do not match "
-                          "the expected Sonya voice"
-                      )
-                  if engine == "kadet" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} kadet manifest asset ids do not match "
-                          "the expected Egor voice"
-                      )
-                  if engine == "largo" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} largo manifest asset ids do not match "
-                          "the expected Lina and Dan voices"
-                      )
-                  if engine == "tremola" and set(engine_assets) != spec["expected_ids"]:
-                      fail(
-                          f"{label} tremola manifest asset ids do not match "
-                          "the expected full voice pack"
-                      )
-                  actual_names = set()
-                  for child in root.iterdir():
-                      check_regular(child, f"{label} {engine} data dir entry")
-                      actual_names.add(child.name)
-                  if actual_names != expected_names:
-                      fail(
-                          f"{label} {engine} data dir contents {sorted(actual_names)} != "
-                          f"expected {sorted(expected_names)}"
-                      )
-                  snapshot[spec["manifest"]] = {
-                      "sha256": sha256_file(manifest_path),
-                      "size": manifest_path.stat().st_size,
-                  }
-                  built[engine] = engine_assets
-              snapshots.append(snapshot)
-              if label == "staged":
-                  built_for_lock = built
-
-          if snapshots[0] != snapshots[1]:
-              only_staged = sorted(set(snapshots[0]) - set(snapshots[1]))
-              only_repro = sorted(set(snapshots[1]) - set(snapshots[0]))
-              changed = sorted(
-                  name
-                  for name in set(snapshots[0]) & set(snapshots[1])
-                  if snapshots[0][name] != snapshots[1][name]
-              )
-              fail(
-                "reproduced data assets differ from the build artifact: "
-                f"staged_only={only_staged} repro_only={only_repro} changed={changed}"
-              )
-
-          lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
-          seen_outputs = {engine: set() for engine in SPECS}
-          for entry in lock_doc.get("entries", []):
-              if not isinstance(entry, dict):
-                  continue
-              artifacts = entry.get("expected_artifacts", []) or []
-              if not isinstance(artifacts, list):
-                  fail(f"lock entry {entry.get('id')!r}: expected_artifacts must be a list")
-              for artifact in artifacts:
-                  if not isinstance(artifact, dict):
-                      fail(f"lock entry {entry.get('id')!r}: expected_artifacts entry must be an object")
-                  artifact_id = artifact.get("id")
-                  archive = artifact.get("archive")
-                  url = artifact.get("url")
-                  url_base = None
-                  if isinstance(url, str):
-                      url_base = posixpath.basename(urllib.parse.urlparse(url).path)
-                      if not url_base:
-                          fail(f"lock artifact {artifact_id!r}: url has no file name")
-                  if isinstance(archive, str) and archive:
-                      if url_base is not None and url_base != archive:
-                          fail(
-                              f"lock artifact {artifact_id!r}: archive {archive!r} != "
-                              f"URL basename {url_base!r}"
-                          )
-                      base = archive
-                  else:
-                      base = url_base
-
-                  target_engine = None
-                  target_asset_id = None
-                  target_asset = None
-                  if isinstance(artifact_id, str):
-                      for engine in SPECS:
-                          if artifact_id in built_for_lock[engine]:
-                              target_engine = engine
-                              target_asset_id = artifact_id
-                              target_asset = built_for_lock[engine][artifact_id]
-                              break
-                  if target_engine is None and isinstance(base, str):
-                      for engine in SPECS:
-                          for candidate_id, asset in built_for_lock[engine].items():
-                              if base == asset["archive"]:
-                                  target_engine = engine
-                                  target_asset_id = candidate_id
-                                  target_asset = asset
-                                  break
-                          if target_engine is not None:
-                              break
-
-                  output_like_engines: list[str] = []
-                  if target_engine is not None:
-                      output_like_engines = [target_engine]
-                  elif isinstance(base, str):
-                      for engine, spec in SPECS.items():
-                          output_like = bool(spec["output_re"].match(base))
-                          if engine == "rhvoice" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  ("rhvoice-lang-", "rhvoice-voice-")
-                              )
-                          if engine == "espeak" and artifact_id == "espeak-data":
-                              output_like = True
-                          if engine == "espeak-ng" and artifact_id == "espeak-ng-data":
-                              output_like = True
-                          if engine == "newfon" and artifact_id == "newfon-rulex-data":
-                              output_like = True
-                          if engine == "piper-streaming" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  "piper-streaming-"
-                              )
-                          if engine == "granit" and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(
-                                  "granit-voice-"
-                              )
-                          if engine in ("lumen", "vesper", "zarya", "kadet", "largo", "tremola") and isinstance(artifact_id, str):
-                              output_like = output_like or artifact_id.startswith(f"{engine}-voice-")
-                          if output_like:
-                              output_like_engines.append(engine)
-                  elif isinstance(artifact_id, str):
-                      if artifact_id.startswith(("rhvoice-lang-", "rhvoice-voice-")):
-                          output_like_engines.append("rhvoice")
-                      elif artifact_id == "espeak-data":
-                          output_like_engines.append("espeak")
-                      elif artifact_id == "espeak-ng-data":
-                          output_like_engines.append("espeak-ng")
-                      elif artifact_id == "newfon-rulex-data":
-                          output_like_engines.append("newfon")
-                      elif artifact_id.startswith("piper-streaming-"):
-                          output_like_engines.append("piper-streaming")
-                      elif artifact_id.startswith("granit-voice-"):
-                          output_like_engines.append("granit")
-                      elif artifact_id.startswith(("lumen-voice-", "vesper-voice-", "zarya-voice-", "largo-voice-", "kadet-voice-", "tremola-voice-")):
-                          output_like_engines.append(artifact_id.split("-", 1)[0])
-
-                  if target_engine is None:
-                      if output_like_engines:
-                          fail(
-                              f"lock entry {entry.get('id')!r} expects "
-                              f"{', '.join(output_like_engines)} output artifact "
-                              f"{artifact_id!r} ({base!r}) that was not built"
-                          )
-                      continue
-
-                  if base != target_asset["archive"]:
-                      fail(
-                          f"lock artifact {artifact_id!r} name {base!r} != built "
-                          f"archive {target_asset['archive']!r}"
-                      )
-                  needs_pin = artifact.get("needs_pin", False)
-                  if not isinstance(needs_pin, bool):
-                      fail(f"lock artifact {artifact_id!r}: needs_pin must be boolean")
-                  if needs_pin:
-                      if artifact.get("sha256") is not None or artifact.get("size") is not None:
-                          fail(
-                              f"lock artifact {artifact_id!r} is marked needs_pin but "
-                              "declares sha256/size"
-                          )
-                      seen_outputs[target_engine].add(target_asset_id)
-                      continue
-                  sha = artifact.get("sha256")
-                  size = artifact.get("size")
-                  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                      fail(f"lock artifact {artifact_id!r}: invalid pinned sha256")
-                  if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-                      fail(f"lock artifact {artifact_id!r}: invalid pinned size")
-                  if sha != target_asset["sha256"] or size != target_asset["size"]:
-                      fail(
-                          f"lock expected artifact {artifact_id!r} ({base}) "
-                          "sha256/size does not match the built data archive"
-                      )
-                  seen_outputs[target_engine].add(target_asset_id)
-          for engine, assets in built_for_lock.items():
-              missing = sorted(set(assets) - seen_outputs[engine])
-              if missing:
-                  fail(
-                      f"lock does not declare built {engine} output artifact(s): "
-                      + ", ".join(missing)
-                  )
-
-          print(
-              "verified staged and reproduced data assets: "
-              + ", ".join(
-                  f"{engine}={len(assets)}"
-                  for engine, assets in sorted(built_for_lock.items())
-              )
+      - name: Pack catalog contract, smoke assets and tools
+        run: |
+          set -euo pipefail
+          stage="build/plugin-catalog-build"
+          rm -rf build/contract-pack build/artifact-tars
+          mkdir -p build/contract-pack/catalog-contract/base-trio \
+            build/contract-pack/catalog-contract/merged-index \
+            build/contract-pack/catalog-contract/data-manifests \
+            build/artifact-tars
+          cp -a build/publish-plan/plan.json build/contract-pack/catalog-contract/plan.json
+          cp -a build/publish-plan/base-assets.json build/contract-pack/catalog-contract/base-assets.json
+          cp -a build/publish-plan/base-trio/. build/contract-pack/catalog-contract/base-trio/
+          cp -a "${stage}/catalog/plugin-index-v2.json" \
+            build/contract-pack/catalog-contract/merged-index/plugin-index-v2.json
+          python3 -B - <<'PY'
+          import json
+          import shutil
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import plugin_catalog_assemble as assy
+          plan = json.loads(Path("build/publish-plan/plan.json").read_text(encoding="utf-8"))
+          contract = Path("build/contract-pack/catalog-contract")
+          for engine in plan.get("data_manifest_engines") or []:
+              engine = str(engine)
+              name = assy.DATA_MANIFEST_FILES[engine]
+              src = Path("build/plugin-catalog-build/data-assets") / engine / name
+              if not src.is_file():
+                  raise SystemExit(f"contract: missing data manifest {src}")
+              dest = contract / "data-manifests" / engine / name
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dest)
+          smoke_manifest = {
+              "schema_version": 1,
+              "smoke_catalog_engines": plan["smoke_catalog_engines"],
+              "rows": plan["smoke_matrix"],
+          }
+          (contract / "smoke-manifest.json").write_text(
+              json.dumps(smoke_manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
           )
           PY
-
-      - name: Reconstruct native inputs and verify staged contract
-        run: |
-          set -euo pipefail
-          stage="build/plugin-catalog-build"
-          rm -rf build/reconstructed-native
-          for arch in amd64 arm64; do
-            python3 -B contrib/build/smoke/prepare_catalog_inputs.py \
-              --native-root build/native-artifacts \
-              --engines rhvoice,piper,piper-streaming,newfon,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola \
-              --arch "${arch}" \
-              --out "build/reconstructed-native/${arch}"
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              diff -rq --no-dereference \
-                "build/reconstructed-native/${arch}/${engine}" \
-                "${stage}/bundles/${arch}/${engine}"
-              cmp "build/reconstructed-native/${arch}/host-requirements/${engine}.host-requirements.json" \
-                "${stage}/host-requirements/${arch}/${engine}.host-requirements.json"
-            done
-            cmp "build/native-artifacts/native-espeak-${arch}/espeak.host-requirements.json" \
-              "${stage}/host-requirements/${arch}/espeak.host-requirements.json"
-          done
-          python3 -B contrib/build/smoke/verify_stage.py \
-            --stage "${stage}" \
-            --arch amd64,arm64 \
-            --native-root build/native-artifacts \
-            --lock plugins/upstreams.lock.json
-
-      - name: Reproduce unsigned catalog from staged inputs
-        run: |
-          set -euo pipefail
-          stage="build/plugin-catalog-build"
-          out_dir="build/catalog-repro-unsigned"
-          rm -rf "${out_dir}"
-          mkdir -p "${out_dir}"
-          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
-          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
-          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
-          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
-          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
-          lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
-          vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
-          zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
-          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
-          largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
-          tremola_manifest="${stage}/data-assets/tremola/tremola-voice-data-manifest.json"
-          test -s "${rhvoice_manifest}"
-          test -s "${espeak_manifest}"
-          test -s "${espeak_ng_manifest}"
-          test -s "${newfon_manifest}"
-          test -s "${piper_streaming_manifest}"
-          test -s "${granit_manifest}"
-          test -s "${lumen_manifest}"
-          test -s "${vesper_manifest}"
-          test -s "${zarya_manifest}"
-          test -s "${kadet_manifest}"
-          test -s "${largo_manifest}"
-          test -s "${tremola_manifest}"
-          catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola
-            --data-manifest "rhvoice=${rhvoice_manifest}"
-            --data-manifest "espeak=${espeak_manifest}"
-            --data-manifest "espeak-ng=${espeak_ng_manifest}"
-            --data-manifest "newfon=${newfon_manifest}"
-            --data-manifest "piper-streaming=${piper_streaming_manifest}"
-            --data-manifest "granit=${granit_manifest}"
-            --data-manifest "lumen=${lumen_manifest}"
-            --data-manifest "vesper=${vesper_manifest}"
-            --data-manifest "zarya=${zarya_manifest}"
-            --data-manifest "kadet=${kadet_manifest}"
-            --data-manifest "largo=${largo_manifest}"
-            --data-manifest "tremola=${tremola_manifest}"
-            --require-pinned-revisions
-            --url-base "${CATALOG_URL_BASE}"
-            --out-dir "${out_dir}"
-            --work-dir build/catalog-work-repro-unsigned
-            --force
-            --allow-unsigned
-          )
-          for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
-              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
-            done
-            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
-            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
-          done
-          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
-          test -f "${out_dir}/plugin-index-v2.json"
-          if [ -e "${out_dir}/plugin-index-v2.json.sig" ]; then
-            echo "reproduced unsigned catalog unexpectedly contains a signature" >&2
-            exit 1
-          fi
-          if find "${out_dir}" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
-            echo "reproduced unsigned catalog unexpectedly contains frozen v1 index files" >&2
-            exit 1
-          fi
-          diff -rq --no-dereference "${stage}/catalog" "${out_dir}"
-          python3 -B contrib/build/smoke/verify_stage.py \
-            --stage "${stage}" \
-            --arch amd64,arm64 \
-            --catalog-dir "${out_dir}" \
-            --native-root build/native-artifacts \
-            --lock plugins/upstreams.lock.json
-
-      - name: Pack reproduced unsigned catalog artifact
-        run: |
-          set -euo pipefail
-          rm -rf build/artifact-tars
-          mkdir -p build/artifact-tars
           bash contrib/build/smoke/artifact_handoff.sh pack \
-            build catalog-repro-unsigned \
-            build/artifact-tars/catalog-repro-unsigned.tar
+            build/contract-pack catalog-contract \
+            build/artifact-tars/catalog-contract.tar
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build/smoke-pack plugin-catalog-build \
+            build/artifact-tars/smoke-assets.tar
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build catalog-tools build/artifact-tars/catalog-tools.tar
 
-      - name: Upload reproduced unsigned catalog
+      - name: Upload catalog contract
         uses: actions/upload-artifact@v4
         with:
-          name: catalog-repro-unsigned
-          path: build/artifact-tars/catalog-repro-unsigned.tar
+          name: catalog-contract
+          path: build/artifact-tars/catalog-contract.tar
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload smoke assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-assets
+          path: build/artifact-tars/smoke-assets.tar
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload catalog tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-tools
+          path: build/artifact-tars/catalog-tools.tar
           retention-days: 14
           if-no-files-found: error
 
 
-  smoke:
-    name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
-    needs: [verify-lock, build-data-and-catalog]
+  reproduce-native:
+    name: reproduce native / ${{ matrix.engine }} / ${{ matrix.arch }}
+    needs: [verify-lock, plan]
     if: >-
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_native == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.reproduce_native_json) }}
+    uses: ./.github/workflows/engine-build.yml
+    with:
+      engine: ${{ matrix.engine }}
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
+      upload: true
+      artifact_prefix: repro-native
+
+
+  reproduce-data:
+    name: reproduce data / ${{ matrix.target }}
+    needs: [verify-lock, plan]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_data == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.data_matrix) }}
+    uses: ./.github/workflows/data-assets.yml
+    with:
+      target: ${{ matrix.target }}
+      engines: ${{ matrix.engines }}
+      runner: ${{ matrix.runner }}
+      upload: true
+      artifact_prefix: repro-data
+
+
+  verify-reproduce:
+    name: reproduce / verify merged catalog
+    needs: [verify-lock, plan, assemble-catalog, reproduce-native, reproduce-data]
+    if: >-
+      always() &&
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true' &&
+      needs.assemble-catalog.result == 'success' &&
+      (needs.reproduce-native.result == 'success' || needs.reproduce-native.result == 'skipped') &&
+      (needs.reproduce-data.result == 'success' || needs.reproduce-data.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare CI scratch root
+        run: |
+          set -euo pipefail
+          root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+          mkdir -p "$root"
+          chmod 700 "$root"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.5"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-contract
+          path: build/artifact-downloads/catalog-contract
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_native == 'true'
+        with:
+          pattern: native-*
+          path: build/artifact-downloads/native
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_native == 'true'
+        with:
+          pattern: repro-native-*
+          path: build/artifact-downloads/repro-native
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_data == 'true'
+        with:
+          pattern: data-*
+          path: build/artifact-downloads/data
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_data == 'true'
+        with:
+          pattern: repro-data-*
+          path: build/artifact-downloads/repro-data
+          merge-multiple: true
+
+      - name: Extract reproduced artifacts for catalog rebuild
+        run: |
+          set -euo pipefail
+          rm -rf build/catalog-contract build/repro-native-artifacts build/repro-stage build/repro-work
+          mkdir -p build/catalog-contract build/repro-native-artifacts build/repro-stage/data-assets \
+            build/artifact-downloads/native build/artifact-downloads/repro-native \
+            build/artifact-downloads/data build/artifact-downloads/repro-data
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/catalog-contract/catalog-contract.tar \
+            build catalog-contract
+          shopt -s nullglob
+          for archive in build/artifact-downloads/repro-native/native-*.tar; do
+            name="$(basename "${archive}" .tar)"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" build/repro-native-artifacts "${name}"
+          done
+          rm -rf build/repro-data-extract
+          index=0
+          for archive in build/artifact-downloads/repro-data/data-*.tar; do
+            test -f "${archive}"
+            tmp="build/repro-data-extract/${index}"
+            mkdir -p "${tmp}"
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              "${archive}" "${tmp}" data-assets
+            cp -a "${tmp}/data-assets/." build/repro-stage/data-assets/
+            index=$((index + 1))
+          done
+          rm -rf build/repro-data-extract
+          python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path("build/catalog-contract/plan.json").read_text(encoding="utf-8"))
+          wanted = set(plan.get("data_manifest_engines") or [])
+          root = Path("build/repro-stage/data-assets")
+          actual = {child.name for child in root.iterdir() if child.is_dir()}
+          if actual != wanted:
+              raise SystemExit(
+                  f"reproduced data engines {sorted(actual)} != planned {sorted(wanted)}"
+              )
+          if plan.get("has_native"):
+              names = {
+                  f"native-{row['engine']}-{row['arch']}"
+                  for row in plan["build_matrix"]
+              }
+              actual_native = {p.name for p in Path("build/repro-native-artifacts").iterdir() if p.is_dir()}
+              if actual_native != names:
+                  raise SystemExit(
+                      f"reproduced native artifacts {sorted(actual_native)} != {sorted(names)}"
+                  )
+          PY
+
+      - name: Compare reproduced target artifacts
+        run: |
+          set -euo pipefail
+          python3 -B scripts/plugin_catalog_reproduce.py compare-artifacts \
+            --plan build/catalog-contract/plan.json \
+            --original-native build/artifact-downloads/native \
+            --repro-native build/artifact-downloads/repro-native \
+            --original-data build/artifact-downloads/data \
+            --repro-data build/artifact-downloads/repro-data
+
+      - name: Rebuild and compare merged unsigned catalog index
+        run: |
+          set -euo pipefail
+          python3 -B scripts/plugin_catalog_assemble.py build-catalog \
+            --plan build/catalog-contract/plan.json \
+            --stage build/repro-stage \
+            --native-root build/repro-native-artifacts \
+            --base-index build/catalog-contract/base-trio/plugin-index-v2.json \
+            --base-sums build/catalog-contract/base-trio/SHA256SUMS \
+            --out-dir build/repro-stage/catalog \
+            --work-dir build/repro-work \
+            --url-base "${CATALOG_URL_BASE}" \
+            --mode assemble
+          python3 -B scripts/plugin_catalog_reproduce.py compare-index \
+            --contract-index build/catalog-contract/merged-index/plugin-index-v2.json \
+            --rebuilt-index build/repro-stage/catalog/plugin-index-v2.json
+          python3 -B scripts/plugin_catalog_verify.py verify-catalog \
+            --catalog-dir build/repro-stage/catalog \
+            --base-index build/catalog-contract/base-trio/plugin-index-v2.json \
+            --base-sums build/catalog-contract/base-trio/SHA256SUMS \
+            --plan build/catalog-contract/plan.json \
+            --stage build/repro-stage
+
+
+  smoke:
+    name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
+    needs: [verify-lock, plan, assemble-catalog]
+    if: >-
+      always() &&
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true' &&
+      needs.assemble-catalog.result == 'success'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.verify-lock.outputs.smoke_matrix) }}
+      matrix: ${{ fromJson(needs.plan.outputs.smoke_matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2738,29 +1435,42 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: plugin-smoke-stage
-          path: build/artifact-downloads/plugin-smoke-stage
+          name: catalog-contract
+          path: build/artifact-downloads/catalog-contract
 
       - uses: actions/download-artifact@v4
         with:
-          name: plugin-smoke-tools
-          path: build/artifact-downloads/plugin-smoke-tools
+          name: smoke-assets
+          path: build/artifact-downloads/smoke-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-tools
+          path: build/artifact-downloads/catalog-tools
 
       - name: Extract catalog staging and smoke tools
         env:
           SMOKE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          rm -rf build/plugin-catalog-build build/smoke-tools
+          rm -rf build/plugin-catalog-build build/smoke-tools build/catalog-tools build/catalog-contract
           mkdir -p build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-smoke-stage/plugin-smoke-stage.tar \
+            build/artifact-downloads/catalog-contract/catalog-contract.tar \
+            build catalog-contract
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/smoke-assets/smoke-assets.tar \
             build plugin-catalog-build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-smoke-tools/plugin-smoke-tools.tar \
-            build smoke-tools
+            build/artifact-downloads/catalog-tools/catalog-tools.tar \
+            build catalog-tools
+          cp -al build/catalog-tools/cli build/plugin-catalog-build/cli
+          cp -al build/catalog-tools/smoke-tools build/smoke-tools
+          test -f build/catalog-contract/plan.json
           test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicego"
           test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicegod"
+          test -f build/plugin-catalog-build/smoke-catalog/plugin-index-v2.json
+          test -f build/plugin-catalog-build/smoke-catalog/trust-key.json
           for tool in ssip-probe smoke-asset-server smoke-elfcheck smoke-runtime-check; do
             test -x "build/smoke-tools/${SMOKE_ARCH}/bin/${tool}"
           done
@@ -2785,6 +1495,7 @@ jobs:
           SMOKE_ARCH: ${{ matrix.arch }}
           SMOKE_ROLE: ${{ matrix.role }}
           SMOKE_GLIBC: ${{ matrix.glibc }}
+          SMOKE_ENGINES: ${{ matrix.canonical != '' && matrix.canonical || matrix.engines }}
         run: |
           set -euo pipefail
           uid="$(id -u)"
@@ -2816,15 +1527,23 @@ jobs:
               --image-id "${SMOKE_ID}" \
               --role "${SMOKE_ROLE}" \
               --glibc "${SMOKE_GLIBC}" \
+              --engines "${SMOKE_ENGINES}" \
               "${extra[@]}"
+
 
   sign-publish:
     name: sign / verify / publish
-    needs: [verify-lock, build-native, build-data-and-catalog, verify-reproduce, smoke]
+    needs: [verify-lock, plan, assemble-catalog, verify-reproduce, smoke]
     if: >-
+      always() &&
       github.repository == 'Ravino/voicego' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) ||
-       github.ref_type == 'tag')
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true' &&
+      needs.assemble-catalog.result == 'success' &&
+      needs.verify-reproduce.result == 'success' &&
+      needs.smoke.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: plugin-catalog
@@ -2846,59 +1565,155 @@ jobs:
         with:
           python-version: "3.13.5"
 
-      - uses: actions/download-artifact@v4
+      - name: Download catalog contract
+        uses: actions/download-artifact@v4
         with:
-          name: plugin-catalog-build
-          path: build/artifact-downloads/plugin-catalog-build
-
-      - uses: actions/download-artifact@v4
+          name: catalog-contract
+          path: build/artifact-downloads/catalog-contract
+      - name: Download catalog tools
+        uses: actions/download-artifact@v4
+        with:
+          name: catalog-tools
+          path: build/artifact-downloads/catalog-tools
+      - name: Download target native artifacts
+        if: needs.plan.outputs.has_native == 'true'
+        uses: actions/download-artifact@v4
         with:
           pattern: native-*
           path: build/artifact-downloads/native
           merge-multiple: true
-
-      - uses: actions/download-artifact@v4
+      - name: Download target data artifacts
+        if: needs.plan.outputs.has_data == 'true'
+        uses: actions/download-artifact@v4
         with:
-          name: catalog-repro-unsigned
-          path: build/artifact-downloads/catalog-repro-unsigned
-
-      - name: Extract catalog staging and native artifacts
+          pattern: data-*
+          path: build/artifact-downloads/data
+          merge-multiple: true
+      - name: Extract contract and target artifacts
+        env:
+          HAS_NATIVE: ${{ needs.plan.outputs.has_native }}
+          HAS_DATA: ${{ needs.plan.outputs.has_data }}
         run: |
           set -euo pipefail
-          rm -rf build/plugin-catalog-build build/native-artifacts
-          mkdir -p build/plugin-catalog-build build/native-artifacts
+          rm -rf build/catalog-contract build/catalog-tools build/native-artifacts build/plugin-catalog-build
+          mkdir -p build/native-artifacts build/plugin-catalog-build/data-assets
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/plugin-catalog-build/plugin-catalog-build.tar \
-            build plugin-catalog-build
-          count="$(find build/artifact-downloads/native -maxdepth 1 -type f -name 'native-*.tar' | wc -l)"
-          test "${count}" -eq 26
-          for arch in amd64 arm64; do
-            for engine in espeak rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              name="native-${engine}-${arch}"
-              archive="build/artifact-downloads/native/${name}.tar"
-              test -f "${archive}"
+            build/artifact-downloads/catalog-contract/catalog-contract.tar \
+            build catalog-contract
+          bash contrib/build/smoke/artifact_handoff.sh unpack \
+            build/artifact-downloads/catalog-tools/catalog-tools.tar \
+            build catalog-tools
+          test -f build/catalog-contract/plan.json
+          test -x build/catalog-tools/cli/amd64/voicego
+          plan=build/catalog-contract/plan.json
+          if [ "${HAS_NATIVE}" = "true" ]; then
+            expected="$(python3 -B -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["build_matrix"]))' "${plan}")"
+            shopt -s nullglob
+            archives=(build/artifact-downloads/native/native-*.tar)
+            test "${#archives[@]}" -eq "${expected}"
+            for archive in "${archives[@]}"; do
+              name="$(basename "${archive}" .tar)"
               bash contrib/build/smoke/artifact_handoff.sh unpack \
                 "${archive}" build/native-artifacts "${name}"
-              test -d "build/native-artifacts/${name}/${engine}-bundle"
             done
-            test -x "build/plugin-catalog-build/cli/${arch}/voicego"
-            test -x "build/plugin-catalog-build/cli/${arch}/voicegod"
-          done
-
-      - name: Extract reproduced unsigned catalog
+          fi
+          if [ "${HAS_DATA}" = "true" ]; then
+            expected="$(python3 -B -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["data_matrix"]))' "${plan}")"
+            shopt -s nullglob
+            archives=(build/artifact-downloads/data/data-*.tar)
+            test "${#archives[@]}" -eq "${expected}"
+            rm -rf build/data-extract
+            index=0
+            for archive in "${archives[@]}"; do
+              tmp="build/data-extract/${index}"
+              mkdir -p "${tmp}"
+              bash contrib/build/smoke/artifact_handoff.sh unpack \
+                "${archive}" "${tmp}" data-assets
+              cp -a "${tmp}/data-assets/." build/plugin-catalog-build/data-assets/
+              index=$((index + 1))
+            done
+            rm -rf build/data-extract
+            python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path("build/catalog-contract/plan.json").read_text(encoding="utf-8"))
+          wanted = set(plan.get("data_manifest_engines") or [])
+          root = Path("build/plugin-catalog-build/data-assets")
+          actual = {child.name for child in root.iterdir() if child.is_dir()}
+          if actual != wanted:
+              raise SystemExit(f"extracted data engines {sorted(actual)} != planned {sorted(wanted)}")
+          PY
+            engines="$(python3 -B -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["data_manifest_engines"]))' "${plan}")"
+            python3 -B scripts/verify_data_assets.py \
+              --data-root build/plugin-catalog-build/data-assets \
+              --lock plugins/upstreams.lock.json \
+              --engines "${engines}"
+          fi
+      - name: Fetch fresh base and verify base digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_INDEX_SHA256: ${{ needs.plan.outputs.base_index_sha256 }}
+          BASE_TRIO_SHA256: ${{ needs.plan.outputs.base_trio_sha256 }}
         run: |
           set -euo pipefail
-          rm -rf build/catalog-repro-unsigned
-          mkdir -p build/catalog-repro-unsigned
-          bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/catalog-repro-unsigned/catalog-repro-unsigned.tar \
-            build catalog-repro-unsigned
-          test -f build/catalog-repro-unsigned/plugin-index-v2.json
-          if [ -e build/catalog-repro-unsigned/plugin-index-v2.json.sig ]; then
-            echo "reproduced unsigned catalog unexpectedly contains a signature" >&2
-            exit 1
-          fi
-
+          rm -rf build/base-trio build/base-fetch
+          mkdir -p build/base-trio build/base-fetch
+          python3 -B scripts/plugin_catalog_base_release.py fetch-assets \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --tag "${CATALOG_RELEASE_TAG}" \
+            --out build/base-fetch/assets.json
+          gh release download "${CATALOG_RELEASE_TAG}" \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --pattern plugin-index-v2.json \
+            --pattern plugin-index-v2.json.sig \
+            --pattern SHA256SUMS \
+            --dir build/base-trio
+          python3 -B scripts/plugin_catalog_plan.py verify-base \
+            --base-dir build/base-trio \
+            --assets-json build/base-fetch/assets.json \
+            --trust-key-b64 "${CATALOG_PUBLIC_KEY_B64}" \
+            --trust-key-id "${CATALOG_KEY_ID}" \
+            --expected-index-sha256 "${BASE_INDEX_SHA256}" \
+            --expected-trio-sha256 "${BASE_TRIO_SHA256}"
+      - name: Archive previous mutable catalog trio
+        env:
+          BASE_INDEX_SHA256: ${{ needs.plan.outputs.base_index_sha256 }}
+          BASE_TRIO_SHA256: ${{ needs.plan.outputs.base_trio_sha256 }}
+        run: |
+          set -euo pipefail
+          rm -rf build/rollback-pack build/artifact-tars
+          mkdir -p build/rollback-pack/plugin-catalog-previous build/artifact-tars
+          cp -a build/base-trio/plugin-index-v2.json \
+            build/base-trio/plugin-index-v2.json.sig \
+            build/base-trio/SHA256SUMS \
+            build/rollback-pack/plugin-catalog-previous/
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          doc = {
+              "schema_version": 1,
+              "release_repo": os.environ["CATALOG_RELEASE_REPO"],
+              "release_tag": os.environ["CATALOG_RELEASE_TAG"],
+              "base_index_sha256": os.environ["BASE_INDEX_SHA256"],
+              "base_trio_sha256": os.environ["BASE_TRIO_SHA256"],
+              "files": ["plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"],
+              "restore": "upload these three mutable files with --clobber to roll back the catalog pointer trio",
+          }
+          Path("build/rollback-pack/plugin-catalog-previous/rollback.json").write_text(
+              json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PY
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build/rollback-pack plugin-catalog-previous \
+            build/artifact-tars/plugin-catalog-previous.tar
+      - name: Upload previous mutable catalog trio
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-catalog-previous
+          path: build/artifact-tars/plugin-catalog-previous.tar
+          retention-days: 30
+          if-no-files-found: error
       - name: Sign schema-2 catalog with isolated temporary key
         env:
           VOICEGO_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.VOICEGO_PLUGIN_SIGNING_KEY_PEM }}
@@ -2923,6 +1738,7 @@ jobs:
           trap 'exit 143' TERM
           trap 'exit 129' HUP
           ( umask 077; printf '%s\n' "${VOICEGO_PLUGIN_SIGNING_KEY_PEM}" > "${key_path}" )
+          unset VOICEGO_PLUGIN_SIGNING_KEY_PEM
           chmod 0600 "${key_path}"
           derived="$(openssl pkey -in "${key_path}" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0)"
           if [ "${derived}" != "${CATALOG_PUBLIC_KEY_B64}" ]; then
@@ -2930,323 +1746,65 @@ jobs:
             exit 1
           fi
           export VOICEGO_CATALOG_PUBLIC_KEY="${derived}"
-          stage="build/plugin-catalog-build"
-          out_dir="build/catalog-signed"
-          rm -rf "${out_dir}"
-          mkdir -p "${out_dir}"
-          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
-          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
-          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
-          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
-          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
-          lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
-          vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
-          zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
-          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
-          largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
-          tremola_manifest="${stage}/data-assets/tremola/tremola-voice-data-manifest.json"
-          test -s "${rhvoice_manifest}"
-          test -s "${espeak_manifest}"
-          test -s "${espeak_ng_manifest}"
-          test -s "${newfon_manifest}"
-          test -s "${piper_streaming_manifest}"
-          test -s "${granit_manifest}"
-          test -s "${lumen_manifest}"
-          test -s "${vesper_manifest}"
-          test -s "${zarya_manifest}"
-          test -s "${kadet_manifest}"
-          test -s "${largo_manifest}"
-          test -s "${tremola_manifest}"
-          catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola
-            --data-manifest "rhvoice=${rhvoice_manifest}"
-            --data-manifest "espeak=${espeak_manifest}"
-            --data-manifest "espeak-ng=${espeak_ng_manifest}"
-            --data-manifest "newfon=${newfon_manifest}"
-            --data-manifest "piper-streaming=${piper_streaming_manifest}"
-            --data-manifest "granit=${granit_manifest}"
-            --data-manifest "lumen=${lumen_manifest}"
-            --data-manifest "vesper=${vesper_manifest}"
-            --data-manifest "zarya=${zarya_manifest}"
-            --data-manifest "kadet=${kadet_manifest}"
-            --data-manifest "largo=${largo_manifest}"
-            --data-manifest "tremola=${tremola_manifest}"
-            --require-pinned-revisions
-            --url-base "${CATALOG_URL_BASE}"
-            --signing-key "${key_path}"
-            --key-id "${CATALOG_KEY_ID}"
-            --out-dir "${out_dir}"
-            --work-dir build/catalog-work-signed
-            --force
-          )
-          for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
-              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
-            done
-            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
-            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
-          done
-          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
-          # Shred/remove the key immediately after signing; the trap remains
-          # as the failure-path safety net.
+          rm -rf build/catalog-signed build/catalog-work-signed
+          mkdir -p build/catalog-signed
+          python3 -B scripts/plugin_catalog_assemble.py build-catalog \
+            --plan build/catalog-contract/plan.json \
+            --stage build/plugin-catalog-build \
+            --native-root build/native-artifacts \
+            --base-index build/base-trio/plugin-index-v2.json \
+            --base-sums build/base-trio/SHA256SUMS \
+            --out-dir build/catalog-signed \
+            --work-dir build/catalog-work-signed \
+            --url-base "${CATALOG_URL_BASE}" \
+            --mode signed \
+            --signing-key "${key_path}" \
+            --key-id "${CATALOG_KEY_ID}" \
+            --write-checksums
           cleanup
           trap - EXIT INT TERM HUP
-
       - name: Verify signed catalog and write checksums
         run: |
           set -euo pipefail
-          stage="build/plugin-catalog-build"
-          signed="build/catalog-signed"
-          host_arch="$(uname -m)"
-          case "${host_arch}" in
-            x86_64) cli_arch=amd64 ;;
-            aarch64|arm64) cli_arch=arm64 ;;
-            *) echo "unsupported host architecture: ${host_arch}" >&2; exit 1 ;;
-          esac
-          cli="${stage}/cli/${cli_arch}/voicego"
-          test -x "${cli}"
-          test -f "${signed}/plugin-index-v2.json"
-          test -f "${signed}/plugin-index-v2.json.sig"
-          if find "${signed}" -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
+          test -f build/catalog-signed/plugin-index-v2.json
+          test -f build/catalog-signed/plugin-index-v2.json.sig
+          test -s build/catalog-signed/SHA256SUMS
+          if find build/catalog-signed -maxdepth 1 -name 'plugin-index.json*' -print -quit | grep -q .; then
             echo "signed catalog unexpectedly contains frozen v1 index files" >&2
             exit 1
           fi
+          python3 -B scripts/plugin_catalog_verify.py verify-catalog \
+            --catalog-dir build/catalog-signed \
+            --base-index build/base-trio/plugin-index-v2.json \
+            --base-sums build/base-trio/SHA256SUMS \
+            --plan build/catalog-contract/plan.json \
+            --stage build/plugin-catalog-build \
+            --signed \
+            --trust-key-b64 "${CATALOG_PUBLIC_KEY_B64}" \
+            --trust-key-id "${CATALOG_KEY_ID}"
           python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
           import json
-          import re
-          import stat
-          import sys
-          import tarfile
+          import os
           from pathlib import Path
-
-          stage = Path("build/plugin-catalog-build")
-          signed = Path("build/catalog-signed")
-          unsigned = Path("build/catalog-repro-unsigned")
-          index_names = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
-          engine_asset_re = re.compile(
-              r"^(?:rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo|tremola)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$"
+          Path("build/trust-key.json").write_text(
+              json.dumps(
+                  {"key_id": os.environ["CATALOG_KEY_ID"], "public_key": os.environ["CATALOG_PUBLIC_KEY_B64"]},
+                  sort_keys=True,
+              ) + "\n",
+              encoding="utf-8",
           )
-
-          def fail(message: str) -> None:
-              print(f"signed catalog verification failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def check_regular(path: Path, what: str) -> None:
-              try:
-                  mode = path.lstat().st_mode
-              except OSError as exc:
-                  fail(f"cannot stat {what} {path}: {exc}")
-              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-                  fail(f"{what} must be a regular non-symlink file: {path}")
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          if (unsigned / "plugin-index-v2.json.sig").exists():
-              fail("reproduced unsigned catalog unexpectedly contains a signature")
-
-          def check_engine_archive(path: Path, what: str, *, want_signature: bool) -> None:
-              try:
-                  with tarfile.open(path, "r:gz") as tf:
-                      names = tf.getnames()
-              except (OSError, tarfile.TarError) as exc:
-                  fail(f"cannot inspect {what}: {exc}")
-              if names.count("plugin.json") != 1:
-                  fail(f"{what} must contain one plugin.json")
-              has_sig = names.count("plugin.json.sig")
-              if want_signature and has_sig != 1:
-                  fail(f"{what} is missing plugin.json.sig")
-              if not want_signature and has_sig != 0:
-                  fail(f"{what} unexpectedly contains plugin.json.sig")
-
-          signed_non_index = set()
-          for child in sorted(signed.iterdir()):
-              check_regular(child, "signed catalog entry")
-              if child.name in index_names:
-                  continue
-              signed_non_index.add(child.name)
-              other = unsigned / child.name
-              check_regular(other, "reproduced unsigned catalog entry")
-              if engine_asset_re.fullmatch(child.name):
-                  # The signed builder embeds plugin.json.sig into every engine
-                  # archive and rebuilds the archive and its sidecar, so these
-                  # bytes are expected to differ from the unsigned build.
-                  if child.name.endswith(".tar.gz"):
-                      check_engine_archive(child, f"signed engine archive {child.name}", want_signature=True)
-                      check_engine_archive(other, f"unsigned engine archive {child.name}", want_signature=False)
-                  continue
-              if child.stat().st_size != other.stat().st_size or sha256_file(child) != sha256_file(other):
-                  fail(f"signed catalog file differs from unsigned output: {child.name}")
-          for name in sorted(signed_non_index):
-              if not name.endswith(".sha256"):
-                  continue
-              archive_name = name[:-7]
-              if not engine_asset_re.fullmatch(archive_name):
-                  continue
-              for label, directory in (("signed", signed), ("unsigned", unsigned)):
-                  archive = directory / archive_name
-                  sidecar = directory / name
-                  check_regular(archive, f"{label} engine archive {archive_name}")
-                  check_regular(sidecar, f"{label} engine sidecar {name}")
-                  digest = sha256_file(archive)
-                  if sidecar.read_bytes() != f"{digest}  {archive_name}\n".encode("ascii"):
-                      fail(f"{label} engine sidecar does not match archive: {name}")
-          unsigned_non_index = set()
-          for child in sorted(unsigned.iterdir()):
-              check_regular(child, "reproduced unsigned catalog entry")
-              if child.name in index_names:
-                  continue
-              unsigned_non_index.add(child.name)
-          if signed_non_index != unsigned_non_index:
-              fail(
-                  "signed catalog file set differs from unsigned output: "
-                  f"signed_only={sorted(signed_non_index - unsigned_non_index)} "
-                  f"unsigned_only={sorted(unsigned_non_index - signed_non_index)}"
-              )
-
-          for engine, name in (
-              ("rhvoice", "rhvoice-data-manifest.json"),
-              ("espeak", "espeak-data-manifest.json"),
-              ("espeak-ng", "espeak-ng-data-manifest.json"),
-              ("newfon", "newfon-rulex-data-manifest.json"),
-              ("granit", "granit-voice-data-manifest.json"),
-              ("lumen", "lumen-voice-data-manifest.json"),
-              ("vesper", "vesper-voice-data-manifest.json"),
-              ("zarya", "zarya-voice-data-manifest.json"),
-              ("kadet", "kadet-voice-data-manifest.json"),
-              ("largo", "largo-voice-data-manifest.json"),
-              ("tremola", "tremola-voice-data-manifest.json"),
-              ("piper-streaming", "piper-streaming-models-manifest.json"),
-          ):
-              manifest = stage / "data-assets" / engine / name
-              check_regular(manifest, f"{engine} data manifest")
-              doc = json.loads(manifest.read_text(encoding="utf-8"))
-              for asset in doc.get("assets", []):
-                  archive = asset["archive"]
-                  sha = asset["sha256"]
-                  size = asset["size"]
-                  archive_path = signed / archive
-                  check_regular(archive_path, f"signed data archive {archive}")
-                  actual_size = archive_path.stat().st_size
-                  actual_sha = sha256_file(archive_path)
-                  if actual_sha != sha or actual_size != size:
-                      fail(f"signed data archive mismatch: {archive}")
-                  sidecar = signed / (archive + ".sha256")
-                  check_regular(sidecar, f"signed data sidecar {archive}.sha256")
-                  if sidecar.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
-                      fail(f"signed data sidecar mismatch: {archive}.sha256")
           PY
-          python3 -c 'import json,os,sys; json.dump({"key_id": os.environ["CATALOG_KEY_ID"], "public_key": os.environ["CATALOG_PUBLIC_KEY_B64"]}, open(sys.argv[1], "w"))' build/trust-key.json
+          cli="build/catalog-tools/cli/amd64/voicego"
+          test -x "${cli}"
           "${cli}" plugin search \
-            --index "${signed}/plugin-index-v2.json" \
+            --index build/catalog-signed/plugin-index-v2.json \
             --trust-key build/trust-key.json \
             --json > build/catalog-search.json
           for engine in rhvoice piper piper-streaming newfon espeak espeak-ng granit lumen vesper zarya kadet largo tremola; do
             "${cli}" plugin info "${engine}" \
-              --index "${signed}/plugin-index-v2.json" \
+              --index build/catalog-signed/plugin-index-v2.json \
               --trust-key build/trust-key.json >/dev/null
           done
-          (
-            cd "${signed}"
-            find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
-              | LC_ALL=C sort -z \
-              | xargs -0 sha256sum > SHA256SUMS
-          )
-          test -s "${signed}/SHA256SUMS"
-          python3 -B - <<'PY'
-          from __future__ import annotations
-          import hashlib
-          import re
-          import stat
-          import sys
-          from pathlib import Path
-
-          signed = Path("build/catalog-signed")
-
-          def fail(message: str) -> None:
-              print(f"checksum verification failed: {message}", file=sys.stderr)
-              raise SystemExit(1)
-
-          def sha256_file(path: Path) -> str:
-              digest = hashlib.sha256()
-              with path.open("rb") as fh:
-                  for chunk in iter(lambda: fh.read(1 << 20), b""):
-                      digest.update(chunk)
-              return digest.hexdigest()
-
-          files: dict[str, Path] = {}
-          for child in sorted(signed.iterdir()):
-              mode = child.lstat().st_mode
-              if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-                  fail(f"catalog entry must be a regular non-symlink file: {child}")
-              files[child.name] = child
-          if "SHA256SUMS" not in files:
-              fail("SHA256SUMS is missing")
-          try:
-              text = files["SHA256SUMS"].read_text(encoding="ascii")
-          except UnicodeDecodeError as exc:
-              fail(f"SHA256SUMS is not ASCII: {exc}")
-          recorded: dict[str, str] = {}
-          for lineno, line in enumerate(text.splitlines(), 1):
-              match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
-              if not match:
-                  fail(f"SHA256SUMS line {lineno} has invalid format")
-              digest, name = match.groups()
-              if name in recorded:
-                  fail(f"SHA256SUMS lists {name} more than once")
-              if name == "SHA256SUMS" or name not in files:
-                  fail(f"SHA256SUMS references invalid file {name!r}")
-              actual = sha256_file(files[name])
-              if actual != digest:
-                  fail(f"SHA256SUMS digest mismatch for {name}")
-              recorded[name] = digest
-          expected = set(files) - {"SHA256SUMS"}
-          if set(recorded) != expected:
-              fail(
-                  f"SHA256SUMS coverage differs from catalog files: "
-                  f"missing={sorted(expected - set(recorded))} "
-                  f"extra={sorted(set(recorded) - expected)}"
-              )
-          for name, path in files.items():
-              if not name.endswith(".sha256"):
-                  continue
-              archive = name[:-7]
-              if archive not in files or archive.endswith(".sha256"):
-                  fail(f"sidecar {name} has no matching archive")
-              archive_sha = recorded.get(archive) or sha256_file(files[archive])
-              if path.read_bytes() != f"{archive_sha}  {archive}\n".encode("ascii"):
-                  fail(f"sidecar {name} content does not match archive digest")
-          PY
-
-      - name: Verify signed catalog against staged contract
-        run: |
-          set -euo pipefail
-          python3 -B contrib/build/smoke/verify_stage.py \
-            --stage build/plugin-catalog-build \
-            --arch amd64,arm64 \
-            --catalog-dir build/catalog-signed \
-            --native-root build/native-artifacts \
-            --lock plugins/upstreams.lock.json \
-            --signed
-
-      - name: Upload signed catalog artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-catalog-signed
-          path: build/catalog-signed/
-          retention-days: 30
-          if-no-files-found: error
-
       - name: Preflight publish and verify signed inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -3343,6 +1901,12 @@ jobs:
 
           allowed_data: set[str] = set()
           manifest_assets: dict[str, tuple[str, int]] = {}
+          manifest_engines = None
+          plan_path = Path("build/catalog-contract/plan.json")
+          if plan_path.is_file():
+              manifest_engines = set(
+                  json.loads(plan_path.read_text(encoding="utf-8")).get("data_manifest_engines") or []
+              )
           for engine, name, recipe in (
               ("rhvoice", "rhvoice-data-manifest.json", "rhvoice-data-build-v1"),
               ("espeak", "espeak-data-manifest.json", "espeak-classic-data-build-v1"),
@@ -3357,6 +1921,8 @@ jobs:
               ("tremola", "tremola-voice-data-manifest.json", "tremola-voice-pack-release-v1"),
               ("piper-streaming", "piper-streaming-models-manifest.json", "split-streaming-bundle-v1"),
           ):
+              if manifest_engines is not None and engine not in manifest_engines:
+                  continue
               manifest = STAGE / "data-assets" / engine / name
               check_regular(manifest, f"{engine} data manifest")
               try:
@@ -3515,19 +2081,73 @@ jobs:
               sum_lines = files["SHA256SUMS"].read_text(encoding="ascii").splitlines()
           except UnicodeDecodeError as exc:
               fail(f"SHA256SUMS is not ASCII: {exc}")
+          index_doc = json.loads(files["plugin-index-v2.json"].read_text(encoding="utf-8"))
+          referenced: set[str] = set()
+          for plugin in (index_doc.get("plugins") or {}).values():
+              if not isinstance(plugin, dict):
+                  fail("merged catalog plugin entry is not an object")
+              for vdoc in (plugin.get("versions") or {}).values():
+                  if not isinstance(vdoc, dict):
+                      continue
+                  for asset in vdoc.get("assets") or []:
+                      if (
+                          isinstance(asset, dict)
+                          and asset.get("variant") == "bundled"
+                          and isinstance(asset.get("url"), str)
+                      ):
+                          referenced.add(asset["url"].rsplit("/", 1)[-1])
+              for desc in plugin.get("assets") or []:
+                  if not isinstance(desc, dict):
+                      continue
+                  for art in desc.get("artifacts") or []:
+                      if (
+                          isinstance(art, dict)
+                          and art.get("variant") == "data"
+                          and isinstance(art.get("url"), str)
+                      ):
+                          referenced.add(art["url"].rsplit("/", 1)[-1])
+          expected_union = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
+          for name in referenced:
+              expected_union.add(name)
+              expected_union.add(name + ".sha256")
+          base_sums: dict[str, str] = {}
+          base_sums_path = Path("build/base-trio/SHA256SUMS")
+          if base_sums_path.is_file():
+              for line in base_sums_path.read_text(encoding="ascii").splitlines():
+                  match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
+                  if not match:
+                      fail("base SHA256SUMS has an invalid line")
+                  digest, name = match.groups()
+                  if name in base_sums:
+                      fail(f"base SHA256SUMS has duplicate entry {name}")
+                  base_sums[name] = digest
           recorded: dict[str, str] = {}
           for line in sum_lines:
               match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
               if not match:
                   fail("SHA256SUMS has an invalid line")
               digest, name = match.groups()
-              if name in recorded or name == "SHA256SUMS" or name not in local_info:
-                  fail(f"SHA256SUMS references invalid file {name!r}")
-              if local_info[name]["sha256"] != digest:
-                  fail(f"SHA256SUMS digest mismatch for {name}")
+              if name in recorded or name == "SHA256SUMS":
+                  fail(f"SHA256SUMS references invalid or duplicate file {name!r}")
               recorded[name] = digest
-          if set(recorded) != set(local_info) - {"SHA256SUMS"}:
-              fail("SHA256SUMS does not cover exactly the signed catalog files")
+          if set(recorded) != expected_union:
+              fail(
+                  "SHA256SUMS does not cover exactly the merged catalog asset references: "
+                  f"missing={sorted(expected_union - set(recorded))} "
+                  f"extra={sorted(set(recorded) - expected_union)}"
+              )
+          for name, digest in sorted(recorded.items()):
+              if name in local_info:
+                  if local_info[name]["sha256"] != digest:
+                      fail(f"SHA256SUMS digest mismatch for {name}")
+              elif base_sums.get(name) != digest:
+                  fail(
+                      f"SHA256SUMS non-local entry {name!r} does not match the verified "
+                      "base SHA256SUMS"
+                  )
+          unknown_local = set(local_info) - {"SHA256SUMS"} - set(recorded)
+          if unknown_local:
+              fail(f"signed catalog has files not covered by SHA256SUMS: {sorted(unknown_local)}")
 
           release_raw = run_gh(["api", f"repos/{REPO}/releases/tags/{TAG}"])
           try:
@@ -3664,8 +2284,16 @@ jobs:
                           f"existing sha256 {existing_sha} != local {info['sha256']}"
                       )
                   print(f"immutable asset already present and identical: {name}")
+          base_referenced: dict[str, dict] = {}
+          for name in sorted(referenced):
+              if name in local_info or name.endswith(".sha256"):
+                  continue
+              if name not in before:
+                  fail(f"reused base asset is missing from release: {name}")
+              base_referenced[name] = fingerprint(before[name])
           state = {
               "repo": REPO,
+              "base_referenced": base_referenced,
               "tag": TAG,
               "release_id": release_id,
               "before_names": sorted(before),
@@ -3679,7 +2307,34 @@ jobs:
           STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           print("publish preflight passed")
           PY
-
+      - name: Re-check base digests before publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_INDEX_SHA256: ${{ needs.plan.outputs.base_index_sha256 }}
+          BASE_TRIO_SHA256: ${{ needs.plan.outputs.base_trio_sha256 }}
+        run: |
+          set -euo pipefail
+          rm -rf build/base-trio-publish build/base-fetch-publish
+          mkdir -p build/base-trio-publish build/base-fetch-publish
+          python3 -B scripts/plugin_catalog_base_release.py fetch-assets \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --tag "${CATALOG_RELEASE_TAG}" \
+            --out build/base-fetch-publish/assets.json
+          gh release download "${CATALOG_RELEASE_TAG}" \
+            --repo "${CATALOG_RELEASE_REPO}" \
+            --pattern plugin-index-v2.json \
+            --pattern plugin-index-v2.json.sig \
+            --pattern SHA256SUMS \
+            --dir build/base-trio-publish
+          python3 -B scripts/plugin_catalog_plan.py verify-base \
+            --base-dir build/base-trio-publish \
+            --assets-json build/base-fetch-publish/assets.json \
+            --trust-key-b64 "${CATALOG_PUBLIC_KEY_B64}" \
+            --trust-key-id "${CATALOG_KEY_ID}" \
+            --expected-index-sha256 "${BASE_INDEX_SHA256}" \
+            --expected-trio-sha256 "${BASE_TRIO_SHA256}"
+          rm -rf build/base-trio
+          mv build/base-trio-publish build/base-trio
       - name: Sign and publish verified catalog with builder --publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -3717,65 +2372,22 @@ jobs:
           export VOICEGO_CATALOG_PUBLIC_KEY="${derived}"
           stage="build/plugin-catalog-build"
           signed="build/catalog-signed"
-          rhvoice_manifest="${stage}/data-assets/rhvoice/rhvoice-data-manifest.json"
-          espeak_manifest="${stage}/data-assets/espeak/espeak-data-manifest.json"
-          espeak_ng_manifest="${stage}/data-assets/espeak-ng/espeak-ng-data-manifest.json"
-          newfon_manifest="${stage}/data-assets/newfon/newfon-rulex-data-manifest.json"
-          piper_streaming_manifest="${stage}/data-assets/piper-streaming/piper-streaming-models-manifest.json"
-          granit_manifest="${stage}/data-assets/granit/granit-voice-data-manifest.json"
-          lumen_manifest="${stage}/data-assets/lumen/lumen-voice-data-manifest.json"
-          vesper_manifest="${stage}/data-assets/vesper/vesper-voice-data-manifest.json"
-          zarya_manifest="${stage}/data-assets/zarya/zarya-voice-data-manifest.json"
-          kadet_manifest="${stage}/data-assets/kadet/kadet-voice-data-manifest.json"
-          largo_manifest="${stage}/data-assets/largo/largo-voice-data-manifest.json"
-          tremola_manifest="${stage}/data-assets/tremola/tremola-voice-data-manifest.json"
-          test -s "${rhvoice_manifest}"
-          test -s "${espeak_manifest}"
-          test -s "${espeak_ng_manifest}"
-          test -s "${newfon_manifest}"
-          test -s "${piper_streaming_manifest}"
-          test -s "${granit_manifest}"
-          test -s "${lumen_manifest}"
-          test -s "${vesper_manifest}"
-          test -s "${zarya_manifest}"
-          test -s "${kadet_manifest}"
-          test -s "${largo_manifest}"
-          test -s "${tremola_manifest}"
-          catalog_args=(
-            --engines rhvoice,piper,piper-streaming,newfon,espeak,espeak-ng,granit,lumen,vesper,zarya,kadet,largo,tremola
-            --data-manifest "rhvoice=${rhvoice_manifest}"
-            --data-manifest "espeak=${espeak_manifest}"
-            --data-manifest "espeak-ng=${espeak_ng_manifest}"
-            --data-manifest "newfon=${newfon_manifest}"
-            --data-manifest "piper-streaming=${piper_streaming_manifest}"
-            --data-manifest "granit=${granit_manifest}"
-            --data-manifest "lumen=${lumen_manifest}"
-            --data-manifest "vesper=${vesper_manifest}"
-            --data-manifest "zarya=${zarya_manifest}"
-            --data-manifest "kadet=${kadet_manifest}"
-            --data-manifest "largo=${largo_manifest}"
-            --data-manifest "tremola=${tremola_manifest}"
-            --require-pinned-revisions
-            --url-base "${CATALOG_URL_BASE}"
-            --signing-key "${key_path}"
-            --key-id "${CATALOG_KEY_ID}"
-            --out-dir "${signed}"
-            --work-dir build/catalog-work-publish
-            --force
+          rm -rf "${signed}" build/catalog-work-publish
+          mkdir -p "${signed}"
+          python3 -B scripts/plugin_catalog_assemble.py build-catalog \
+            --plan build/catalog-contract/plan.json \
+            --stage "${stage}" \
+            --native-root build/native-artifacts \
+            --base-index build/base-trio/plugin-index-v2.json \
+            --base-sums build/base-trio/SHA256SUMS \
+            --out-dir "${signed}" \
+            --work-dir build/catalog-work-publish \
+            --url-base "${CATALOG_URL_BASE}" \
+            --mode signed \
+            --signing-key "${key_path}" \
+            --key-id "${CATALOG_KEY_ID}" \
+            --publish \
             --release-repo "${CATALOG_RELEASE_REPO}"
-            --publish
-          )
-          for arch in amd64 arm64; do
-            for engine in rhvoice piper piper-streaming newfon espeak-ng granit lumen vesper zarya kadet largo tremola; do
-              catalog_args+=(--bundle "${engine}:${arch}=${stage}/bundles/${arch}/${engine}")
-              catalog_args+=(--host-requirements "${engine}:${arch}=${stage}/host-requirements/${arch}/${engine}.host-requirements.json")
-            done
-            espeak_archive="$(find "${stage}/espeak/${arch}" -maxdepth 1 -name "espeak-*-linux-${arch}.tar.gz" -type f | head -n1)"
-            test -n "${espeak_archive}"
-            catalog_args+=(--espeak-bundle "espeak:${arch}=${espeak_archive}")
-            catalog_args+=(--host-requirements "espeak:${arch}=${stage}/host-requirements/${arch}/espeak.host-requirements.json")
-          done
-          python3 scripts/build_plugin_catalog.py "${catalog_args[@]}"
           cleanup
           trap - EXIT INT TERM HUP
           python3 -B - <<'PY'
@@ -4004,7 +2616,6 @@ jobs:
                   + ("replaced" if upload_clobber else "uploaded")
               )
           PY
-
       - name: Post-verify published release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -4202,6 +2813,11 @@ jobs:
               existing_sha = remote_sha(after[name], name, expected["size"])
               if existing_sha != expected["sha256"]:
                   fail(f"published asset digest differs from verified local file: {name}")
+          base_referenced = state.get("base_referenced")
+          if isinstance(base_referenced, dict):
+              for name, old_fp in sorted(base_referenced.items()):
+                  if name not in after or fingerprint(after[name]) != old_fp:
+                      fail(f"reused base asset changed during publish: {name}")
           print(
               f"post-verified {len(expected_local)} catalog asset(s) on {repo}@{tag}; "
               f"frozen schema-1 assets unchanged ({len(FROZEN_LEGACY)} legacy)"

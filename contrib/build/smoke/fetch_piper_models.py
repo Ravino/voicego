@@ -30,7 +30,14 @@ def main() -> int:
     parser.add_argument("--lock", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--entry", default="piper-models")
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="fetch only the named model archive(s) (repeatable)",
+    )
     args = parser.parse_args()
+    only = {item.strip() for item in args.only if item.strip()}
     try:
         lock = json.loads(args.lock.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -41,6 +48,15 @@ def main() -> int:
     expected = entries[0].get("expected_artifacts")
     if not isinstance(expected, list) or not expected:
         fail("lock entry has no expected_artifacts")
+    if only:
+        known = {
+            str(art.get("url", "")).rsplit("/", 1)[-1]
+            for art in expected
+            if isinstance(art, dict)
+        }
+        unknown = sorted(only - known)
+        if unknown:
+            fail(f"unknown --only piper model(s): {', '.join(unknown)}")
     args.out.mkdir(parents=True, exist_ok=True)
     for art in expected:
         art_id = art.get("id")
@@ -54,6 +70,8 @@ def main() -> int:
         name = url.rsplit("/", 1)[-1]
         if not name.startswith("vits-piper-") or not name.endswith(".tar.bz2"):
             fail(f"unexpected piper model URL: {url}")
+        if only and name not in only:
+            continue
         dest = args.out / name
         if dest.exists():
             if dest.is_symlink() or not dest.is_file():

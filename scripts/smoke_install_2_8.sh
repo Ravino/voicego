@@ -9,12 +9,13 @@ image_id="unknown"
 role="positive"
 glibc_expected=""
 piper_models_dir=""
+engines_filter=""
 arch="amd64"
 url_prefix="https://github.com/Ravino/voicego/releases/download/plugin-catalog/"
 models_prefix="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 
 usage() {
-  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR]" >&2
+  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR] [--engines all|ENGINE,ENGINE...]" >&2
   exit 2
 }
 
@@ -27,6 +28,7 @@ while [ "$#" -gt 0 ]; do
     --role) role="${2:-}"; shift 2 ;;
     --glibc) glibc_expected="${2:-}"; shift 2 ;;
     --piper-models-dir) piper_models_dir="${2:-}"; shift 2 ;;
+    --engines) engines_filter="${2:-}"; shift 2 ;;
     --arch) arch="${2:-}"; shift 2 ;;
     --url-prefix) url_prefix="${2:-}"; shift 2 ;;
     --models-url-prefix) models_prefix="${2:-}"; shift 2 ;;
@@ -34,6 +36,30 @@ while [ "$#" -gt 0 ]; do
     *) echo "smoke_install_2_8: unknown argument: $1" >&2; usage ;;
   esac
 done
+selected_engines=()
+if [ -n "$engines_filter" ] && [ "$engines_filter" != "all" ]; then
+  IFS=',' read -r -a selected_engines <<< "$engines_filter"
+  for engine in "${selected_engines[@]}"; do
+    case "$engine" in
+      rhvoice|espeak|espeak-ng|piper|piper-streaming|newfon|granit|lumen|vesper|zarya|kadet|largo|tremola) ;;
+      *) echo "smoke_install_2_8: unknown engine in --engines: $engine" >&2; exit 2 ;;
+    esac
+  done
+fi
+
+engine_selected() {
+  local engine="$1"
+  if [ "${#selected_engines[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local item
+  for item in "${selected_engines[@]}"; do
+    if [ "$item" = "$engine" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 for req in stage bin scripts image_id glibc_expected; do
   [ -n "${!req}" ] || usage
 done
@@ -208,6 +234,7 @@ fi
 
 # Check every catalog engine archive on this distro before install flows.
 for engine in rhvoice espeak espeak-ng piper piper-streaming newfon granit lumen vesper zarya kadet largo tremola; do
+  engine_selected "$engine" || continue
   shopt -s nullglob
   archives=()
   for candidate in "$smoke_catalog/${engine}-"*-linux-"${arch}".tar.gz; do
@@ -388,6 +415,7 @@ check_asset_not_installed() {
   fi
 }
 
+if engine_selected newfon; then
 # --- Newfon default install: no data asset, installs and speaks without Rulex ---
 log "newfon default flow (no rulex data)"
 e="$W/newfon"
@@ -439,6 +467,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected granit; then
 # --- Granit: schema-2 bundle + recommended catalog voice packs ---
 log "granit flow (three catalog voice packs)"
 e="$W/granit"
@@ -474,6 +504,8 @@ for voice in miron16ct miron16 miron11; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected lumen; then
 # --- Lumen: schema-2 bundle + recommended catalog voice packs ---
 log "lumen flow"
 lumen_packs=""
@@ -517,6 +549,8 @@ for voice in $lumen_packs; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected vesper; then
 # --- Vesper: schema-2 bundle + recommended catalog VSPK1 voice packs ---
 log "vesper flow"
 vesper_packs=""
@@ -555,6 +589,8 @@ for voice in $vesper_packs; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected zarya; then
 # --- Zarya: schema-2 bundle + recommended catalog Sonya voice pack ---
 log "zarya flow"
 e="$W/zarya"
@@ -583,6 +619,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected kadet; then
 # --- Kadet: schema-2 bundle + recommended catalog Egor voice pack ---
 log "kadet flow"
 e="$W/kadet"
@@ -611,6 +649,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected largo; then
 # --- Largo: schema-2 bundle + recommended catalog Lina/Dan voice packs ---
 log "largo flow"
 e="$W/largo"
@@ -644,6 +684,8 @@ for voice in lina dan; do
 done
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected tremola; then
 # --- Tremola: schema-2 bundle + recommended catalog full voice pack ---
 log "tremola flow"
 e="$W/tremola"
@@ -673,6 +715,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected rhvoice; then
 # --- RHVoice: recommended Russian language + Irina, seeds, one reload ---
 log "rhvoice flow"
 e="$W/rhvoice"
@@ -700,6 +744,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected espeak; then
 # --- Classic eSpeak: bundle + espeak-data asset + synth ---
 log "espeak flow"
 e="$W/espeak"
@@ -717,6 +763,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected espeak-ng; then
 # --- eSpeak NG: bundle + espeak-ng-data asset + synth ---
 log "espeak-ng flow"
 e="$W/espeak-ng"
@@ -734,6 +782,8 @@ wait_pcm "$e/daemon.log" 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
+if engine_selected piper; then
 # --- Piper: default Russian recommended model when pinned model archives are mounted ---
 if [ -n "$piper_models_dir" ]; then
   log "piper flow"
@@ -760,6 +810,8 @@ else
   log "piper flow skipped: no --piper-models-dir supplied"
 fi
 
+fi
+if engine_selected piper-streaming; then
 # --- piper-streaming: bundle + recommended split model hosted by the catalog ---
 log "piper-streaming flow"
 e="$W/piper-streaming"
@@ -786,6 +838,7 @@ wait_runtime "$e" piper-streaming 0 0
 stop_daemon
 set +e; unset HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR; set -e
 
+fi
 cleanup
 trap - EXIT INT TERM HUP
 stray=""
@@ -797,4 +850,4 @@ for p in /proc/[0-9]*; do
   esac
 done
 [ -z "$stray" ] || fail "stray smoke processes:$stray"
-echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && echo tested || echo skipped) piper_streaming=tested"
+echo "SMOKE_OK arch=$arch image=$image_id glibc=$actual_glibc piper=$([ -n "$piper_models_dir" ] && engine_selected piper && echo tested || echo skipped) piper_streaming=$(engine_selected piper-streaming && echo tested || echo skipped)"

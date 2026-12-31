@@ -443,17 +443,15 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv; do', script)
         self.assertIn("for file in meta.tsv unitdb.dat samples.pcm; do", script)
         workflow = (REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml").read_text(encoding="utf-8")
+        data_workflow = (REPO_ROOT / ".github" / "workflows" / "data-assets.yml").read_text(encoding="utf-8")
+        assemble = (REPO_ROOT / "scripts" / "plugin_catalog_assemble.py").read_text(encoding="utf-8")
         self.assertNotIn("granit-synthetic-pack:/smoke/granit-pack:ro", workflow)
-        self.assertIn("build_granit_voice_assets.py build-catalog", workflow)
-        self.assertIn('--data-manifest "granit=${granit_manifest}"', workflow)
-        self.assertIn("build_zarya_voice_assets.py build-catalog", workflow)
-        self.assertIn('--data-manifest "zarya=${zarya_manifest}"', workflow)
-        self.assertIn("build_kadet_voice_assets.py build-catalog", workflow)
-        self.assertIn('--data-manifest "kadet=${kadet_manifest}"', workflow)
-        self.assertIn("build_largo_voice_assets.py build-catalog", workflow)
-        self.assertIn('--data-manifest "largo=${largo_manifest}"', workflow)
-        self.assertIn("build_tremola_voice_assets.py build-catalog", workflow)
-        self.assertIn('--data-manifest "tremola=${tremola_manifest}"', workflow)
+        self.assertIn("build_granit_voice_assets.py build-catalog", data_workflow)
+        self.assertIn("build_engine_voice_assets.py build-catalog", data_workflow)
+        self.assertIn("build_${TARGET}_voice_assets.py\" build-catalog", data_workflow)
+        for engine in ("granit", "zarya", "kadet", "largo", "tremola"):
+            manifest = f"{engine}-voice-data-manifest.json"
+            self.assertIn(f'"{engine}": "{manifest}"', assemble)
 
 
 class SmokeScriptEagerEngineTest(unittest.TestCase):

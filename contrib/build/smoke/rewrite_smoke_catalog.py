@@ -63,7 +63,13 @@ def check_regular(path: Path, what: str) -> None:
         fail(f"{what} must be a regular non-symlink file: {path}")
 
 
-def verify_archive_signature(path: Path, public_key_b64: str, engine: str) -> None:
+def verify_archive_signature(
+    path: Path,
+    public_key_b64: str,
+    engine: str,
+    *,
+    expected_key_id: str | None = None,
+) -> None:
     try:
         with tarfile.open(path, "r:gz") as tf:
             names = tf.getnames()
@@ -85,28 +91,98 @@ def verify_archive_signature(path: Path, public_key_b64: str, engine: str) -> No
         fail(f"invalid {engine} manifest signature envelope: {exc}")
     if key_id is None or not isinstance(key_id, str) or not key_id:
         fail(f"invalid {engine} manifest signature key_id")
+    if expected_key_id is not None and key_id != expected_key_id:
+        fail(
+            f"{engine} manifest signature key_id {key_id!r} != expected {expected_key_id!r}"
+        )
     if not common.verify_ed25519(
         common.MANIFEST_SIG_DOMAIN, manifest_bytes, sig, public_key_b64
     ):
-        fail(f"{engine} manifest signature does not verify with ephemeral key")
+        fail(f"{engine} manifest signature does not verify with its plugin publisher key")
 
 
-def rewrite_urls(obj: object, *, models_prefix: str, url_base: str) -> int:
+def rewrite_urls(
+    obj: object,
+    *,
+    models_prefix: str,
+    url_base: str,
+    catalog_prefixes: tuple[str, ...] = (),
+) -> int:
     changed = 0
     if isinstance(obj, dict):
         for key, value in list(obj.items()):
-            if key == "url" and isinstance(value, str) and value.startswith(models_prefix):
-                rest = value[len(models_prefix) :]
-                if not rest or "/" in rest:
-                    fail(f"unexpected piper model URL: {value}")
-                obj[key] = url_base.rstrip("/") + "/" + rest
-                changed += 1
+            if key == "url" and isinstance(value, str):
+                if value.startswith(models_prefix):
+                    rest = value[len(models_prefix) :]
+                    if not rest or "/" in rest:
+                        fail(f"unexpected piper model URL: {value}")
+                    obj[key] = url_base.rstrip("/") + "/" + rest
+                    changed += 1
+                    continue
+                for prefix in catalog_prefixes:
+                    if prefix and value.startswith(prefix):
+                        rest = value[len(prefix) :]
+                        if not rest or "/" in rest:
+                            fail(f"unexpected catalog asset URL: {value}")
+                        obj[key] = url_base.rstrip("/") + "/" + rest
+                        changed += 1
+                        break
+                else:
+                    changed += rewrite_urls(
+                        value,
+                        models_prefix=models_prefix,
+                        url_base=url_base,
+                        catalog_prefixes=catalog_prefixes,
+                    )
             else:
-                changed += rewrite_urls(value, models_prefix=models_prefix, url_base=url_base)
+                changed += rewrite_urls(
+                    value,
+                    models_prefix=models_prefix,
+                    url_base=url_base,
+                    catalog_prefixes=catalog_prefixes,
+                )
     elif isinstance(obj, list):
         for item in obj:
-            changed += rewrite_urls(item, models_prefix=models_prefix, url_base=url_base)
+            changed += rewrite_urls(
+                item,
+                models_prefix=models_prefix,
+                url_base=url_base,
+                catalog_prefixes=catalog_prefixes,
+            )
     return changed
+
+
+def limit_smoke_arches(index: dict, requested_arches: list[str]) -> int:
+    """Drop bundled engine assets for architectures not selected for smoke."""
+    allowed = set(requested_arches)
+    pruned = 0
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        return 0
+    for plugin in plugins.values():
+        if not isinstance(plugin, dict):
+            continue
+        versions = plugin.get("versions")
+        if not isinstance(versions, dict):
+            continue
+        for vdoc in versions.values():
+            if not isinstance(vdoc, dict):
+                continue
+            assets = vdoc.get("assets")
+            if not isinstance(assets, list):
+                continue
+            kept = []
+            for asset in assets:
+                if (
+                    isinstance(asset, dict)
+                    and asset.get("variant") == "bundled"
+                    and asset.get("arch") not in allowed
+                ):
+                    pruned += 1
+                    continue
+                kept.append(asset)
+            vdoc["assets"] = kept
+    return pruned
 
 
 def limit_smoke_assets(index: dict, limits: dict[str, set[str]]) -> int:
@@ -179,12 +255,14 @@ def prune_missing_data_assets(index: dict, stage: Path) -> int:
     return pruned
 
 
-def collect_asset_urls(index: dict) -> list[str]:
+def collect_asset_urls(
+    index: dict, engines: tuple[str, ...] | list[str] = ENGINES
+) -> list[str]:
     urls: list[str] = []
     plugins = index.get("plugins")
     if not isinstance(plugins, dict):
         fail("smoke catalog index has no plugins object")
-    for engine in ENGINES:
+    for engine in engines:
         plugin = plugins.get(engine)
         if not isinstance(plugin, dict):
             fail(f"smoke catalog index is missing plugin {engine}")
@@ -217,6 +295,24 @@ def main() -> int:
     parser.add_argument("--models-prefix", default=DEFAULT_MODELS_PREFIX)
     parser.add_argument("--arches", default="amd64")
     parser.add_argument(
+        "--engines",
+        default=",".join(ENGINES),
+        help="comma-separated selected engines (default: all)",
+    )
+    parser.add_argument(
+        "--base-dir",
+        type=Path,
+        default=None,
+        help="directory of verified base-release archives for reused plugin entries",
+    )
+    parser.add_argument("--base-key-id", default="")
+    parser.add_argument("--base-public-key", default="")
+    parser.add_argument(
+        "--catalog-url-base",
+        default="",
+        help="release URL prefix to rewrite to loopback for merged-catalog entries",
+    )
+    parser.add_argument(
         "--limit-assets",
         action="append",
         default=[],
@@ -229,6 +325,25 @@ def main() -> int:
         fail(f"unsupported --arches {args.arches!r} (want {','.join(SUPPORTED_ARCHES)})")
     if len(set(requested_arches)) != len(requested_arches):
         fail(f"duplicate --arches value: {args.arches!r}")
+    selected_engines = tuple(
+        item.strip() for item in args.engines.split(",") if item.strip()
+    )
+    if not selected_engines or any(engine not in ENGINES for engine in selected_engines):
+        fail(f"unsupported --engines {args.engines!r}")
+    if len(set(selected_engines)) != len(selected_engines):
+        fail(f"duplicate --engines value: {args.engines!r}")
+    if bool(args.base_key_id) != bool(args.base_public_key):
+        fail("--base-key-id and --base-public-key must be supplied together")
+    if args.base_dir is not None and not args.base_public_key:
+        fail("--base-dir requires --base-key-id and --base-public-key")
+    if args.base_dir is not None and (
+        not args.base_dir.is_dir() or args.base_dir.is_symlink()
+    ):
+        fail(f"missing base archive directory: {args.base_dir}")
+    catalog_prefix = args.catalog_url_base.rstrip("/") + "/" if args.catalog_url_base else ""
+    if args.catalog_url_base and not catalog_prefix.startswith("https://"):
+        fail("--catalog-url-base must be an https URL")
+    catalog_prefixes = (catalog_prefix,) if catalog_prefix else ()
 
     asset_limits: dict[str, set[str]] = {}
     for raw in args.limit_assets:
@@ -275,17 +390,39 @@ def main() -> int:
         index = json.loads(index_bytes.decode("utf-8"))
     except Exception as exc:
         fail(f"invalid signed index JSON: {exc}")
-    for engine in ENGINES:
-        plugin = index.get("plugins", {}).get(engine, {})
-        if plugin.get("publisher_key") != public_key_b64:
-            fail(f"{engine} publisher_key does not match the ephemeral key")
+    plugins_obj = index.get("plugins")
+    if not isinstance(plugins_obj, dict):
+        fail("smoke catalog index has no plugins object")
+    plugin_keys: dict[str, tuple[str, str]] = {}
+    for engine in selected_engines:
+        plugin = plugins_obj.get(engine)
+        if not isinstance(plugin, dict):
+            fail(f"smoke catalog index is missing plugin {engine}")
+        publisher_key = plugin.get("publisher_key")
+        if publisher_key == public_key_b64:
+            plugin_keys[engine] = (args.key_id, public_key_b64)
+        elif args.base_public_key and publisher_key == args.base_public_key:
+            plugin_keys[engine] = (args.base_key_id, args.base_public_key)
+        else:
+            fail(f"{engine} publisher_key does not match an allowed trust key")
+    pruned_plugins = 0
+    for engine in list(plugins_obj):
+        if engine not in selected_engines:
+            del plugins_obj[engine]
+            pruned_plugins += 1
+    if set(plugins_obj) != set(selected_engines):
+        fail("smoke catalog plugin pruning did not match selected engines")
 
-    pruned = limit_smoke_assets(index, asset_limits)
+    pruned = limit_smoke_arches(index, requested_arches)
+    pruned += limit_smoke_assets(index, asset_limits)
     pruned += prune_missing_data_assets(index, args.stage)
     changed = rewrite_urls(
-        index, models_prefix=args.models_prefix, url_base=args.url_base
+        index,
+        models_prefix=args.models_prefix,
+        url_base=args.url_base,
+        catalog_prefixes=catalog_prefixes,
     )
-    urls = collect_asset_urls(index)
+    urls = collect_asset_urls(index, selected_engines)
     if not urls:
         fail("smoke catalog contains no asset URLs")
     prefix = args.url_base.rstrip("/") + "/"
@@ -305,10 +442,7 @@ def main() -> int:
 
     out = args.out
     out.mkdir(mode=0o755, parents=False)
-    engines_found: dict[tuple[str, str], bool] = {
-        (engine, arch): False for engine in ENGINES for arch in requested_arches
-    }
-    seen_archives: set[tuple[str, str]] = set()
+    signed_archives: dict[tuple[str, str], Path] = {}
     for child in sorted(args.signed_dir.iterdir()):
         match = ENGINE_ASSET_RE.fullmatch(child.name)
         if not match:
@@ -317,24 +451,71 @@ def main() -> int:
         engine, arch = match.group(1), match.group(2)
         if arch not in requested_arches:
             fail(f"signed builder output has unexpected arch archive: {child.name}")
-        destination = out / child.name
-        shutil.copyfile(child, destination)
-        destination.chmod(0o644)
-        if child.name.endswith(".tar.gz"):
+        if engine not in selected_engines:
+            fail(f"signed builder output has unselected engine archive: {child.name}")
+        if not child.name.endswith(".tar.gz"):
+            continue
+        key = (engine, arch)
+        if key in signed_archives:
+            fail(f"signed builder output has duplicate {engine} archive for {arch}")
+        signed_archives[key] = child
+
+    def base_archive_name(engine: str, arch: str) -> str:
+        plugin = plugins_obj[engine]
+        versions = plugin.get("versions")
+        if not isinstance(versions, dict) or not versions:
+            fail(f"smoke catalog plugin {engine} has no versions")
+        names: set[str] = set()
+        for version in versions.values():
+            if not isinstance(version, dict):
+                continue
+            for asset in version.get("assets") or []:
+                if not isinstance(asset, dict) or asset.get("variant") != "bundled":
+                    continue
+                if asset.get("arch") != arch:
+                    continue
+                url = asset.get("url")
+                if isinstance(url, str):
+                    names.add(url.rsplit("/", 1)[-1])
+        if len(names) != 1:
+            fail(
+                f"smoke catalog plugin {engine} must reference one {arch} archive, "
+                f"got {sorted(names)}"
+            )
+        return next(iter(names))
+
+    for engine in selected_engines:
+        expected_key_id, expected_pub = plugin_keys[engine]
+        for arch in requested_arches:
             key = (engine, arch)
-            if key in seen_archives:
-                fail(f"signed builder output has duplicate {engine} archive for {arch}")
-            seen_archives.add(key)
-            sidecar = args.signed_dir / (child.name + ".sha256")
+            child = signed_archives.get(key)
+            source_dir = args.signed_dir
+            if child is None:
+                if args.base_dir is None:
+                    fail(f"signed builder output is missing {engine} {arch} archive")
+                name = base_archive_name(engine, arch)
+                child = args.base_dir / name
+                source_dir = args.base_dir
+                if not child.is_file():
+                    fail(f"base archive is missing for {engine} {arch}: {child}")
+                check_regular(child, f"base {engine} {arch} archive")
+            destination = out / child.name
+            shutil.copyfile(child, destination)
+            destination.chmod(0o644)
+            sidecar = source_dir / (child.name + ".sha256")
             check_regular(sidecar, f"signed {engine} sidecar")
             digest = sha256_file(child)
             if sidecar.read_bytes() != f"{digest}  {child.name}\n".encode("ascii"):
                 fail(f"signed {engine} {arch} sidecar does not match archive")
-            verify_archive_signature(child, public_key_b64, f"{engine} {arch}")
-            engines_found[key] = True
-    for (engine, arch), found in engines_found.items():
-        if not found:
-            fail(f"signed builder output is missing {engine} {arch} archive")
+            sidecar_dest = out / (child.name + ".sha256")
+            shutil.copyfile(sidecar, sidecar_dest)
+            sidecar_dest.chmod(0o644)
+            verify_archive_signature(
+                child,
+                expected_pub,
+                f"{engine} {arch}",
+                expected_key_id=expected_key_id,
+            )
 
     # Verify referenced engine and data archives are available to the smoke
     # asset server.  Piper model archives are optional locally and mounted only
@@ -349,16 +530,24 @@ def main() -> int:
 
     (out / INDEX_FILENAME).write_bytes(rewritten)
     (out / INDEX_SIG_FILENAME).write_bytes(new_sig)
-    trust_key = json.dumps(
-        {"key_id": args.key_id, "public_key": public_key_b64}, indent=2
-    ).encode("utf-8") + b"\n"
+    if args.base_public_key and args.base_public_key != public_key_b64:
+        trust_key_doc: object = {
+            "keys": [
+                {"key_id": args.key_id, "public_key": public_key_b64},
+                {"key_id": args.base_key_id, "public_key": args.base_public_key},
+            ]
+        }
+    else:
+        trust_key_doc = {"key_id": args.key_id, "public_key": public_key_b64}
+    trust_key = json.dumps(trust_key_doc, indent=2).encode("utf-8") + b"\n"
     (out / "trust-key.json").write_bytes(trust_key)
     for name in (INDEX_FILENAME, INDEX_SIG_FILENAME, "trust-key.json"):
         (out / name).chmod(0o644)
     print(
-        f"SMOKE_CATALOG_OK key_id={args.key_id} engines={len(ENGINES)} "
+        f"SMOKE_CATALOG_OK key_id={args.key_id} engines={len(selected_engines)} "
         f"arches={','.join(requested_arches)} "
-        f"urls={len(urls)} rewritten_models={changed} pruned_assets={pruned}"
+        f"urls={len(urls)} rewritten_urls={changed} pruned_assets={pruned} "
+        f"pruned_plugins={pruned_plugins}"
     )
     return 0
 
