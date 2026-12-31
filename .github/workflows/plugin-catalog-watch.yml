@@ -14,13 +14,17 @@
 # configured the job fails closed while the report issue still records the
 # change.
 #
-# Triggers: every 6 hours at :17 (GitHub may delay scheduled runs; public
+# Triggers: weekly Monday at 03:17 UTC (GitHub may delay scheduled runs; public
 # repositories auto-disable schedules after 60 days without activity), manual
 # workflow_dispatch (optionally limited to one lock entry id), and the optional
 # repository_dispatch event `engine-release` whose payload `entry` must name
-# an allowlisted lock entry. It deliberately has no pull_request/push trigger,
-# so fork pull requests cannot run it or obtain write credentials. The job
-# guard requires the canonical repository and default branch.
+# an allowlisted lock entry. A scheduled no-change run only executes the
+# lightweight watch + report/issue steps: auto-bump requires changed=true, and
+# this workflow never builds or publishes the catalog (publish runs only from a
+# merged main push or workflow_dispatch). It deliberately has no
+# pull_request/push trigger, so fork pull requests cannot run it or obtain
+# write credentials. The job guard requires the canonical repository and
+# default branch.
 #
 # Permissions: the workflow default is contents: read only; only the report
 # job receives issues: write. The watch job uses its read-only GITHUB_TOKEN
@@ -30,8 +34,9 @@ name: plugin-catalog-watch
 
 on:
   schedule:
-    # Every 6 hours at :17 UTC (avoid top-of-hour load; polling remains primary).
-    - cron: "17 */6 * * *"
+    # Weekly Monday at 03:17 UTC (off top-of-hour; manual/release dispatch
+    # handles urgent checks).
+    - cron: "17 3 * * 1"
   repository_dispatch:
     types: [engine-release]
   workflow_dispatch:

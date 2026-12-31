@@ -91,13 +91,20 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
    (recommended, branch restricted to `main`), or as repository secrets. The
    watch workflow uses `actions/create-github-app-token@v1` only in the
    `auto-bump` job; missing credentials fail that job closed while the report
-   issue remains.
+   issue remains. The current deployment stores these App secrets in the
+   `catalog-automation` environment; the signing secret remains only in
+   `plugin-catalog`.
 3. Protect `main` with required status check `ci-summary` (the always-run
    planner + summary accepts skipped engine/core jobs); add `merge_group` only
    if a merge queue is enabled. Protect `voicego-v*` tags for `release.yml`.
-4. On the `plugin-catalog` environment require reviewers, enable
-   prevent-self-review, restrict deployment branches to `main` (and protected
-   catalog tags if used), and disable admin bypass. Keep
+4. On the `plugin-catalog` environment configure protections for the current
+   single-owner repository: Required reviewers = owner
+   (`reviewers=owner`), Prevent self-review = off
+   (`prevent_self_review=false`), Allow administrators to bypass = off
+   (`can_admins_bypass=false`), and Deployment branches = `main` only (plus
+   protected catalog tags if used). Enabling Prevent self-review when the owner
+   is the only reviewer deadlocks single-owner publishing because the owner's
+   approval is rejected; enable it only when a second reviewer exists. Keep
    `VOICEGO_PLUGIN_SIGNING_KEY_PEM` only there.
 5. Keep repo-wide immutable releases disabled so the fixed `plugin-catalog`
    mutable pointer trio can be updated; versioned assets remain immutable and
@@ -107,10 +114,14 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
 
 1. Create a GitHub environment named `plugin-catalog` in **Settings →
    Environments**. Add at least one required reviewer and a wait timer if
-   desired. Restrict deployment branches and tags to the protected default
-   branch and the protected tag pattern used for catalog releases; the
-   workflow guard allows the default branch or a tag, and environment
-   protection is the final gate for both.
+   desired. For the current single-owner setup, keep reviewers = owner,
+   `prevent_self_review=false`, and `can_admins_bypass=false`; enable
+   Prevent self-review only when a second reviewer is configured (with only
+   the owner as reviewer it deadlocks publishing). Restrict deployment
+   branches and tags to the protected default branch (`main`) and the
+   protected tag pattern used for catalog releases; the workflow guard allows
+   the default branch or a tag, and environment protection is the final gate
+   for both.
 2. Store an environment secret (or repository secret, though environment
    scope is preferred) named `VOICEGO_PLUGIN_SIGNING_KEY_PEM` containing the
    PKCS#8 PEM Ed25519 private key used to sign the catalog. Never commit the
@@ -315,13 +326,17 @@ checkout in the main repository:
 
 ### What it does
 
-`plugin-catalog-watch.yml` polls every 6 hours (`17 */6 * * *`) and on manual
-`workflow_dispatch`, only on the default branch of `Ravino/voicego`. It also
-accepts the optional `repository_dispatch` event `engine-release`; the payload
-`entry` is validated against the lock entry id allowlist and is never
-shell-interpolated. The manual dispatch input `entry` optionally limits the
-watch to one lock entry id (empty watches all entries; `validate` always checks
-the full lock).
+`plugin-catalog-watch.yml` polls weekly on Monday at 03:17 UTC
+(`17 3 * * 1`) and on manual `workflow_dispatch`, only on the default branch
+of `Ravino/voicego`. It also accepts the optional `repository_dispatch` event
+`engine-release`; the payload `entry` is validated against the lock entry id
+allowlist and is never shell-interpolated. The manual dispatch input `entry`
+optionally limits the watch to one lock entry id (empty watches all entries;
+`validate` always checks the full lock). A scheduled no-change run only
+executes the lightweight watch + report/issue steps: auto-bump is skipped
+unless the watch reports `changed=true`, and the watch workflow never builds
+or publishes the catalog (publish runs only from a merged `main` push or
+`workflow_dispatch`).
 
 Eligible engine-release changes (changed engine entries only, no watch errors,
 no pending pins, semver bump with complete added amd64/arm64 archives, no

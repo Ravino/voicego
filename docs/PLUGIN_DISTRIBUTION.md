@@ -2063,8 +2063,9 @@ transition lets clients verify both catalog generations.
   publish with verified base-index merge, reusable per-engine/data build
   workflows, slim smoke/contract handoff, protected signing base-digest barrier
   and rollback artifact; monorepo `ci.yml` always-run planner, targeted
-  engine-ci matrix and stable `ci-summary` check; 6-hour watch with validated
-  `repository_dispatch` and scoped App-token auto-bump PRs. The signed schema-2
+  engine-ci matrix and stable `ci-summary` check; weekly watch (Monday
+  03:17 UTC) with validated `repository_dispatch` and scoped App-token
+  auto-bump PRs. The signed schema-2
   catalog contract and client behavior are unchanged.
 - **2.8.1 addendum (implemented; catalog published 2026-12-24, run
   51640619043):** additive core contract (`data` requirement kind,

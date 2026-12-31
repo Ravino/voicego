@@ -22,6 +22,9 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "plugin-catalog-watch.yml"
+PUBLISH_WORKFLOW = (
+    REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml"
+)
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -220,10 +223,19 @@ def test_workflow_structure(workflow: dict) -> None:
         raise AssertionError("watch workflow must support schedule and workflow_dispatch")
     if "repository_dispatch" not in triggers:
         raise AssertionError("watch workflow must accept optional repository_dispatch")
-    if triggers["schedule"][0].get("cron") != "17 */6 * * *":
-        raise AssertionError("watch schedule must poll every 6 hours at :17")
+    if triggers["schedule"] != [{"cron": "17 3 * * 1"}]:
+        raise AssertionError(
+            "watch schedule must be weekly Monday at 03:17 UTC (17 3 * * 1)"
+        )
     if any(key in triggers for key in ("pull_request", "pull_request_target", "push")):
-        raise AssertionError("watch workflow must not run on pull_request/push")
+        raise AssertionError(
+            "watch workflow must not run on push/PR triggers that could cascade into publish"
+        )
+    if set(workflow["jobs"]) != {"watch", "auto-bump", "report"}:
+        raise AssertionError(
+            "watch workflow must contain only watch/report/auto-bump jobs; "
+            "no build or publish job"
+        )
     dispatch = triggers["workflow_dispatch"] or {}
     entry_input = dispatch.get("inputs", {}).get("entry", {})
     if entry_input.get("type") != "string":
@@ -335,6 +347,19 @@ def test_workflow_structure(workflow: dict) -> None:
         raise AssertionError("auto-bump default GITHUB_TOKEN must stay contents: read")
     if "needs.watch.outputs.errors != 'true'" not in str(auto.get("if", "")):
         raise AssertionError("auto-bump must not run on watch errors")
+    if "needs.watch.outputs.changed == 'true'" not in str(auto.get("if", "")):
+        raise AssertionError("auto-bump must be skipped when watch reports no changes")
+    if eval_condition(
+        str(auto.get("if", "")),
+        {
+            "changed": "false",
+            "errors": "false",
+            "pending_pin": "false",
+            "validate_ok": "success",
+        },
+        watch_result="success",
+    ):
+        raise AssertionError("auto-bump must be skipped on a clean no-change run")
     auto_text = "\n".join(
         str(step.get("run", "")) + str(step.get("uses", ""))
         for step in auto.get("steps", [])
@@ -362,6 +387,32 @@ def test_workflow_structure(workflow: dict) -> None:
     if "allowlist" not in dispatch_step.get("run", ""):
         raise AssertionError("repository_dispatch payload must be validated against allowlist")
     print("structure: triggers, permissions, guards, artifact and read-only assertions passed")
+
+
+def test_publish_trigger_contract() -> None:
+    import yaml
+
+    data = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
+    triggers = data.get("on", data.get(True))
+    if not isinstance(triggers, dict):
+        raise AssertionError("publish workflow has no triggers mapping")
+    if set(triggers) != {"workflow_dispatch", "push"}:
+        raise AssertionError(
+            "publish must trigger only from workflow_dispatch and main push"
+        )
+    push = triggers.get("push")
+    if not isinstance(push, dict) or push.get("branches") != ["main"]:
+        raise AssertionError("publish push trigger must be restricted to main")
+    paths = push.get("paths")
+    if not isinstance(paths, list) or not paths:
+        raise AssertionError("publish main push trigger must be path-filtered")
+    for forbidden in ("schedule", "pull_request", "pull_request_target", "repository_dispatch"):
+        if forbidden in triggers:
+            raise AssertionError(f"publish workflow must not trigger on {forbidden}")
+    print(
+        "publish triggers: workflow_dispatch + path-filtered main push only; "
+        "no schedule/PR cascade"
+    )
 
 
 def eval_condition(expr: str, outputs: dict[str, str], watch_result: str = "success") -> bool:
@@ -1137,6 +1188,7 @@ def main() -> int:
         workflow = load_workflow()
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_workflow_structure(workflow)
+        test_publish_trigger_contract()
         test_watch_parser_fail_closed(tmp_root)
         test_partial_report_other_entries_and_error_issue(tmp_root)
         test_engine_watch_issue_checklist(tmp_root)
