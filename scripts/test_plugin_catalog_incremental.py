@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import plugin_catalog_assemble as assemble  # noqa: E402
 import plugin_catalog_base_release as base_release  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
+import plugin_catalog_plan as planner  # noqa: E402
 import plugin_catalog_smoke_stage as smoke_stage  # noqa: E402
 import plugin_catalog_verify as verify  # noqa: E402
 import rewrite_smoke_catalog as rewrite  # noqa: E402
@@ -818,6 +820,154 @@ class IncrementalHelpersTest(unittest.TestCase):
                 mode="assemble",
                 repo_root=REPO_ROOT,
             )
+
+    def test_rhvoice_smoke_catalog_includes_flow_bootstrap_engine(self) -> None:
+        versions = dict(plan_test.VERSIONS)
+        versions["espeak"] = "1.0.5"
+        versions["rhvoice"] = "1.0.5"
+        name = "rhvoice-espeak-smoke"
+        repo2, _ = plan_test.make_temp_repo(self.root / name, versions)
+        plan = planner.compute_plan(
+            repo=repo2,
+            lock_path=repo2 / "plugins" / "upstreams.lock.json",
+            revisions_path=repo2 / "plugins" / "build-revisions.json",
+            base=planner.verify_signed_base(
+                base_dir=self.base["dir"],
+                assets=self.base["assets"],
+                trust_key_b64=self.base["trust_key"],
+                trust_key_id=self.base["key_id"],
+            ),
+            requests=["auto"],
+            arches_requested=["amd64", "arm64"],
+            mode="publish",
+            targets_raw="auto",
+            smoke_rows_all=planner.parse_smoke_lock(
+                repo2 / "contrib" / "build" / "smoke-images.lock"
+            ),
+            event_name="workflow_dispatch",
+        )
+        self.assertEqual(plan["smoke_engines"], "espeak,rhvoice")
+        catalog_engines = plan["smoke_catalog_engines"].split(",")
+        self.assertIn("newfon", catalog_engines)
+        self.assertIn("rhvoice", catalog_engines)
+        self.assertIn("espeak", catalog_engines)
+
+        # Audit every engine flow in smoke_install_2_8.sh for cross-engine
+        # install/bootstrap dependencies and keep them aligned with the
+        # planner's smoke catalog bootstrap contract.
+        flow = ""
+        dependencies: dict[str, set[str]] = {}
+        script = (REPO_ROOT / "scripts" / "smoke_install_2_8.sh").read_text(
+            encoding="utf-8"
+        )
+        for line in script.splitlines():
+            opened = re.match(r"^if engine_selected ([a-z0-9-]+); then$", line)
+            if opened:
+                flow = opened.group(1)
+                dependencies.setdefault(flow, set())
+                continue
+            if not flow:
+                continue
+            used = re.match(
+                r'^\s*(?:write_env_config|install_from_catalog) "\$e" ([a-z0-9-]+)\b',
+                line,
+            )
+            if used and used.group(1) != flow:
+                dependencies[flow].add(used.group(1))
+        audit = {engine: sorted(used) for engine, used in dependencies.items() if used}
+        expected = {
+            engine: sorted(used)
+            for engine, used in planner.SMOKE_FLOW_BOOTSTRAP_ENGINES.items()
+        }
+        self.assertEqual(audit, expected)
+        for flow_engine in plan["smoke_engines"].split(","):
+            for dependency in audit.get(flow_engine, []):
+                self.assertIn(dependency, catalog_engines)
+
+        base_index = self.base["catalog"]
+        names = base_release.smoke_download_names(base_index, plan)
+        for engine, version in (("newfon", "0.6.0"), ("espeak-ng", "1.0.2")):
+            for arch in plan["arches"]:
+                archive = f"{engine}-{version}-linux-{arch}.tar.gz"
+                self.assertIn(archive, names)
+                self.assertIn(archive + ".sha256", names)
+        self.assertNotIn("rhvoice-1.0.4-linux-amd64.tar.gz", names)
+        self.assertNotIn("espeak-1.0.4-linux-amd64.tar.gz", names)
+        self.assertIn("rhvoice-voice-anna-1.0.0.tar.gz", names)
+        self.assertIn("newfon-rulex-data-0.5.0.tar.gz", names)
+
+        ephemeral = make_key(self.root / name / "smoke-key.pem", "smoke-key")
+        catalog = json.loads(json.dumps(base_index))
+        for engine in catalog_engines:
+            catalog["plugins"][engine]["publisher_key"] = ephemeral.public_key_b64
+        index_bytes = common.canonical_json(catalog)
+        signed_dir = self.root / name / "signed"
+        signed_dir.mkdir(parents=True)
+        (signed_dir / rewrite.INDEX_FILENAME).write_bytes(index_bytes)
+        (signed_dir / rewrite.INDEX_SIG_FILENAME).write_bytes(
+            ephemeral.sign(common.INDEX_SIG_DOMAIN, index_bytes)
+        )
+        for engine in catalog_engines:
+            version = next(iter(base_index["plugins"][engine]["versions"]))
+            for arch in plan["arches"]:
+                signed_engine_archive(
+                    signed_dir / f"{engine}-{version}-linux-{arch}.tar.gz",
+                    engine,
+                    ephemeral,
+                )
+        stage = self.root / name / "stage"
+        (stage / "catalog").mkdir(parents=True)
+        for item in names:
+            if re.search(r"-linux-(?:amd64|arm64)\.tar\.gz(?:\.sha256)?$", item):
+                continue
+            (stage / "catalog" / item).write_bytes(
+                f"staged:{item}\n".encode("ascii")
+            )
+        limits = base_release.smoke_asset_limits(plan)
+        out = self.root / name / "smoke-catalog"
+        argv = [
+            sys.executable, "-B",
+            str(SMOKE_DIR / "rewrite_smoke_catalog.py"),
+            "--signed-dir", str(signed_dir),
+            "--stage", str(stage),
+            "--out", str(out),
+            "--key", str(self.root / name / "smoke-key.pem"),
+            "--key-id", "smoke-key",
+            "--url-base", "http://127.0.0.1:8765",
+            "--arches", ",".join(plan["arches"]),
+            "--engines", plan["smoke_catalog_engines"],
+            "--catalog-url-base", common.DEFAULT_URL_BASE,
+        ]
+        for engine, ids in sorted(limits.items()):
+            argv.extend(["--limit-assets", f"{engine}={','.join(ids)}"])
+        proc = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        smoke_index = json.loads(
+            (out / rewrite.INDEX_FILENAME).read_text(encoding="utf-8")
+        )
+        self.assertEqual(set(smoke_index["plugins"]), set(catalog_engines))
+        rhvoice_ids = {
+            asset["id"] for asset in smoke_index["plugins"]["rhvoice"]["assets"]
+        }
+        self.assertIn("rhvoice-voice-anna", rhvoice_ids)
+        self.assertIn("newfon", smoke_index["plugins"])
+        staged = self.root / name / "staged"
+        info = smoke_stage.prepare_stage(smoke_catalog=out, stage=stage, out=staged)
+        self.assertGreaterEqual(info["data_archives"], 1)
+        for arch in plan["arches"]:
+            self.assertTrue(
+                (
+                    staged
+                    / "smoke-catalog"
+                    / f"newfon-0.6.0-linux-{arch}.tar.gz"
+                ).is_file()
+            )
+        self.assertTrue(
+            (staged / "catalog" / "rhvoice-voice-anna-1.0.0.tar.gz").is_file()
+        )
+        self.assertTrue(
+            (staged / "catalog" / "newfon-rulex-data-0.5.0.tar.gz").is_file()
+        )
 
     def test_base_release_smoke_download_selection(self) -> None:
         base_index = self.base["catalog"]

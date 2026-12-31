@@ -115,6 +115,13 @@ ALIAS_DATA_GROUP: dict[str, str] = {
 }
 
 CANONICAL_SMOKE_IDS = {"amd64": "debian-12", "arm64": "debian-11"}
+# Cross-engine bootstrap dependencies of scripts/smoke_install_2_8.sh flows.
+# The rhvoice flow starts a daemon with newfon before installing rhvoice with
+# --recommended to exercise one live reload; keep the bootstrap engine in the
+# slim smoke catalog without adding it to the selected engine rows.
+SMOKE_FLOW_BOOTSTRAP_ENGINES: dict[str, tuple[str, ...]] = {
+    "rhvoice": ("newfon",),
+}
 ALL_TARGET_TOKENS = (
     ["engine:" + engine for engine in SUPPORTED_ENGINES]
     + ["data:" + group for group in DATA_GROUPS]
@@ -872,6 +879,13 @@ def compute_plan(
     smoke_catalog_engines = list(changed_engines)
     if canonical_engine and canonical_engine not in smoke_catalog_engines:
         smoke_catalog_engines.append(canonical_engine)
+    # Smoke rows may bootstrap a flow with an engine outside the row's selected
+    # engines (rhvoice starts newfon first). Keep those bootstrap engines in
+    # the slim catalog so install_from_catalog can resolve them offline.
+    for flow_engine in list(smoke_catalog_engines):
+        for bootstrap in SMOKE_FLOW_BOOTSTRAP_ENGINES.get(flow_engine, ()):
+            if bootstrap not in smoke_catalog_engines:
+                smoke_catalog_engines.append(bootstrap)
     smoke_catalog_engines = sorted(smoke_catalog_engines)
     canonical_smoke = (
         ",".join(changed_engines + [canonical_engine])
