@@ -340,7 +340,7 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
           │ gRPC                   │ gRPC
           ▼                        ▼
   voicego-engine-espeak-ng              voicego-engine-espeak (optional)
-   (libespeak-ng)                        (libespeak)
+   (libespeak-ng)                        (static libespeak_tts.a)
 
   optional per-user plugins: rhvoice, piper, piper-streaming, newfon, granit,
   lumen, vesper, zarya, kadet, largo, tremola (separate subprocesses)
@@ -462,11 +462,12 @@ largo and tremola are **optional out-of-core plugins** installed per user (no ro
 from native plugin bundles, and their binaries, configs and libraries are not
 in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
-installed alongside the engine. Classic espeak ships as a signed v2.8 plugin
-bundle (`espeak-<version>-linux-<arch>.tar.gz`) installed with
+installed alongside the engine. Classic espeak ships as a signed schema-2 plugin
+bundle (`espeak-<version>-linux-<arch>.tar.gz`) linked against the pinned
+external static C ABI wrapper (no bundled `libespeak.so.1`) and installed with
 `voicego plugin install`, which writes a managed user drop-in under
-`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the legacy
-installer remains available. An enabled engine whose binary, data asset or
+`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the pre-1.1.0
+bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or
 model directory is missing is excluded with a warning at startup and the
 daemon keeps serving the rest (boot fails only with zero available engines; if
 the configured default engine is excluded, voicego falls back to the first
@@ -527,8 +528,9 @@ apt-style asset detail. The per-engine `build_bundle.py` builders and legacy
 classic espeak and espeak-ng; each installer stages the engine under its own private
 `plugins/<engine>/` directory with a private `lib/` and a flat activation
 symlink, so the engines coexist without overwriting a shared `plugins/lib/`.
-Bundled libraries replace the system runtime dependencies (`libespeak1`,
-`librhvoice5`); voice data is still required. Newfon no longer has a local
+Bundled libraries replace the system runtime dependencies (`librhvoice5`,
+`libonnxruntime`); classic espeak 1.1.0 needs no bundled shared library, and
+voice data is still required. Newfon no longer has a local
 source installer: it is built via `build_native.sh`/`build_bundle.py` like the
 other external engines. The catalog assembles schema-2 bundles for piper,
 RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
@@ -569,9 +571,12 @@ variant, or unpack a packed binary with `upx -d`.
 - Core engine (built by `make install`):
   - espeak-ng: `libespeak-ng-dev`
 - Optional out-of-core plugins (installed separately, not by `make install`):
-  - classic espeak: catalog install brings the bundled `libespeak.so.1` and
-    recommended `espeak-data` asset; local source builds need `libespeak-dev`
-    (headers/libs) plus Go, a C compiler and `readelf`
+  - classic espeak: catalog install brings the recommended `espeak-data`
+    asset and a static-linked plugin (no bundled shared library); local source
+    builds need a normalized external engine release input
+    (`include/espeak_tts.h` + `libespeak_tts.a`, resolved by
+    `scripts/resolve_plugin_inputs.py engine`) plus Go, a C/C++ compiler and
+    `readelf`
   - espeak-ng catalog plugin: catalog install brings the bundled
     `libespeak-ng.so.1` and recommended `espeak-ng-data` asset; local source
     builds need `libespeak-ng-dev` (headers/libs) plus Go, a C compiler and
@@ -646,8 +651,8 @@ now built as an external engine and has no local source installer (see
 make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real tags)
 make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
-make espeak-plugin-bundle     # optional classic espeak v2.8 bundle (+ sign/catalog)
-make espeak-bundle            # optional out-of-core classic espeak bundle
+make espeak-bundle            # optional out-of-core classic espeak bundle (normalized input)
+make espeak-plugin-bundle     # frozen pre-1.1.0 legacy bundle + sign/catalog
 make rhvoice-bundle           # optional out-of-core RHVoice bundle
 make piper-bundle             # optional out-of-core piper bundle
 make newfon-engine-input      # pin/resolve external Newfon release input

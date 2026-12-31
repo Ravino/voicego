@@ -47,7 +47,7 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "smoke": [],
     },
     "espeak": {
-        "resolver": ("native", "espeak"),
+        "resolver": ("engine", "espeak"),
         "packages": [],
         "commands": [
             ["make", "espeak-install-test"],

@@ -473,26 +473,33 @@ the chosen arch.
 
 ---
 
-## 5. `espeak` — optional out-of-core classic libespeak (legacy compatibility)
+## 5. `espeak` — optional out-of-core classic eSpeak (legacy compatibility)
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/espeak/<version>/voicego-engine-espeak`
   with flat activation symlink `.../plugins/voicego-engine-espeak` (managed
-  catalog install); the legacy schema-2 installer stages
-  `.../plugins/espeak/voicego-engine-espeak` with private libs in
-  `.../plugins/espeak/lib/` and the same flat activation symlink
-- **Build tag:** `espeak_real` (default build links a stub for CI); build the
-  signed schema-2 plugin bundle with `scripts/build_espeak_plugin_bundle.py`
-  (Make target `espeak-plugin-bundle`) or the legacy schema-2
-  `cmd/voicego-engine-espeak/build_bundle.py` (Make target `espeak-bundle`;
-  both optional outside `make gate`)
-- **Links:** `libespeak.so.1` is bundled privately in schema-2 bundles (no
-  system `libespeak1` runtime requirement); voice data `espeak-data` is still
-  needed (catalog asset, Debian/Ubuntu `espeak-data` package, Arch/Fedora
-  `espeak`, or user `--data-path`). Building the bundle needs `libespeak-dev`;
-  CLASSIC, NOT espeak-ng
-- **Source:** `cmd/voicego-engine-espeak/`, doc-comment `doc.go`
+  catalog install)
+- **Build tag:** `linux && espeak_real && cgo` (default build links a pure-Go
+  stub for CI). Plugin version 1.1.0 links the pinned external static C ABI
+  wrapper (`include/espeak_tts.h`, `libespeak_tts.a`) from
+  `Ravino/voicego-engine-espeak` release `v0.1.0` (pin
+  `9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15`) via
+  `cmd/voicego-engine-espeak/build_bundle.py` / `build_native.sh` against a
+  normalized resolver input; the builder runs inside the Debian 11 builder
+  with static C++ runtime link flags. Both are optional outside `make gate`.
+- **Links:** no bundled shared library (`bundled_libs: []`, no
+  `libespeak.so.1` runtime requirement); only glibc/libm/libpthread are
+  needed at runtime. Voice data `espeak-data` is still needed (the catalog
+  `espeak-data` 1.0.1 data asset built from the external `voicepacks-v1`
+  release, Debian/Ubuntu `espeak-data` package, Arch/Fedora `espeak`, or user
+  `voice_data_path`); CLASSIC, NOT espeak-ng. The old native source / data
+  recipes and `build_bundle_legacy.py`, `install-linux.sh`,
+  `install_contract_test.sh`, `scripts/build_espeak_plugin_bundle.py`,
+  `scripts/build_espeak_native.sh` and `scripts/build_espeak_data_asset.py`
+  stay frozen for already-published pre-1.1.0 versions.
+- **Source:** `cmd/voicego-engine-espeak/` (thin plugin), doc-comment
+  `doc.go`; external engine repo `Ravino/voicego-engine-espeak`
 - **Reference example config:** `cmd/voicego-engine-espeak/espeak.example.toml`
-  (per-user installer generates `~/.config/voicego/engines/espeak.toml`)
+  (catalog install seeds `~/.config/voicego/engines/espeak.toml`)
 
 ### Latency
 
@@ -513,14 +520,12 @@ bundle installed per user with `voicego plugin install`
 (`docs/INSTALL.md` §5), which verifies the manifest/signature and runtime
 preflight, installs the versioned plugin binary, seeds
 `~/.config/voicego/engines/espeak.toml`, and writes a managed drop-in
-`~/.config/voicego/engines.d/espeak.toml`. The legacy
-`cmd/voicego-engine-espeak/install-linux.sh` remains available for local
-schema-2 source builds (to be removed/replaced later): it verifies the
-schema-2 bundle, stages the binary and private `plugins/espeak/lib/` with the
-flat activation symlink, preflights that the bundled `libespeak.so.1` resolves
-from that private directory and that `espeak-data` exists, generates the user
-config, and appends an enabled `espeak` stanza (backup/rollback; never controls
-services). The monolithic Phase-4 flaw was that classic espeak and espeak-ng
+`~/.config/voicego/engines.d/espeak.toml`. The frozen legacy
+`cmd/voicego-engine-espeak/install-linux.sh` and
+`scripts/build_espeak_plugin_bundle.py` remain for reproducing pre-1.1.0
+bundles with `lib/libespeak.so.1`; current schema-2 bundles carry no private
+shared library, and the catalog installs the separate `espeak-data` asset
+under `voice_data_path`. The monolithic Phase-4 flaw was that classic espeak and espeak-ng
 both export the SAME 22 `espeak_*` C symbols; in one process the loader binds
 them all to whichever lib is first on the link line. v2 dissolves this by
 giving each engine its OWN process: **both plugins can coexist now**, and an
@@ -536,17 +541,17 @@ operator MAY install and enable both. Install classic when:
 
 ### Voice catalog — known surprises
 
-Classic libespeak names voices differently from espeak-ng:
+Classic eSpeak names voices differently from espeak-ng:
 
 - English → `default` (NOT `en` or `english-us`)
 - Russian → `russian` (NOT `ru` or `Russian`)
 
-`espeak_SetVoiceByName` accepts those internal names. Query
-`espeak --voices` (NOT `espeak-ng --voices`) for the full list.
+The external wrapper accepts those internal names. Query classic `espeak`
+voices (NOT `espeak-ng --voices`) for the full list.
 
-Data path also differs: classic `espeak_Initialize` APPENDS `"espeak-data"`
-to the path argument — set `voice_data_path` to the PARENT
-(`/usr/lib/x86_64-linux-gnu` on the owner's host).
+Data path also differs: classic eSpeak appends `"espeak-data"` to the
+configured path — set `voice_data_path` to the PARENT (`/usr/lib/x86_64-linux-gnu`
+on the owner's host, or the catalog asset's parent directory).
 
 ### Known capabilities (vs espeak-ng)
 

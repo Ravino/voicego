@@ -179,8 +179,12 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   untouched.
 - The lock pins the upstream inputs and expected outputs used to build all
   catalog artifacts, including the RHVoice data inputs (Russian language + 18
-  voice outputs, recipe `rhvoice-data-build-v1`), classic eSpeak data (recipe
-  `espeak-classic-data-build-v1`), `espeak-ng-data` (recipe
+  voice outputs, recipe `rhvoice-data-build-v1`), external classic eSpeak
+  engine releases (`espeak-engine`, recipe `espeak-engine-release-v1`) and
+  voice-pack data (`espeak-voice-packs`, recipe
+  `espeak-voice-pack-release-v1`; the frozen legacy `espeak-data` entry with
+  recipe `espeak-classic-data-build-v1` stays dual-accepted during the
+  deprecation window), `espeak-ng-data` (recipe
   `espeak-ng-data-build-v1`), `newfon-rulex-data` (recipe
   `newfon-rulex-data-build-v1`), the Granit, Lumen, Vesper, Zarya, Kadet, Largo
   and Tremola voice-pack release assets pinned from each repository's
@@ -289,7 +293,11 @@ checkout in the main repository:
   `--engine-dir`. ADR-0024 Phase 0 defines contracts for `rhvoice`, `espeak`,
   `piper` and `piper-streaming` while their existing in-repo lock entries and
   recipes stay frozen and dual-accepted; the new `*-engine`/`*-voice-packs`
-  entries are added per engine in the migration phases.
+  entries are added per engine in the migration phases. Phase 1 migrates
+  `espeak`: `espeak-engine` + `espeak-voice-packs` are live, the thin plugin
+  1.1.0 links the static C ABI wrapper with no bundled shared library, and the
+  legacy `espeak-native-source`/`espeak-data` entries, recipes and build
+  scripts remain frozen and dual-accepted.
 - **Pinning procedure.** On a reviewed bump run:
   `python3 scripts/pin_engine_release.py --engine granit --ref vX.Y.Z
   --commit <40-hex> --from-dir <downloaded-release-dir> --write-lock`
@@ -622,26 +630,29 @@ The legacy full-run description below remains the reference checklist for
    bundles, sidecars and audit reports are uploaded as artifacts; no signing
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
-   (RHVoice language + 18 voice assets, classic eSpeak data,
+   (RHVoice language + 18 voice assets, classic eSpeak `voicepacks-v1` data
+   verified and deterministically repacked by `build_espeak_voice_assets.py`,
    `espeak-ng-data`, `newfon-rulex-data`, and the Granit, Lumen, Vesper,
    Zarya, Kadet, Largo and Tremola voice-pack release archives), runs the
    deterministic data recipes (`rhvoice-data-build-v1`,
-   `espeak-classic-data-build-v1`, `espeak-ng-data-build-v1`,
+   `espeak-voice-pack-release-v1`, `espeak-ng-data-build-v1`,
    `newfon-rulex-data-build-v1`, `granit-voice-pack-release-v1`,
    `lumen-voice-pack-release-v1`, `vesper-voice-pack-release-v1`,
    `zarya-voice-pack-release-v1`, `kadet-voice-pack-release-v1`,
    `largo-voice-pack-release-v1`, `tremola-voice-pack-release-v1`), validates
-   every data manifest (`granit-voice-data-manifest.json`,
-   `lumen-voice-data-manifest.json`, `vesper-voice-data-manifest.json`,
-   `zarya-voice-data-manifest.json`, `kadet-voice-data-manifest.json`,
-   `largo-voice-data-manifest.json` and `tremola-voice-data-manifest.json`
-   included) and archive digest/size, and
+   every data manifest (`espeak-data-manifest.json`,
+   `granit-voice-data-manifest.json`, `lumen-voice-data-manifest.json`,
+   `vesper-voice-data-manifest.json`, `zarya-voice-data-manifest.json`,
+   `kadet-voice-data-manifest.json`, `largo-voice-data-manifest.json` and
+   `tremola-voice-data-manifest.json` included) and archive digest/size, and
    assembles the unsigned schema-2 catalog with
    `scripts/build_plugin_catalog.py --engines
    rhvoice,piper,newfon,espeak,espeak-ng,piper-streaming,granit,lumen,vesper,zarya,kadet,largo,tremola`
    and the per-engine data-manifest inputs (`--data-manifest <engine>=...`),
-   passing per-arch `--bundle ENGINE:ARCH=...`, `--host-requirements` and
-   `--espeak-bundle` inputs, `--require-pinned-revisions` (pins resolved from
+   passing per-arch `--bundle ENGINE:ARCH=...` and `--host-requirements`
+   inputs (the frozen `--espeak-bundle` legacy archive input remains
+   dual-accepted for older pre-1.1.0 builds), `--require-pinned-revisions`
+   (pins resolved from
    `plugins/build-revisions.json` by each engine's bundle version; no
    `--revision "${GITHUB_SHA}"`), and verifying the stage with
    `verify_stage.py --arch amd64,arm64`. Every version bundle asset must
@@ -661,8 +672,9 @@ The legacy full-run description below remains the reference checklist for
    binaries resolve only bundle `$ORIGIN/lib` libraries, installs staged
    bundles/assets through a loopback asset server, and runs short null-sink
    synthesis checks (including absent-key seeds, default voice/language,
-   newfon with and without `newfon-rulex-data`, espeak-ng with
-   `espeak-ng-data`, granit with the three recommended catalog voice assets,
+   newfon with and without `newfon-rulex-data`, classic espeak with
+   `espeak-data`, espeak-ng with `espeak-ng-data`, granit with the three
+   recommended catalog voice assets,
    kadet with the recommended `kadet-voice-egor` pack, tremola with the
    recommended `tremola-voice-full` pack, and a single reload). The matrix is per arch: on `amd64`
    Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Mint 21/22 and Arch; on `arm64`

@@ -18,8 +18,8 @@
 #   voicegod   combined voicegod audio tags (alsa_real,jack_real,pipewire_real):
 #              sinks + pipewire
 #   espeak-ng  libespeak-ng: <espeak-ng/speak_lib.h> + -lespeak-ng
-#   espeak     (optional out-of-core plugin) classic libespeak:
-#              <espeak/speak_lib.h> + -lespeak
+#   espeak     (optional out-of-core plugin) normalized external engine
+#              input in ESPEAK_ENGINE_DIR: include/espeak_tts.h + libespeak_tts.a
 #   rhvoice    (optional out-of-core plugin) RHVoice: <RHVoice.h> + -lRHVoice
 #   piper      (optional out-of-core plugin) piper_real:
 #              github.com/k2-fsa/sherpa-onnx-go-linux in the module cache
@@ -142,18 +142,19 @@ check_voicegod() {
 }
 
 check_espeak() {
-    if ! have_cc; then
-        echo "MISSING: espeak_real: C compiler not found (set CC) (install libespeak-dev)"
+    local dir="${ESPEAK_ENGINE_DIR:-}"
+    if [ -z "${dir}" ]; then
+        echo "MISSING: espeak_real: ESPEAK_ENGINE_DIR not set (normalized external engine release input)"
         return 3
     fi
     local missing=()
-    check_header 'espeak/speak_lib.h' || missing+=("header <espeak/speak_lib.h>")
-    check_link '-lespeak' -lm || missing+=("library -lespeak")
+    [ -f "${dir}/include/espeak_tts.h" ] || missing+=("header include/espeak_tts.h")
+    [ -f "${dir}/libespeak_tts.a" ] || [ -f "${dir}/lib/libespeak_tts.a" ] || missing+=("staticlib libespeak_tts.a")
     if [ "${#missing[@]}" -eq 0 ]; then
-        echo "ok:      espeak_real: header <espeak/speak_lib.h> + -lespeak present"
+        echo "ok:      espeak_real: normalized external engine input present (${dir})"
         return 0
     fi
-    echo "MISSING: espeak_real: $(join_semi "${missing[@]}") not found (install libespeak-dev)"
+    echo "MISSING: espeak_real: $(join_semi "${missing[@]}") in ${dir} (run scripts/resolve_plugin_inputs.py engine --engine espeak)"
     return 3
 }
 

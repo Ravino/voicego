@@ -20,7 +20,7 @@ MODES = {"0644": 0o644, "0755": 0o755}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 SUPPORTED_ARCHES = ("amd64", "arm64")
 ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
-NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
+NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "espeak", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
@@ -115,6 +115,13 @@ def staged_espeak_archive(stage: Path, arch: str, arches: list[str]) -> Path:
     if len(archives) != 1:
         fail(f"expected one espeak {arch} archive in {espeak_dir}, got {len(archives)}")
     return archives[0]
+
+
+def espeak_legacy_layout(stage: Path, arch: str, arches: list[str]) -> bool:
+    """True for the frozen pre-1.1.0 staged archive layout (no bundle dir)."""
+    if staged_bundle(stage, "espeak", arch, arches).is_dir():
+        return False
+    return section_path(stage, "espeak", arch, arches).is_dir()
 
 
 def native_artifact_dir(native_root: Path, engine: str, arch: str) -> Path:
@@ -266,6 +273,30 @@ def verify_stage_bundles(stage: Path, arches: list[str]) -> dict[str, dict[str, 
     for arch in arches:
         sidecars[arch] = {}
         for engine in NATIVE_ENGINES:
+            if engine == "espeak" and espeak_legacy_layout(stage, arch, arches):
+                espeak_dir = section_path(stage, "espeak", arch, arches)
+                if espeak_dir.is_symlink() or not espeak_dir.is_dir():
+                    fail(f"missing staged espeak {arch} directory: {espeak_dir}")
+                archives = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
+                if len(archives) != 1:
+                    fail(f"expected one espeak {arch} archive in {espeak_dir}, got {len(archives)}")
+                archive = archives[0]
+                check_regular(archive, f"staged espeak {arch} archive")
+                shas = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz.sha256"))
+                if len(shas) != 1 or shas[0].name != archive.name + ".sha256":
+                    fail(f"staged espeak {arch} archive sidecar is missing or mismatched")
+                check_regular(shas[0], f"staged espeak {arch} sidecar")
+                digest = sha256_file(archive)
+                if shas[0].read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
+                    fail(f"staged espeak {arch} sidecar does not match archive")
+                allowed = {archive.name, shas[0].name}
+                for child in espeak_dir.iterdir():
+                    if child.name not in allowed:
+                        fail(f"unexpected staged espeak {arch} file: {child.name}")
+                sidecars[arch]["espeak"] = verify_sidecar(
+                    staged_sidecar(stage, "espeak", arch, arches), "espeak", arch
+                )
+                continue
             bundle = staged_bundle(stage, engine, arch, arches)
             manifest = read_json(bundle / "manifest.json", f"{engine} {arch} staged manifest")
             listed = validate_manifest_files(
@@ -276,29 +307,6 @@ def verify_stage_bundles(stage: Path, arches: list[str]) -> dict[str, dict[str, 
                 fail(f"{engine} {arch} staged bundle must not contain schema-2 plugin.json")
             sidecar = staged_sidecar(stage, engine, arch, arches)
             sidecars[arch][engine] = verify_sidecar(sidecar, engine, arch)
-
-        espeak_dir = section_path(stage, "espeak", arch, arches)
-        if espeak_dir.is_symlink() or not espeak_dir.is_dir():
-            fail(f"missing staged espeak {arch} directory: {espeak_dir}")
-        archives = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
-        if len(archives) != 1:
-            fail(f"expected one espeak {arch} archive in {espeak_dir}, got {len(archives)}")
-        archive = archives[0]
-        check_regular(archive, f"staged espeak {arch} archive")
-        shas = sorted(espeak_dir.glob(f"espeak-*-linux-{arch}.tar.gz.sha256"))
-        if len(shas) != 1 or shas[0].name != archive.name + ".sha256":
-            fail(f"staged espeak {arch} archive sidecar is missing or mismatched")
-        check_regular(shas[0], f"staged espeak {arch} sidecar")
-        digest = sha256_file(archive)
-        if shas[0].read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
-            fail(f"staged espeak {arch} sidecar does not match archive")
-        allowed = {archive.name, shas[0].name}
-        for child in espeak_dir.iterdir():
-            if child.name not in allowed:
-                fail(f"unexpected staged espeak {arch} file: {child.name}")
-        sidecars[arch]["espeak"] = verify_sidecar(
-            staged_sidecar(stage, "espeak", arch, arches), "espeak", arch
-        )
     return sidecars
 
 def verify_cli(stage: Path, arches: list[str]) -> None:
@@ -318,7 +326,10 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
     expected_recipes = {
         "rhvoice": ("rhvoice-data-build-v1", "rhvoice-data-manifest.json"),
-        "espeak": ("espeak-classic-data-build-v1", "espeak-data-manifest.json"),
+        "espeak": (
+            ("espeak-voice-pack-release-v1", "espeak-classic-data-build-v1"),
+            "espeak-data-manifest.json",
+        ),
         "espeak-ng": ("espeak-ng-data-build-v1", "espeak-ng-data-manifest.json"),
         "granit": ("granit-voice-pack-release-v1", "granit-voice-data-manifest.json"),
         "lumen": ("lumen-voice-pack-release-v1", "lumen-voice-data-manifest.json"),
@@ -339,11 +350,13 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         if (stage / "data-assets" / engine).is_dir():
             expected_recipes[engine] = spec
     for engine, (recipe, manifest_name) in expected_recipes.items():
+        allowed_recipes = (recipe,) if isinstance(recipe, str) else tuple(recipe)
         root = stage / "data-assets" / engine
         manifest = read_json(root / manifest_name, f"{engine} data manifest")
         if manifest.get("schema_version") != 1:
             fail(f"{engine} data manifest schema_version must be 1")
-        if manifest.get("recipe", manifest.get("build_recipe")) != recipe:
+        actual_recipe = manifest.get("recipe", manifest.get("build_recipe"))
+        if actual_recipe not in allowed_recipes:
             fail(f"{engine} data manifest recipe mismatch")
         if manifest.get("dry_run") is True:
             fail(f"{engine} data manifest is a dry-run preview")
@@ -384,7 +397,9 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             if st.st_size != size or sha256_file(path) != sha:
                 fail(f"{engine} data archive mismatch: {archive}")
             allowed.add(archive)
-            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola"):
+            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
+                engine == "espeak" and actual_recipe == "espeak-voice-pack-release-v1"
+            ):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar
                 check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
@@ -568,6 +583,16 @@ def verify_catalog(
     for engine in NATIVE_ENGINES:
         versions: set[str] = set()
         for arch in arches:
+            if engine == "espeak" and espeak_legacy_layout(stage, arch, arches):
+                archive = staged_espeak_archive(stage, arch, arches)
+                m = re.fullmatch(
+                    rf"espeak-([0-9]+\.[0-9]+\.[0-9]+)-linux-{re.escape(arch)}\.tar\.gz",
+                    archive.name,
+                )
+                if not m:
+                    fail(f"unexpected espeak archive name: {archive.name}")
+                versions.add(m.group(1))
+                continue
             manifest = read_json(
                 staged_bundle(stage, engine, arch, arches) / "manifest.json",
                 f"{engine} {arch} manifest",
@@ -579,20 +604,6 @@ def verify_catalog(
         if len(versions) != 1:
             fail(f"{engine} staged plugin versions differ across arches: {sorted(versions)}")
         expected_versions[engine] = next(iter(versions))
-
-    espeak_versions: set[str] = set()
-    for arch in arches:
-        archive = staged_espeak_archive(stage, arch, arches)
-        m = re.fullmatch(
-            rf"espeak-([0-9]+\.[0-9]+\.[0-9]+)-linux-{re.escape(arch)}\.tar\.gz",
-            archive.name,
-        )
-        if not m:
-            fail(f"unexpected espeak archive name: {archive.name}")
-        espeak_versions.add(m.group(1))
-    if len(espeak_versions) != 1:
-        fail(f"staged espeak versions differ across arches: {sorted(espeak_versions)}")
-    expected_versions["espeak"] = next(iter(espeak_versions))
 
     def check_url(url: object, name: str) -> None:
         if not isinstance(url, str) or not url:
@@ -730,7 +741,7 @@ def verify_catalog(
                         f"unsigned catalog {engine} {arch} archive unexpectedly contains "
                         "plugin.json.sig"
                     )
-                if engine == "espeak":
+                if engine == "espeak" and espeak_legacy_layout(stage, arch, arches):
                     staged_archive = staged_espeak_archive(stage, arch, arches)
                     if path.read_bytes() != staged_archive.read_bytes():
                         fail(
@@ -908,7 +919,12 @@ def verify_native_root(
             if art.is_symlink() or not art.is_dir():
                 fail(f"missing native artifact directory: {art}")
             bundle = art / f"{engine}-bundle"
-            if bundle.is_symlink() or not bundle.is_dir():
+            legacy_espeak = (
+                engine == "espeak"
+                and not bundle.is_dir()
+                and espeak_legacy_layout(stage, arch, arches)
+            )
+            if not legacy_espeak and (bundle.is_symlink() or not bundle.is_dir()):
                 fail(f"missing native bundle directory: {bundle}")
             host = read_json(
                 art / f"{engine}.host-requirements.json",
@@ -934,7 +950,7 @@ def verify_native_root(
             if native_sha.read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
                 fail(f"{engine} {arch} native archive sidecar mismatch")
 
-            if engine == "espeak":
+            if legacy_espeak:
                 stage_archive = staged_espeak_archive(stage, arch, arches)
                 if stage_archive.name != archive.name or sha256_file(stage_archive) != digest:
                     fail(f"staged espeak {arch} archive differs from native espeak archive")

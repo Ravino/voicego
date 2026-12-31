@@ -40,6 +40,15 @@ const (
 	defaultPitchRangeBaseline = 50
 )
 
+// nativeParams are classic espeak's parameters in native units, the output of
+// mapParams. Each field is already clamped into espeak's accepted domain.
+type nativeParams struct {
+	Rate   int // espeakRATE, words-per-minute (80..450, default 175)
+	Pitch  int // espeakPITCH, 0..100 (default 50)
+	Volume int // espeakVOLUME, 0..200 (default 100)
+	Range  int // espeakRANGE, 0..100 (default 50)
+}
+
 // rateAxis holds the configurable wpm bounds used for the SSIP-wire rate axis.
 // The defaults (80/175/450) match the historical hardcoded mapping; operators
 // can override them to match speech-dispatcher's espeak module

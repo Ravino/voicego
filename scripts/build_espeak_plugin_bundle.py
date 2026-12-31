@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Build the classic espeak signed plugin bundle (schema 2) for v2.7.
 
-This is a release/packaging wrapper around the legacy
-cmd/voicego-engine-espeak/build_bundle.py builder. It consumes a legacy
-classic-espeak bundle (or runs build_bundle.py into a scratch dir under
-build/), validates its files, emits a schema-2 manifest (plugin.json) with the
+This is a frozen legacy pre-1.1.0 release/packaging wrapper around
+cmd/voicego-engine-espeak/build_bundle_legacy.py (the legacy bundled-libespeak
+builder). The new external staticlib path is
+cmd/voicego-engine-espeak/build_bundle.py. It consumes a legacy classic-espeak
+bundle (or runs build_bundle_legacy.py into a scratch dir under build/),
+validates its files, emits a schema-2 manifest (plugin.json) with the
 classic espeak runtime_config, requirements and the catalog-owned espeak-data
 asset descriptor, packs a deterministic .tar.gz archive, optionally signs
 plugin.json with an external ed25519 release key, and optionally writes a
@@ -45,7 +47,7 @@ import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
 
 REPO_DEFAULT = Path(__file__).resolve().parent.parent
-LEGACY_BUILDER_REL = "cmd/voicego-engine-espeak/build_bundle.py"
+LEGACY_BUILDER_REL = "cmd/voicego-engine-espeak/build_bundle_legacy.py"
 REQUIRED_BINARY = "voicego-engine-espeak"
 REQUIRED_EXAMPLE = "espeak.example.toml"
 REQUIRED_LICENSE_SUFFIX = "-LICENSE.txt"

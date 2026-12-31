@@ -150,31 +150,68 @@ func prereqAnyDir(paths ...string) bool {
 }
 
 // TestRealPrereq_ClassicEspeak is the prerequisite-guarded compile/run check
-// for the classic libespeak real backend. When cgo/libespeak-dev is absent the
-// test skips with an actionable message; when present it compiles the
-// espeak_real binary and (if espeak-data is installed) runs the real
-// catalogue test. It never opens an audio device.
+// for the classic eSpeak external staticlib engine. Set ESPEAK_ENGINE_DIR to
+// the normalized release directory (include/espeak_tts.h + libespeak_tts.a);
+// when absent the test skips with an actionable message. It never opens an
+// audio device.
 func TestRealPrereq_ClassicEspeak(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real compile/run prerequisite test skipped in -short")
 	}
 	prereqRequireCGO(t)
-	if missing := prereqProbeCC(t, "espeak/speak_lib.h", "-lespeak", "-lm"); len(missing) > 0 {
-		t.Skipf("classic libespeak prerequisites absent: %s; install libespeak-dev (skipping compile/run test)",
-			strings.Join(missing, "; "))
+	engineDir := strings.TrimSpace(os.Getenv("ESPEAK_ENGINE_DIR"))
+	if engineDir == "" {
+		t.Skip("ESPEAK_ENGINE_DIR not set (normalized classic eSpeak engine input); skipping compile/run test")
 	}
+	header := filepath.Join(engineDir, "include", "espeak_tts.h")
+	staticlib := filepath.Join(engineDir, "libespeak_tts.a")
+	if _, err := os.Stat(staticlib); err != nil {
+		staticlib = filepath.Join(engineDir, "lib", "libespeak_tts.a")
+	}
+	for label, path := range map[string]string{
+		"header":    header,
+		"staticlib": staticlib,
+	} {
+		st, err := os.Stat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			t.Skipf("normalized classic eSpeak %s missing at %s; run resolve_plugin_inputs.py engine (skipping compile/run test)", label, path)
+		}
+	}
+	goEnv := append(os.Environ(),
+		"CGO_ENABLED=1",
+		"CGO_CFLAGS=-I"+filepath.Join(engineDir, "include"),
+		"CGO_LDFLAGS="+strings.Join([]string{
+			staticlib,
+			"-Wl,--push-state,-Bstatic",
+			"-lstdc++",
+			"-lgcc",
+			"-lgcc_eh",
+			"-Wl,--pop-state",
+			"-lm",
+			"-lpthread",
+			"-ldl",
+		}, " "),
+	)
 	exe := filepath.Join(t.TempDir(), "voicego-engine-espeak")
-	if out, err := prereqRunGo(t, "build", "-tags", "espeak_real", "-o", exe, "."); err != nil {
-		t.Fatalf("go build -tags espeak_real failed despite prerequisites: %v\n%s", err, out)
+	if out, err := prereqRunGoWith(t, 2*time.Minute, goEnv, "build", "-tags", "espeak_real", "-o", exe, "."); err != nil {
+		t.Fatalf("go build -tags espeak_real failed despite normalized engine input: %v\n%s", err, out)
 	}
-	dataDirs := []string{"/usr/share/espeak-data", "/usr/lib/espeak-data"}
-	if matches, _ := filepath.Glob("/usr/lib/*/espeak-data"); len(matches) > 0 {
-		dataDirs = append(dataDirs, matches...)
+	dataParents := []string{}
+	if p := strings.TrimSpace(os.Getenv("ESPEAK_TEST_VOICE_DATA_PATH")); p != "" {
+		dataParents = append(dataParents, p)
 	}
-	if !prereqAnyDir(dataDirs...) {
-		t.Skip("classic espeak binary compiled OK, but espeak-data is absent; skipping real run (install espeak-data)")
+	dataParents = append(dataParents, "/usr/share", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu")
+	foundData := false
+	for _, parent := range dataParents {
+		if st, err := os.Stat(filepath.Join(parent, "espeak-data")); err == nil && st.IsDir() {
+			foundData = true
+			break
+		}
 	}
-	out, err := prereqRunGo(t, "test", "-count=1", "-tags", "espeak_real", "-run", "^TestReal_Catalogue$", ".")
+	if !foundData {
+		t.Skip("classic espeak binary compiled OK, but espeak-data is absent; set ESPEAK_TEST_VOICE_DATA_PATH or install espeak-data")
+	}
+	out, err := prereqRunGoWith(t, 2*time.Minute, goEnv, "test", "-count=1", "-tags", "espeak_real", "-run", "^TestReal_Catalogue$", ".")
 	if err != nil {
 		t.Fatalf("classic espeak real test failed: %v\n%s", err, out)
 	}

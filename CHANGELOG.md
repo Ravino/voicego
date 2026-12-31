@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 1: external classic eSpeak engine 1.1.0.** Replaced the
+  in-tree cgo `libespeak.so.1`/callback/ringbuffer backend in
+  `cmd/voicego-engine-espeak` (plugin version 1.1.0) with a thin plugin linking
+  the pinned external static C ABI wrapper (`include/espeak_tts.h`,
+  `libespeak_tts.a`) from `Ravino/voicego-engine-espeak` `v0.1.0` (commit
+  `9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15`); removed the bundled `libespeak`
+  runtime requirement and `lib/libespeak.so.1`, kept the stub backend, config
+  schema, voice catalogue and native/params/mark/cancel conformance coverage.
+  Added `espeak-engine` and `espeak-voice-packs` lock entries, the
+  `espeak-engine-release-v1`/`espeak-voice-pack-release-v1` recipes, the thin
+  `scripts/build_espeak_voice_assets.py` verifier for immutable
+  `espeak-data-1.0.1.tar.gz` (`voicepacks-v1`), catalog metadata/provenance,
+  planner/data-asset mappings, assemble/verify/stage dual-accept, and frozen
+  legacy pre-1.1.0 recipes/scripts (`build_bundle_legacy.py`,
+  `install-linux.sh`, `build_espeak_plugin_bundle.py`,
+  `build_espeak_native.sh`, `build_espeak_data_asset.py`). `voicegod` still
+  links no TTS library.
 - **ADR-0024 Phase 0 shared contract enablers.** Added the shared engine
   contract allowlist (`scripts/engine_contracts.py`) with additive `c_name`,
   `runtime_libs` and `link_flags`; resolver, pinner, staticlib audit, native

@@ -61,7 +61,7 @@ PLUGIN_TRUST_KEY_B64 ?=
 
 # Real-backend build tags for the whole-tree real build of the CORE engines.
 # espeak_ng_real (libespeak-ng) is the bundled core engine. Classic espeak
-# (espeak_real, libespeak), RHVoice and piper are optional out-of-core plugins
+# (espeak_real, external static libespeak_tts.a), RHVoice and piper are optional out-of-core plugins
 # built through their own bundle targets (espeak-bundle, espeak-plugin-bundle,
 # rhvoice-bundle, piper-bundle), not through REAL_TAGS or gate.
 REAL_TAGS ?= espeak_ng_real,alsa_real,jack_real,pipewire_real
@@ -311,7 +311,7 @@ endif
         kadet-engine-input kadet-bundle kadet-bundle-arm64 kadet-test kadet-smoke \
         largo-engine-input largo-bundle largo-bundle-arm64 largo-test largo-smoke \
         tremola-engine-input tremola-bundle tremola-bundle-arm64 tremola-test tremola-smoke \
-        espeak-bundle espeak-plugin-bundle espeak-install-test espeak-ctest \
+        espeak-bundle espeak-plugin-bundle espeak-install-test \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
         piper-streaming-contract-test piper-streaming-real-test
@@ -364,7 +364,7 @@ real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
-## optional out-of-core classic espeak/rhvoice/piper backends
+## optional out-of-core classic espeak (ESPEAK_ENGINE_DIR normalized staticlib)/rhvoice/piper backends
 ## (cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go, gated
 ## behind the voicego_real_prereq build tag; the core espeak-ng backend is
 ## covered by ctest and the real-backend stage). Never part of default
@@ -382,13 +382,6 @@ real-prereq-tests:
 ## CTEST_STRICT=1 makes a skipped prerequisite suite fail (exit 3).
 ctest:
 	@CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
-
-## espeak-ctest: opt-in classic espeak C callback suite
-## (`espeak_real,voicego_ctest ./cmd/voicego-engine-espeak`), outside `make
-## gate`. Runs the core ctest suites plus the optional classic suite; each
-## skips clearly when its native dev headers/libs are absent.
-espeak-ctest:
-	@CTEST_OPTIONAL=1 CTEST_STRICT="$(CTEST_STRICT)" GO="$(GO)" $(HERMETIC_RUN) "$(CURDIR)/scripts/run_ctest.sh"
 
 ## real-headless-tests: compile + run the real-tag sink unit tests
 ## (`-tags alsa_real ./plugins/output/alsa`, `-tags jack_real
@@ -853,12 +846,14 @@ tremola-smoke:
 
 ## espeak-bundle: optional out-of-core classic espeak plugin bundle (NOT in
 ## gate). Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned
-## Debian 11 image (ESPEAK_INPUTS = staged classic espeak source) and emits
+## Debian 11 image (ESPEAK_INPUTS = normalized external espeak engine input
+## directory with include/espeak_tts.h and static libespeak_tts.a) and emits
 ## schema-2 bundle + host-requirements sidecar + ELF audit report + archive in
 ## scripts/build_native_bundles_container.sh. Set NATIVE_BUNDLE_MODE=local to
-## run cmd/voicego-engine-espeak/build_bundle.py directly against host (or
-## user-supplied) classic espeak headers/libs (ESPEAK_FLAGS forwarded;
-## ESPEAK_OUT must be absent/empty unless --force is in ESPEAK_FLAGS).
+## run cmd/voicego-engine-espeak/build_bundle.py directly against a normalized
+## engine input (ESPEAK_FLAGS forwarded; use --engine-dir; legacy pre-1.1
+## flags are routed to the frozen build_bundle_legacy.py; ESPEAK_OUT must be
+## absent/empty unless --force is in ESPEAK_FLAGS).
 espeak-bundle:
 	$(call require_native_mode)
 	$(call require_container_input,$(ESPEAK_INPUTS),ESPEAK_INPUTS)
@@ -886,10 +881,11 @@ espeak-bundle:
 			$(ESPEAK_FLAGS); \
 	fi
 
-## espeak-plugin-bundle: optional classic espeak signed W6 plugin bundle for
-## `voicego plugin install --file` / the plugin catalog (NOT in gate). Default
+## espeak-plugin-bundle: FROZEN pre-1.1.0 classic espeak signed W6 plugin
+## bundle (bundled libespeak.so.1; current releases use espeak-bundle/catalog).
+## NOT in gate. Default
 ## NATIVE_BUNDLE_MODE=container builds the audited schema-2 bundle in Debian 11
-## (ESPEAK_INPUTS = staged classic espeak source) and then runs
+## (ESPEAK_INPUTS = staged legacy classic espeak source) and then runs
 ## scripts/build_espeak_plugin_bundle.py --input-dir on it to sign plugin.json
 ## and write the deterministic .tar.gz + .sha256 (+ sidecar/catalog fragment).
 ## Set NATIVE_BUNDLE_MODE=local to keep the direct wrapper/build_bundle.py host

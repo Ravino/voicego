@@ -1,3 +1,5 @@
+//go:build !espeak_real
+
 package main
 
 // backend is the narrow FFI seam separating the engine's goroutine topology
@@ -132,26 +134,6 @@ type markEvent struct {
 	// OffsetBytes is the PCM byte offset within the utterance where the mark
 	// fires (derived from espeak's audio_position ms × byte rate).
 	OffsetBytes int
-}
-
-// voiceInfo is the backend-shape view of one classic espeak voice. Name is the
-// engine-internal voice id (handed straight to espeak_SetVoiceByName); Language
-// is the WIRE code (primaryLanguage already stripped of espeak's leading
-// priority byte).
-type voiceInfo struct {
-	Name     string
-	Language string
-	Variant  string
-	Gender   string
-}
-
-// nativeParams are classic espeak's parameters in native units, the output of
-// mapParams. Each field is already clamped into espeak's accepted domain.
-type nativeParams struct {
-	Rate   int // espeakRATE, words-per-minute (80..450, default 175)
-	Pitch  int // espeakPITCH, 0..100 (default 50)
-	Volume int // espeakVOLUME, 0..200 (default 100)
-	Range  int // espeakRANGE, 0..100 (default 50)
 }
 
 // (primaryLanguage + genderFromESpeak live in backend_real.go: they parse

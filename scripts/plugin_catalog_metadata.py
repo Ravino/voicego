@@ -74,13 +74,16 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "espeak": {
         "display_name": "eSpeak (classic)",
         "description": (
-            "Optional classic libespeak compatibility engine with the legacy "
-            "eSpeak voice catalogue; classic espeak-data is supplied by the "
-            "system, the user or a catalog data asset."
+            "Optional classic eSpeak compatibility engine linked against the "
+            "external static C ABI wrapper (libespeak_tts.a, no bundled "
+            "libespeak runtime) with the legacy eSpeak voice catalogue; "
+            "classic espeak-data is supplied by the system, the user or a "
+            "catalog data asset."
         ),
         "tags": ["espeak", "classic", "espeak_real"],
         "catalog_tags": ["espeak", "classic"],
         "group": "compat",
+        "source_repo": "https://github.com/Ravino/voicego-engine-espeak",
     },
     "espeak-ng": {
         "display_name": "eSpeak NG",
@@ -566,6 +569,8 @@ RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
     "license_class": "unknown",
     "license_url": RHVOICE_SOURCE_URL,
 }
+# Frozen legacy classic eSpeak source/data provenance for already-published
+# pre-1.1.0 catalog versions (kept for dual-accept and old build scripts).
 ESPEAK_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/"
 ESPEAK_SOURCE_REVISION = "1.48.15+dfsg-4"
 ESPEAK_DATA_BUILD_RECIPE = "espeak-classic-data-build-v1"
@@ -573,6 +578,12 @@ ESPEAK_NATIVE_BUILD_RECIPE = "espeak-native-source-build-v1"
 ESPEAK_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
 ESPEAK_ASSET_VERSION = "1.0.1"
 ESPEAK_DATA_ASSET_ID = "espeak-data"
+# External engine release consumed by cmd/voicego-engine-espeak 1.1.0+.
+ESPEAK_ENGINE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-espeak/releases/tag/v0.1.0"
+)
+ESPEAK_ENGINE_SOURCE_REVISION = "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15"
+ESPEAK_ENGINE_BUILD_RECIPE = "espeak-engine-release-v1"
 RHVOICE_SOURCE_PINNED_URL = (
     "https://github.com/RHVoice/RHVoice/archive/"
     "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
@@ -615,9 +626,9 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "license": "GPL-3.0-or-later",
         "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
         "license_class": "free",
-        "source_url": ESPEAK_SOURCE_URL,
-        "source_revision": ESPEAK_SOURCE_REVISION,
-        "build_recipe": ESPEAK_NATIVE_BUILD_RECIPE,
+        "source_url": ESPEAK_ENGINE_SOURCE_URL,
+        "source_revision": ESPEAK_ENGINE_SOURCE_REVISION,
+        "build_recipe": ESPEAK_ENGINE_BUILD_RECIPE,
     },
     "piper": {
         "license": "Apache-2.0 AND MIT",
@@ -2433,9 +2444,6 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         }},
     ],
     "espeak": [
-        {"entry": _bundled_library(
-            "libespeak", "libespeak.so.1", "lib/libespeak.so.1"
-        )},
         {"entry": {
             "id": "espeak_data",
             "kind": "voice_data",
@@ -2675,12 +2683,13 @@ def _espeak_asset_templates() -> list[dict[str, Any]]:
         _data_asset_common(
             asset_id=ESPEAK_DATA_ASSET_ID,
             kind="data",
-            asset_version=ESPEAK_ASSET_VERSION,
+            asset_version=ESPEAK_VOICE_ASSET_VERSION,
             requires_plugin=ESPEAK_REQUIRES_PLUGIN,
             display_name="Classic eSpeak data (1.48)",
             description=(
                 "Classic eSpeak 1.48.15 data tree (phondata, dictionaries, "
-                "intonations and voice definitions) for libespeak."
+                "intonations and voice definitions) for the classic eSpeak "
+                "engine."
             ),
             license_info={
                 "license": "GPL-3.0-or-later",
@@ -2689,9 +2698,9 @@ def _espeak_asset_templates() -> list[dict[str, Any]]:
             },
             tags=["data", "espeak", "classic"],
             install_path="espeak-data",
-            source_url=ESPEAK_SOURCE_URL,
-            source_revision=ESPEAK_SOURCE_REVISION,
-            build_recipe=ESPEAK_DATA_BUILD_RECIPE,
+            source_url=ESPEAK_VOICE_SOURCE_URL,
+            source_revision=ESPEAK_VOICE_SOURCE_REVISION,
+            build_recipe=ESPEAK_VOICE_DATA_BUILD_RECIPE,
             recommended=True,
         )
     ]

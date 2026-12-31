@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# FROZEN LEGACY (pre-1.1.0): classic eSpeak 1.1.0+ links the external static
+# C ABI wrapper (include/espeak_tts.h + libespeak_tts.a) from
+# Ravino/voicego-engine-espeak via cmd/voicego-engine-espeak/build_native.sh.
+#
 # Build classic libespeak.so.1 from the pinned Debian source
 # 1.48.15+dfsg-4 into a prefix containing include/ and lib/.
 #

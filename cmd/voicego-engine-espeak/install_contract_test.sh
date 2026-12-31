@@ -1434,6 +1434,12 @@ EOF
 }
 
 test_actual_source_build_and_install() {
+  if [[ ! -f $REPO_ROOT/cmd/voicego-engine-espeak/backend_real.go \
+        || ! -f $REPO_ROOT/cmd/voicego-engine-espeak/callback.c ]]; then
+    skip "actual_source_build_and_install" "legacy pre-1.1.0 classic espeak backend sources are frozen in history; bundle tests cover the installed legacy path"
+    SKIPPED=$((SKIPPED + 1))
+    return 0
+  fi
   local es_root=${ESPEAK_TEST_ROOT:-}
   local multi
   multi=$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)

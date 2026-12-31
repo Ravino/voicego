@@ -181,8 +181,18 @@ def catalog_arguments(
     prepared: list[Path] = []
     for arch in sorted(native_by_arch):
         engines = native_by_arch[arch]
-        non_espeak = [engine for engine in engines if engine != "espeak"]
-        if non_espeak:
+        espeak_new_layout = any(
+            (candidate / "espeak-bundle").is_dir()
+            for candidate in (
+                native_root / f"native-espeak-{arch}",
+                native_root / "native-espeak",
+                native_root,
+            )
+        )
+        prepared_engines = [
+            engine for engine in engines if engine != "espeak" or espeak_new_layout
+        ]
+        if prepared_engines:
             prep_dir = stage / "prepared-native" / arch
             if prep_dir.exists():
                 shutil.rmtree(prep_dir)
@@ -194,7 +204,7 @@ def catalog_arguments(
                 "--native-root",
                 str(native_root),
                 "--engines",
-                ",".join(non_espeak),
+                ",".join(prepared_engines),
                 "--arch",
                 arch,
                 "--out",
@@ -206,7 +216,7 @@ def catalog_arguments(
                     f"prepare_catalog_inputs failed for {arch}: "
                     f"{(proc.stderr or proc.stdout).strip()[-500:]}"
                 )
-            for engine in non_espeak:
+            for engine in prepared_engines:
                 bundle_src = prep_dir / engine
                 host_src = prep_dir / "host-requirements" / f"{engine}.host-requirements.json"
                 if not bundle_src.is_dir() or not host_src.is_file():
@@ -228,7 +238,7 @@ def catalog_arguments(
                     ]
                 )
                 prepared.extend([bundle_dest, host_dest])
-        if "espeak" in engines:
+        if "espeak" in engines and not espeak_new_layout:
             native_dir = native_root / f"native-espeak-{arch}"
             matches = sorted(native_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
             if len(matches) != 1:

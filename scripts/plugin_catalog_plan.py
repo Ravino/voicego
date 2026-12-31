@@ -70,18 +70,20 @@ SUPPORTED_ENGINES = (
 ARCHES = ("amd64", "arm64")
 ARCH_RUNNERS = {"amd64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
 
-# Data build units.  The four core data assets are produced together by the
-# digest-pinned container recipe, so they form one build target.
+# Data build units.  The core data assets are produced together by the
+# digest-pinned container recipe, so they form one build target.  External
+# engine repositories publish their data as immutable voicepacks-vN releases
+# staged by the thin build_<engine>_voice_assets.py verifiers.
 DATA_GROUPS: dict[str, dict[str, Any]] = {
     "core": {
-        "engines": ("rhvoice", "espeak", "espeak-ng", "newfon"),
+        "engines": ("rhvoice", "espeak-ng", "newfon"),
         "recipes": (
             "rhvoice-data-build-v1",
-            "espeak-classic-data-build-v1",
             "espeak-ng-data-build-v1",
             "newfon-rulex-data-build-v1",
         ),
     },
+    "espeak": {"engines": ("espeak",), "recipes": ("espeak-voice-pack-release-v1",)},
     "granit": {"engines": ("granit",), "recipes": ("granit-voice-pack-release-v1",)},
     "lumen": {"engines": ("lumen",), "recipes": ("lumen-voice-pack-release-v1",)},
     "vesper": {"engines": ("vesper",), "recipes": ("vesper-voice-pack-release-v1",)},
@@ -97,7 +99,7 @@ DATA_GROUPS: dict[str, dict[str, Any]] = {
 
 DATA_ENTRY_BY_ENGINE: dict[str, str] = {
     "rhvoice": "rhvoice-data",
-    "espeak": "espeak-data",
+    "espeak": "espeak-voice-packs",
     "espeak-ng": "espeak-ng-data",
     "newfon": "newfon-rulex-data",
     "granit": "granit-voice-packs",

@@ -41,6 +41,54 @@
       "watched": "debian"
     },
     {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "espeak-engine-release-v1",
+      "commit": "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "96f07f4d7640d4f08fbcfeb6995cb36ff053996869a80ca7a1bdac5a76df1bda",
+        "min_glibc": "2.31",
+        "name": "espeak",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "espeak-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "espeak-engine-amd64",
+          "sha256": "96f9e75cd88934bcef04ff99bbabf7e4b2a297abb4f0fff5a4b900a288765fb2",
+          "size": 3870106,
+          "url": "https://github.com/Ravino/voicego-engine-espeak/releases/download/v0.1.0/espeak-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "espeak-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "espeak-engine-arm64",
+          "sha256": "06aa9caf763fb7976f83df8967c81bb66865668931e3d7d7d818098cc4bc1503",
+          "size": 3869833,
+          "url": "https://github.com/Ravino/voicego-engine-espeak/releases/download/v0.1.0/espeak-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "espeak-engine",
+      "kind": "engine",
+      "license": "GPL-3.0-or-later (clean-room wrapper, classic eSpeak libespeak and bundled source; Sonic LGPL-2.1-or-later)",
+      "notes": "Pinned classic eSpeak 1.48.15 external engine release consumed by cmd/voicego-engine-espeak; artifacts are upstream GitHub release tarballs. The resolver stages only the header, libespeak_tts.a, licenses and top-level LICENSE; libespeak_tts.so, the CLI executable, docs and the vendored upstream source tree are never extracted or linked. Static C++ runtime link flags per engine_contracts.py; no bundled libespeak/libstdc++ runtime. Classic espeak-data is delivered separately as the espeak-voice-packs data asset.",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-espeak",
+      "source_url": "https://github.com/Ravino/voicego-engine-espeak/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
       "build_recipe_id": "espeak-native-source-build-v1",
       "expected_artifacts": [],
       "id": "espeak-native-source",
@@ -104,6 +152,30 @@
       "source_url": "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0",
       "tag_pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$",
       "watched": "tags"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "espeak-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "espeak-data-1.0.1.tar.gz",
+          "id": "espeak-data",
+          "sha256": "08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb",
+          "size": 1158638,
+          "url": "https://github.com/Ravino/voicego-engine-espeak/releases/download/voicepacks-v1/espeak-data-1.0.1.tar.gz"
+        }
+      ],
+      "id": "espeak-voice-packs",
+      "kind": "data",
+      "license": "GPL-3.0-or-later (classic espeak data; metadata only, no gate)",
+      "notes": "Pinned classic eSpeak data published by Ravino/voicego-engine-espeak as immutable voicepacks-vN snapshot releases; consumed as the espeak-data schema-2 catalog asset installed under the espeak engine voice_data_path.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-espeak",
+      "source_url": "https://github.com/Ravino/voicego-engine-espeak/releases/tag/voicepacks-v1",
+      "track_latest": true,
+      "watched": "releases"
     },
     {
       "artifact_source": "upstream",

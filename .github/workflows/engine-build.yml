@@ -185,7 +185,7 @@ jobs:
                   rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
                   mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
                   case "${ENGINE}" in
-                    rhvoice|espeak|espeak-ng|piper-streaming)
+                    rhvoice|espeak-ng|piper-streaming)
                       python3 -B scripts/resolve_plugin_inputs.py native \
                         --lock plugins/upstreams.lock.json \
                         --engine "${ENGINE}" \
@@ -205,7 +205,7 @@ jobs:
                         test -s "build/native-inputs/piper-${ARCH}/${lib}"
                       done
                       ;;
-                    granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+                    espeak|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
                       python3 -B scripts/resolve_plugin_inputs.py engine \
                         --lock plugins/upstreams.lock.json \
                         --engine "${ENGINE}" \

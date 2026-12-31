@@ -32,9 +32,14 @@ SPECS = {
         "need_voice": True,
     },
     "espeak": {
-        "recipe": "espeak-classic-data-build-v1",
+        "recipe": "espeak-voice-pack-release-v1",
+        "recipes": (
+            "espeak-voice-pack-release-v1",
+            "espeak-classic-data-build-v1",
+        ),
         "manifest": "espeak-data-manifest.json",
         "required": "espeak-data",
+        "sidecars_recipes": ("espeak-voice-pack-release-v1",),
         "pattern": re.compile(r"^espeak-data$"),
         "output_re": re.compile(
             r"^espeak-data-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
@@ -259,8 +264,9 @@ for engine, spec in SPECS.items():
     if doc.get("dry_run"):
         fail(f"{engine} manifest is a dry-run preview")
     recipe = doc.get("recipe", doc.get("build_recipe"))
-    if recipe != spec["recipe"]:
-        fail(f"{engine} manifest recipe {recipe!r} != {spec['recipe']!r}")
+    allowed_recipes = spec.get("recipes", (spec["recipe"],))
+    if recipe not in allowed_recipes:
+        fail(f"{engine} manifest recipe {recipe!r} not in {list(allowed_recipes)!r}")
     assets = doc.get("assets")
     if not isinstance(assets, list) or not assets:
         fail(f"{engine} manifest assets must be a non-empty list")
@@ -305,7 +311,10 @@ for engine, spec in SPECS.items():
             "size": size,
         }
         expected_names.add(archive)
-        if spec.get("sidecars"):
+        sidecar_required = bool(spec.get("sidecars")) or recipe in spec.get(
+            "sidecars_recipes", ()
+        )
+        if sidecar_required:
             sidecar = archive + ".sha256"
             sidecar_path = root / sidecar
             check_regular(sidecar_path, f"{engine} data sidecar")
@@ -355,9 +364,20 @@ for engine, spec in SPECS.items():
     built[engine] = engine_assets
 
 lock_doc = json.loads(LOCK.read_text(encoding="utf-8"))
+lock_entry_ids = {
+    entry.get("id") for entry in lock_doc.get("entries", []) if isinstance(entry, dict)
+}
+# Frozen legacy data entries stay in the lock during the deprecation window;
+# when the external replacement entry exists the verifier only uses the new
+# production pins.
+LEGACY_ENTRIES_REPLACED_BY = {
+    "espeak-data": "espeak-voice-packs",
+}
 seen_outputs = {engine: set() for engine in SPECS}
 for entry in lock_doc.get("entries", []):
     if not isinstance(entry, dict):
+        continue
+    if LEGACY_ENTRIES_REPLACED_BY.get(entry.get("id")) in lock_entry_ids:
         continue
     artifacts = entry.get("expected_artifacts", []) or []
     if not isinstance(artifacts, list):

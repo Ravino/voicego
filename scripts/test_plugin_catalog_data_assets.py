@@ -769,13 +769,7 @@ class EspeakMetadataTest(unittest.TestCase):
         self.assertEqual(fields["default_language"].get("default"), "en")
         self.assertEqual(manifest["voices"], {"mode": "dynamic"})
         reqs = {req["id"]: req for req in manifest["runtime"]["requirements"]}
-        self.assertEqual(set(reqs), {"libespeak", "espeak_data"})
-        self.assertEqual(reqs["libespeak"]["kind"], "library")
-        self.assertEqual(reqs["libespeak"]["soname"], "libespeak.so.1")
-        self.assertEqual(reqs["libespeak"]["provided_by"], ["bundled"])
-        self.assertEqual(reqs["libespeak"]["bundled_path"], "lib/libespeak.so.1")
-        self.assertEqual(reqs["libespeak"]["optional"], False)
-        self.assertNotIn("system_packages", reqs["libespeak"])
+        self.assertEqual(set(reqs), {"espeak_data"})
         data = reqs["espeak_data"]
         self.assertEqual(data["kind"], "voice_data")
         self.assertEqual(data["config_key"], "voice_data_path")
@@ -817,11 +811,11 @@ class EspeakMetadataTest(unittest.TestCase):
         self.assertEqual(template["id"], "espeak-data")
         self.assertEqual(template["kind"], "data")
         self.assertEqual(template["install_path"], "espeak-data")
-        self.assertEqual(template["build_recipe"], "espeak-classic-data-build-v1")
-        self.assertEqual(template["source_revision"], "1.48.15+dfsg-4")
+        self.assertEqual(template["build_recipe"], "espeak-voice-pack-release-v1")
+        self.assertEqual(template["source_revision"], "voicepacks-v1")
         self.assertEqual(
             template["source_url"],
-            "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/",
+            "https://github.com/Ravino/voicego-engine-espeak/releases/tag/voicepacks-v1",
         )
         self.assertEqual(template["license"], "GPL-3.0-or-later")
         self.assertEqual(template["license_class"], "free")
@@ -932,7 +926,7 @@ class EspeakMetadataTest(unittest.TestCase):
             lambda m: m["assets"]["kinds"]["data"]["binding"].__setitem__(
                 "root", "requirement"
             ),
-            lambda m: m["runtime"]["requirements"][1].__setitem__(
+            lambda m: m["runtime"]["requirements"][0].__setitem__(
                 "config_key", "data_path"
             ),
         ]:
@@ -1034,7 +1028,7 @@ class EspeakMetadataTest(unittest.TestCase):
             self.assertEqual(manifest["assets"], metadata.ASSET_KINDS["espeak"])
             self.assertEqual(
                 [req["id"] for req in manifest["runtime"]["requirements"]],
-                ["libespeak", "espeak_data"],
+                ["espeak_data"],
             )
 
 

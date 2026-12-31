@@ -66,7 +66,8 @@ jobs:
                   target = os.environ["TARGET"]
                   engines = [e.strip() for e in os.environ["ENGINES"].split(",") if e.strip()]
                   groups = {
-                      "core": {"rhvoice", "espeak", "espeak-ng", "newfon"},
+                      "core": {"rhvoice", "espeak-ng", "newfon"},
+                      "espeak": {"espeak"},
                       "granit": {"granit"},
                       "lumen": {"lumen"},
                       "vesper": {"vesper"},
@@ -133,7 +134,7 @@ jobs:
                   case "${TARGET}" in
                     core)
                       mkdir -p build/data-inputs
-                      for engine in rhvoice espeak espeak-ng newfon; do
+                      for engine in rhvoice espeak-ng newfon; do
                         python3 -B scripts/resolve_plugin_inputs.py data \
                           --lock plugins/upstreams.lock.json \
                           --engine "${engine}" \
@@ -143,7 +144,6 @@ jobs:
                       done
                       python3 -B contrib/build/smoke/write_selection_env.py \
                         --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
-                        --metadata espeak=build/data-inputs/espeak.resolution.json \
                         --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
                         --metadata newfon=build/data-inputs/newfon.resolution.json \
                         --out build/data-inputs/selection.env
@@ -160,6 +160,12 @@ jobs:
                         cp -a "build/data-assets-all/${engine}" "build/data-assets/${engine}"
                       done
                       rm -rf build/data-assets-all
+                      ;;
+                    espeak)
+                      python3 -B scripts/build_espeak_voice_assets.py build-catalog \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out build/data-assets/espeak
                       ;;
                     granit)
                       mkdir -p build/data-assets/granit

@@ -27,6 +27,15 @@ import (
 // ("en-us"), while voicegod forwards canonical BCP-47 tags ("en-US"). Keys are
 // canonicalized with apitypes.NormalizeLanguageTag and lookups normalize + fall
 // back to apitypes.MatchLanguage.
+// voiceInfo is the backend-shape view of one classic espeak voice. Name is the
+// engine-internal voice id; Language is the WIRE code.
+type voiceInfo struct {
+	Name     string
+	Language string
+	Variant  string
+	Gender   string
+}
+
 type catalog struct {
 	languages    []*enginev1.Language
 	voicesByLang map[string][]*enginev1.Voice

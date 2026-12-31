@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the shell selection environment from pinned data resolution metadata.
 
-The data asset recipes consume RHVOICE_*, ESPEAK_*, ESPEAK_NG_* and NEWFON_*
+The core data asset recipes consume RHVOICE_*, ESPEAK_NG_* and NEWFON_*
 variables.  This helper
 validates the resolver metadata emitted by scripts/resolve_plugin_inputs.py and
 writes those variables with shell-safe quoting, so neither the build job nor
@@ -15,10 +15,9 @@ import shlex
 import sys
 from pathlib import Path
 
-ENGINES = ("rhvoice", "espeak", "espeak-ng", "newfon")
+ENGINES = ("rhvoice", "espeak-ng", "newfon")
 PREFIXES = {
     "rhvoice": "RHVOICE",
-    "espeak": "ESPEAK",
     "espeak-ng": "ESPEAK_NG",
     "newfon": "NEWFON",
 }
@@ -67,7 +66,7 @@ def main() -> None:
     if set(seen) != set(PREFIXES):
         missing = sorted(set(PREFIXES) - set(seen))
         fail(
-            "rhvoice, espeak, espeak-ng and newfon resolution metadata are required"
+            "rhvoice, espeak-ng and newfon resolution metadata are required"
             + (f" (missing: {', '.join(missing)})" if missing else "")
         )
 

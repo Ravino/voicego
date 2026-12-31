@@ -276,6 +276,7 @@ class ContractTableTest(unittest.TestCase):
 
     def test_build_bundle_templates_use_contract_helpers(self) -> None:
         for engine in (
+            "espeak",
             "granit",
             "newfon",
             "lumen",

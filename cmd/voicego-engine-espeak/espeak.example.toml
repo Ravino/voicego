@@ -2,14 +2,17 @@
 #
 # Positioning: optional out-of-core plugin for legacy compatibility. It is
 # NOT part of the bundled core release (espeak-ng is the default core engine).
-# Release builds publish a signed W6 plugin bundle for this engine; install it
-# per user with `voicego plugin install --file espeak-<ver>-linux-<arch>.tar.gz`
-# (or `voicego plugin install espeak` from the catalog). Source builds can also
-# use cmd/voicego-engine-espeak/build_bundle.py + install-linux.sh or
-# scripts/build_espeak_plugin_bundle.py. Enable it only when you need the
-# classic libespeak.so.1 voice catalogue or behaviours that DIFFER from
-# espeak-ng (different voice names, different punctuation semantics — see the
-# per-key notes). Empirical first-chunk: ~30 ms intrinsic steady-state (slower
+# Release builds publish a signed schema-2 plugin bundle for this engine,
+# linked against the pinned external static C ABI wrapper (libespeak_tts.a, no
+# bundled libespeak.so.1 runtime); install it per user with
+# `voicego plugin install --file espeak-<ver>-linux-<arch>.tar.gz` (or
+# `voicego plugin install espeak` from the catalog). Source builds use
+# cmd/voicego-engine-espeak/build_bundle.py or build_native.sh against a
+# normalized engine release input; legacy pre-1.1 helpers (build_bundle_legacy.py,
+# install-linux.sh, scripts/build_espeak_plugin_bundle.py) remain frozen for
+# older versions. Enable it only when you need the classic eSpeak voice
+# catalogue or behaviours that DIFFER from espeak-ng (different voice names,
+# different punctuation semantics — see the per-key notes). Empirical first-chunk: ~30 ms intrinsic steady-state (slower
 # than espeak-ng because the classic library lacks the ng fast-path); measured
 # 4.9 on the owner's Debian 13 / i7-1355U.
 #
@@ -28,8 +31,9 @@
 # Every key is optional with a documented default; an empty/absent file yields a
 # working engine on classic espeak's built-in data location.
 #
-# This is CLASSIC libespeak (libespeak.so.1), NOT espeak-ng. The voice NAMES and
-# the data path DIFFER from the espeak-ng plugin.
+# This is CLASSIC eSpeak (the external static wrapper around classic libespeak),
+# NOT espeak-ng. The voice NAMES and the data path DIFFER from the espeak-ng
+# plugin.
 
 # classic espeak data directory, passed to espeak_Initialize's path argument.
 # IMPORTANT (classic-vs-ng subtlety, verified on Debian 13): espeak_Initialize

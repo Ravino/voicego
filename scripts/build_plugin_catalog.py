@@ -145,6 +145,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_ORDER,
     ESPEAK_DATA_BUILD_RECIPE,
     ESPEAK_NG_DATA_BUILD_RECIPE,
+    ESPEAK_VOICE_DATA_BUILD_RECIPE,
     GRANIT_VOICE_DATA_BUILD_RECIPE,
     KADET_VOICE_DATA_BUILD_RECIPE,
     LARGO_VOICE_DATA_BUILD_RECIPE,
@@ -502,14 +503,28 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
             usage_error(f"engine {engine!r} listed more than once")
         seen.add(engine)
     data_only = set(getattr(args, "data_only_engine", None) or [])
-    if "espeak" in seen and "espeak" not in data_only and not (espeak_bundles or args.espeak_legacy_dir):
-        usage_error("engine espeak requires --espeak-bundle or --espeak-legacy-dir")
+    espeak_bundle_override = False
+    for value in args.bundle or []:
+        if "=" in value:
+            lhs = value.split("=", 1)[0].strip()
+            eng = lhs.split(":", 1)[0].strip()
+            if eng == "espeak":
+                espeak_bundle_override = True
+    if (
+        "espeak" in seen
+        and "espeak" not in data_only
+        and not (espeak_bundles or args.espeak_legacy_dir or espeak_bundle_override)
+    ):
+        usage_error(
+            "engine espeak requires --bundle espeak[:ARCH]=DIR, "
+            "--espeak-bundle or --espeak-legacy-dir"
+        )
     return selected
 
 
 DATA_MANIFEST_RECIPES = {
     "rhvoice": RHVOICE_DATA_BUILD_RECIPE,
-    "espeak": ESPEAK_DATA_BUILD_RECIPE,
+    "espeak": ESPEAK_VOICE_DATA_BUILD_RECIPE,
     "espeak-ng": ESPEAK_NG_DATA_BUILD_RECIPE,
     "newfon": NEWFON_DATA_BUILD_RECIPE,
     "granit": GRANIT_VOICE_DATA_BUILD_RECIPE,
@@ -520,6 +535,11 @@ DATA_MANIFEST_RECIPES = {
     "largo": LARGO_VOICE_DATA_BUILD_RECIPE,
     "tremola": TREMOLA_VOICE_DATA_BUILD_RECIPE,
     "piper-streaming": PIPER_STREAMING_BUILD_RECIPE,
+}
+# Frozen pre-migration data recipes accepted alongside the current recipe for
+# already-published versions (dual-accept deprecation window).
+LEGACY_DATA_MANIFEST_RECIPES = {
+    "espeak": (ESPEAK_DATA_BUILD_RECIPE,),
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (
     "license",
@@ -744,12 +764,16 @@ def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
             f"data build manifest {manifest_path}: engine {declared_engine!r} "
             f"does not match {engine!r}"
         )
-    recipe = doc.get("recipe", doc.get("build_recipe"))
-    if recipe is not None and recipe != DATA_MANIFEST_RECIPES[engine]:
-        fail(
-            f"data build manifest {manifest_path}: recipe {recipe!r} != "
-            f"{DATA_MANIFEST_RECIPES[engine]!r}"
-        )
+    allowed_recipes = {
+        DATA_MANIFEST_RECIPES[engine],
+        *LEGACY_DATA_MANIFEST_RECIPES.get(engine, ()),
+    }
+    for recipe in (doc.get("recipe"), doc.get("build_recipe")):
+        if recipe is not None and recipe not in allowed_recipes:
+            fail(
+                f"data build manifest {manifest_path}: recipe {recipe!r} != "
+                f"{DATA_MANIFEST_RECIPES[engine]!r}"
+            )
     entries = doc.get("assets")
     if entries is None:
         entries = doc.get("artifacts")
@@ -872,8 +896,8 @@ def parse_bundle_overrides(values: list[str]) -> dict[str, Path]:
             usage_error(f"--bundle expects ENGINE[:ARCH]=DIR, got {value!r}")
         lhs, raw_dir = value.split("=", 1)
         engine, arch = _split_scoped_key(lhs, flag="--bundle")
-        if engine not in ENGINE_ORDER:
-            usage_error(f"--bundle engine must be one of {', '.join(ENGINE_ORDER)}, got {engine!r}")
+        if engine not in ALL_ENGINES:
+            usage_error(f"--bundle engine must be one of {', '.join(ALL_ENGINES)}, got {engine!r}")
         key = f"{engine}:{arch}" if arch is not None else engine
         if not raw_dir.strip():
             usage_error(f"--bundle {lhs}= requires a directory")
@@ -1522,18 +1546,17 @@ def build_catalog_doc(
                 else:
                     merged_data[asset_id] = spec
         base_plugin = base_plugins.get(engine)
-        preserve_base_assets = False
         if not merged_data and isinstance(base_plugin, dict):
-            # Native-only rebuild: keep the verified data descriptors verbatim.
-            # Classic piper model descriptors are upstream metadata templates
-            # (variant linux-amd64/arm64, archive tar.bz2), not catalog-hosted
-            # data archives, so they must not go through data-spec
-            # reconstruction.  The freshly generated metadata templates stay
-            # authoritative so a metadata refresh is not lost when a piper
-            # native bundle is rebuilt in the same transaction.
+            # Native-only rebuild: reuse the verified archive digests/sizes from
+            # the base descriptors while materializing the current metadata
+            # templates, so descriptor metadata refreshes (source URL, recipe,
+            # display fields) are not lost when the native bundle is rebuilt in
+            # the same transaction.  Classic piper model descriptors are
+            # upstream metadata templates (variant linux-amd64/arm64, archive
+            # tar.bz2), not catalog-hosted data archives, so they bypass
+            # data-spec reconstruction and copy the templates directly.
             if engine != "piper":
                 merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
-                preserve_base_assets = True
         plugin = catalog_plugin(
             engine,
             signer.public_key_b64 if signer is not None else "",
@@ -1640,8 +1663,6 @@ def build_catalog_doc(
                     else ("", "", "")
                 )
         plugin["versions"] = versions
-        if preserve_base_assets and isinstance(base_plugin, dict):
-            plugin["assets"] = json.loads(json.dumps(base_plugin.get("assets") or []))
         # Verify the materialized data descriptors still match the staged
         # archives (URL base, archive name, SHA-256 and size).
         specs = merged_data
@@ -3128,9 +3149,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 continue
             for arch in arches:
                 if engine == "espeak":
-                    if f"espeak:{arch}" not in espeak_bundles:
+                    if (
+                        f"espeak:{arch}" not in espeak_bundles
+                        and f"espeak:{arch}" not in overrides
+                    ):
                         usage_error(
-                            f"engine espeak requires --espeak-bundle espeak:{arch}=ARCHIVE"
+                            f"engine espeak requires --bundle espeak:{arch}=DIR or "
+                            f"--espeak-bundle espeak:{arch}=ARCHIVE"
                         )
                 elif f"{engine}:{arch}" not in overrides:
                     usage_error(
@@ -3203,8 +3228,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             for engine in selected_engines:
                 if engine in data_only_engines:
                     continue
-                if engine == "espeak":
-                    espeak_key = f"espeak:{arch}" if scoped_input else "espeak"
+                espeak_key = f"espeak:{arch}" if scoped_input else "espeak"
+                espeak_override = (
+                    espeak_key in overrides
+                    or (espeak_key == "espeak" and "espeak" in overrides)
+                )
+                if engine == "espeak" and not espeak_override:
                     host_key = f"espeak:{arch}" if scoped_input else "espeak"
                     result = import_espeak_engine(
                         args,

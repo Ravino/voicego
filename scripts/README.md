@@ -194,12 +194,11 @@ and `CGO_CFLAGS`.
 `plugins/output/{jack2,pipewire}/ctest_hooks_real_test.go` (plus their
 `ctest_hooks.go` / `ctest_hooks_real.go` cgo wrappers) using tags
 `espeak_ng_real,voicego_ctest`, `jack_real,voicego_ctest` and
-`pipewire_real,voicego_ctest` and `-run '^TestC_'`. The optional out-of-core
-classic espeak plugin's C callback suite (`cmd/voicego-engine-espeak/
-callback_ctest_test.go`, tags `espeak_real,voicego_ctest`) is not part of the
-core `make ctest`/gate run; set `CTEST_OPTIONAL=1` or run `make espeak-ctest`
-to include it (it skips clearly when classic espeak dev headers/libs are
-absent).
+`pipewire_real,voicego_ctest` and `-run '^TestC_'`. Classic espeak 1.1.0
+replaces its old C callback/ringbuffer tests with the native staticlib
+integration suite (`go test -tags espeak_real ./cmd/voicego-engine-espeak`,
+requiring a normalized engine input), so there is no optional classic ctest
+suite.
 
 Each suite compiles the real backend and therefore needs its engine's dev
 header+lib or, for the JACK/PipeWire suites, the sink prerequisites (`sinks`
@@ -214,8 +213,7 @@ daemon or audio device. `CTEST_STRICT=1` turns a skipped prerequisite suite
 into exit `3` (use on CI/release hosts that expect native dev packages). Exit
 codes: `0` applicable suites passed (skips allowed unless strict), `1` test
 failure, `2` usage/tool error, `3` strict mode with a skipped suite. Wired
-into `make ctest`, which is a prerequisite of `make gate`; `make espeak-ctest`
-sets `CTEST_OPTIONAL=1` for the optional classic espeak suite outside gate.
+into `make ctest`, which is a prerequisite of `make gate`.
 
 ### Real-tag sink unit tests (`make real-headless-tests`)
 
@@ -827,15 +825,18 @@ make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
 These scripts are for core release packaging (not the `/live-test` test
 daemon); they never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`,
 the running systemd user unit or the audio stack). All temporary output lives
-under `build/`. Core releases ship only espeak-ng. Classic espeak is an
-optional out-of-core plugin whose release path is a signed v2.7 plugin bundle
-built with `scripts/build_espeak_plugin_bundle.py` (Make target
-`espeak-plugin-bundle`); the legacy `build_bundle.py` + `install-linux.sh`
-installers remain available for classic espeak, RHVoice and piper (Make
-targets `espeak-bundle`, `espeak-install-test`, `rhvoice-bundle`,
-`rhvoice-install-test`, `piper-bundle`, `piper-install-test`). The classic
-W6 bundle is built/signed and published manually with an external Ed25519 key;
-the release workflow has no signing secret or bundle publication job.
+under `build/`. Core releases ship only espeak-ng. Classic espeak 1.1.0 is an
+optional out-of-core plugin built from the pinned external static C ABI
+wrapper (`resolve_plugin_inputs.py engine --engine espeak` +
+`cmd/voicego-engine-espeak/build_bundle.py`/`build_native.sh`, or
+`build_native_bundles_container.sh --engine espeak`, Make target
+`espeak-bundle`); its release path is the signed schema-2 catalog bundle and
+separate `espeak-data` asset verified by `build_espeak_voice_assets.py`. The
+pre-1.1.0 helpers (`build_bundle_legacy.py`, `install-linux.sh`,
+`scripts/build_espeak_plugin_bundle.py`, Make targets `espeak-plugin-bundle`,
+`espeak-install-test`) remain frozen for older bundled-libespeak bundles;
+RHVoice and piper keep their local `build_bundle.py` + `install-linux.sh`
+installers (`rhvoice-bundle`, `piper-bundle` and their install tests).
 
 ### `install_release.sh`
 
@@ -1265,13 +1266,19 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine espeak|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, dictionaries,
   top-level licenses and (for Newfon) `licenses/*.txt` (ignoring upstream CLI
   and shared libraries), audits the result
   with `engine_staticlib_audit.py` and writes the normalized input directory
   plus optional metadata JSON.
+- **`build_espeak_voice_assets.py build-catalog`** — thin verifier for the
+  pinned external classic eSpeak `voicepacks-vN` release (`espeak-data`):
+  validates the immutable archive/layout, deterministically repacks it to the
+  pinned digest/size and writes the archive, `.sha256` sidecar and
+  `espeak-data-manifest.json` (recipe `espeak-voice-pack-release-v1`). The
+  legacy `build_espeak_data_asset.py` remains frozen for pre-1.1.0 versions.
 - **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py` / `build_tremola_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
   VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`),

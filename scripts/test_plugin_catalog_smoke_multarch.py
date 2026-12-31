@@ -252,7 +252,7 @@ class SmokeArchHelpersTest(unittest.TestCase):
         with test_tmp_dir() as tmp:
             root = Path(tmp)
             specs = []
-            for engine in ("rhvoice", "espeak", "espeak-ng", "newfon"):
+            for engine in ("rhvoice", "espeak-ng", "newfon"):
                 data_root = root / f"{engine}-root"
                 data_root.mkdir()
                 meta = root / f"{engine}.json"
@@ -273,11 +273,11 @@ class SmokeArchHelpersTest(unittest.TestCase):
             sys.argv = ["write_selection_env.py", *specs, "--out", str(out)]
             selection.main()
             text = out.read_text()
-            for prefix in ("RHVOICE", "ESPEAK", "ESPEAK_NG", "NEWFON"):
+            for prefix in ("RHVOICE", "ESPEAK_NG", "NEWFON"):
                 self.assertIn(f"{prefix}_DATA_INPUT=", text)
             self.assertEqual(
                 set(selection.PREFIXES),
-                {"rhvoice", "espeak", "espeak-ng", "newfon"},
+                {"rhvoice", "espeak-ng", "newfon"},
             )
 
     def test_smoke_plugin_bundle_forwards_arch_to_elfcheck(self) -> None:

@@ -307,8 +307,10 @@ class ValidateTests(unittest.TestCase):
             ids,
             [
                 "espeak-data",
+                "espeak-engine",
                 "espeak-native-source",
                 "espeak-ng-data",
+                "espeak-voice-packs",
                 "granit-engine",
                 "granit-voice-packs",
                 "kadet-engine",

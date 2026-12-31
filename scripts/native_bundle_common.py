@@ -37,7 +37,6 @@ SUPPORTED_ARCHES = ("amd64", "arm64")
 # engine -> (requirement id, soname, bundle-relative path)
 BUNDLED_REQUIREMENTS: dict[str, tuple[str, str, str]] = {
     "rhvoice": ("rhvoice_library", "libRHVoice.so.5", "lib/libRHVoice.so.5"),
-    "espeak": ("libespeak", "libespeak.so.1", "lib/libespeak.so.1"),
 }
 
 MANIFEST_NAME_SCHEMA2 = "plugin.json"

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Build the deterministic classic eSpeak data asset (ADR-0019 Phase 2).
 
+FROZEN LEGACY (pre-1.1.0): the new catalog path verifies the external
+Ravino/voicego-engine-espeak ``voicepacks-vN`` release with
+``scripts/build_espeak_voice_assets.py`` (recipe ``espeak-voice-pack-release-v1``).
+This builder and its ``espeak-classic-data-build-v1`` recipe stay available for
+already-published legacy versions and dual-accept tests.
+
 Reads a pinned classic eSpeak 1.48 data source tree (input directory or tar
 archive, either the ``espeak-data`` directory itself or a tree containing it)
 and emits ``espeak-data-<asset_version>.tar.gz`` whose archive root is the

@@ -55,12 +55,13 @@ require Go 1.26+ (`go.mod` pins `toolchain go1.26.12`).
 
 The core release engine is espeak-ng; classic espeak, RHVoice and piper are
 optional out-of-core plugins installed per user (no root, XDG paths only; see
-[`docs/INSTALL.md`](INSTALL.md) §5). Classic espeak's release path is the
-signed v2.7 plugin bundle installed with `voicego plugin install` (seeded
-config plus managed `engines.d/` drop-in); the legacy `build_bundle.py` +
-`install-linux.sh` path remains available for classic espeak, RHVoice and
-piper. Run the full four-engine acceptance only after installing all three
-optional plugins; otherwise drop their stanzas/tests.
+[`docs/INSTALL.md`](INSTALL.md) §5). Classic espeak's release path is a
+signed schema-2 plugin bundle plus the `espeak-data` data asset installed with
+`voicego plugin install` (seeded config plus managed `engines.d/` drop-in);
+the pre-1.1.0 bundled-libespeak helpers remain frozen for older versions.
+RHVoice and piper keep local `build_bundle.py` + `install-linux.sh`. Run the
+full four-engine acceptance only after installing all three optional plugins;
+otherwise drop their stanzas/tests.
 
 ```bash
 cd voicego/
@@ -72,13 +73,9 @@ sudo make install PREFIX=/usr
 # For this runbook's build/voicegod invocation:
 go build -tags alsa_real,jack_real,pipewire_real -o build/voicegod ./cmd/voicegod
 
-# Optional out-of-core classic espeak, per user (legacy bundle installer;
-# the signed v2.7 release path is `voicego plugin install`, see INSTALL.md §5):
-python3 cmd/voicego-engine-espeak/build_bundle.py \
-  --out build/espeak-bundle --force
-bash cmd/voicego-engine-espeak/install-linux.sh \
-  --bundle build/espeak-bundle \
-  --data-path "/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+# Optional out-of-core classic espeak, per user from the catalog (installs the
+# 1.1.0 static-wrapper bundle and recommended espeak-data asset; see INSTALL.md §5):
+voicego plugin install espeak
 python3 cmd/voicego-engine-rhvoice/build_bundle.py \
   --out build/rhvoice-bundle --force
 bash cmd/voicego-engine-rhvoice/install-linux.sh \

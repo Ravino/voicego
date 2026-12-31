@@ -267,6 +267,27 @@ plugin versions stay frozen and dual-accepted during the migration window.
   watch checklist. The pinner accepts mixed per-asset `asset_version` values
   in generic `asset_id` mode for partial immutable snapshots.
 
+### Classic eSpeak Phase 1 migration (engine 1.1.0 + voice-packs)
+
+ADR-0024 Phase 1 moves classic `espeak` to the external
+`Ravino/voicego-engine-espeak` releases. The thin `cmd/voicego-engine-espeak`
+plugin is version 1.1.0 and links the pinned static C ABI wrapper
+(`include/espeak_tts.h`, `libespeak_tts.a`) through the
+`linux && espeak_real && cgo` build tag; there is no bundled `libespeak.so.1`
+runtime requirement or `lib/` shared library. The lock carries
+`espeak-engine` (`kind: "engine"`, `v0.1.0` commit
+`9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15`, recipe `espeak-engine-release-v1`)
+and `espeak-voice-packs` (`kind: "data"`, `voicepacks-v1`, recipe
+`espeak-voice-pack-release-v1`, `asset_watch: "pinned-only"`).
+`scripts/build_espeak_voice_assets.py build-catalog` verifies the immutable
+`espeak-data-1.0.1.tar.gz` archive, deterministically repacks it byte-for-byte
+and writes the sidecar and `espeak-data-manifest.json`. The legacy
+`espeak-native-source`/`espeak-data` lock entries, recipes, builder scripts
+(`build_espeak_native.sh`, `build_espeak_data_asset.py`,
+`build_bundle_legacy.py`, `install-linux.sh`, `install_contract_test.sh` and
+`scripts/build_espeak_plugin_bundle.py`) stay frozen and dual-accepted for
+pre-1.1.0 versions.
+
 ### Granit (external engine release, catalog voice-pack assets)
 
 `granit` 1.0.0 is the pilot for the external engine repository protocol
@@ -650,8 +671,11 @@ Current catalog assets:
   RHVoice English voices are not in the catalog (deferred: license uncertainty
   and pitch-mod gap).
 - classic `espeak`: `espeak-data` 1.0.1 (`data`, recommended, install path
-  `espeak-data`, `GPL-3.0-or-later`, `free`) from Debian espeak 1.48.15+dfsg-4
-  and recipe `espeak-classic-data-build-v1`.
+  `espeak-data`, `GPL-3.0-or-later`, `free`) from the immutable
+  `Ravino/voicego-engine-espeak` `voicepacks-v1` release and recipe
+  `espeak-voice-pack-release-v1`; the frozen pre-1.1.0 recipe
+  `espeak-classic-data-build-v1` (Debian eSpeak 1.48.15+dfsg-4) remains
+  dual-accepted.
 - `espeak-ng`: `espeak-ng-data` (`data`, recommended, install path
   `espeak-ng-data`, `GPL-3.0-or-later`, `free`, `min_voicego: 2.8.1`) from
   eSpeak NG 1.52.0 and recipe `espeak-ng-data-build-v1`; it binds
@@ -668,8 +692,10 @@ Current catalog assets:
   `newfon_data` requirement to `data_path`.
 
 Data asset build state: `scripts/build_rhvoice_data_assets.py`,
-`scripts/build_espeak_data_asset.py`, `scripts/build_espeak_ng_data_asset.py`
-and `scripts/build_newfon_data_asset.py` (`--input` required; never read host
+`scripts/build_espeak_voice_assets.py` (thin verifier for the pinned classic
+eSpeak `voicepacks-v1` release; `scripts/build_espeak_data_asset.py` is frozen
+legacy), `scripts/build_espeak_ng_data_asset.py` and
+`scripts/build_newfon_data_asset.py` (`--input` required; never read host
 system data implicitly; support `--out-dir`, `--manifest-out`,
 `--asset-version`, `--source-url`, `--source-revision`, `--license-map`,
 `--dry-run`, plus RHVoice `--language`/`--language-tag`/`--voices`, and reject
@@ -682,7 +708,7 @@ with `onnx`, `onnxruntime` and `numpy`, while `verify`/`package` are stdlib-only
 on Python 3.10+. It is catalog-build tooling and is never invoked by the engine
 at runtime.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 24 entries, 33 inputs, 65 expected
+upstream inputs and expected outputs: 26 entries, 33 inputs, 68 expected
 outputs, 0 `needs_pin` (`piper-streaming-source` pinned to source commit
 `d79a511d0639f14db1be335f91120f1d7111b5df`); `scripts/plugin_upstreams.py
 validate --require-pinned`
@@ -1693,7 +1719,8 @@ refresh), and publication
 rejects names colliding with the frozen inventory. Its defaults match the 2.8
 pipeline:
 `--engines rhvoice,piper,newfon` (classic `espeak` is added automatically when
-`--espeak-bundle` or `--espeak-legacy-dir` is given), `--out-dir
+`--bundle espeak[:ARCH]=DIR`, `--espeak-bundle` or `--espeak-legacy-dir` is
+given; the archive/dir flags are the frozen pre-1.1.0 path), `--out-dir
 build/catalog`, `--key-id voicego-catalog-2026`, `--url-base
 https://github.com/Ravino/voicego/releases/download/plugin-catalog/`, and
 `--release-repo Ravino/voicego`. Asset URLs are written to the catalog; no
@@ -1707,9 +1734,10 @@ model descriptors carry their pinned
 upstream digests in the metadata, so no data manifest is needed for piper.
 Each manifest is JSON
 with `schema_version: 1`, `engine`, `recipe`
-(`rhvoice-data-build-v1`, `espeak-classic-data-build-v1`,
+(`rhvoice-data-build-v1`, `espeak-voice-pack-release-v1`,
 `espeak-ng-data-build-v1`, `split-streaming-bundle-v1`, or
-`newfon-rulex-data-build-v1`), and `assets[]`
+`newfon-rulex-data-build-v1`; the frozen `espeak-classic-data-build-v1` is
+accepted for legacy espeak versions), and `assets[]`
 entries containing `id`, `asset_version`, optional `archive`, `path`, `sha256`,
 `size`, `license`, `license_url`, `license_class`. The builder verifies each
 archive's SHA-256 and size before assembling descriptors and stages the
@@ -1726,11 +1754,12 @@ python3 scripts/build_rhvoice_data_assets.py \
   --input /path/to/rhvoice-1.18.5-data \
   --out-dir build/data-assets \
   --manifest-out build/data-assets/rhvoice-data-manifest.json
-# Classic eSpeak 1.48.15 espeak-data tree -> espeak-data
-python3 scripts/build_espeak_data_asset.py \
-  --input /path/to/espeak-1.48.15/espeak-data \
-  --out-dir build/data-assets \
-  --manifest-out build/data-assets/espeak-data-manifest.json
+# Classic eSpeak voicepacks-v1 release -> espeak-data (verifier/repack)
+python3 scripts/build_espeak_voice_assets.py build-catalog \
+  --lock plugins/upstreams.lock.json \
+  --release-dir /path/to/voicepacks-v1 \
+  --out build/data-assets/espeak
+# Frozen legacy build path (pre-1.1.0): scripts/build_espeak_data_asset.py
 # eSpeak NG 1.52.0 espeak-ng-data tree/archive -> espeak-ng-data
 python3 scripts/build_espeak_ng_data_asset.py \
   --input /path/to/espeak-ng-1.52.0/espeak-ng-data \
@@ -1831,13 +1860,14 @@ python3 scripts/build_plugin_catalog.py \
   --bundle piper=build/piper-bundle \
   --bundle piper-streaming=build/piper-streaming-bundle \
   --bundle newfon=build/newfon-bundle \
-  --espeak-bundle build/espeak-plugin-bundles/espeak-1.0.2-linux-amd64.tar.gz \
+  --bundle espeak=build/espeak-bundle \
   --host-requirements rhvoice=build/rhvoice.host-requirements.json \
   --host-requirements piper=build/piper.host-requirements.json \
   --host-requirements piper-streaming=build/piper-streaming.host-requirements.json \
   --host-requirements newfon=build/newfon.host-requirements.json \
+  --host-requirements espeak=build/espeak.host-requirements.json \
   --data-manifest rhvoice=build/data-assets/rhvoice-data-manifest.json \
-  --data-manifest espeak=build/data-assets/espeak-data-manifest.json \
+  --data-manifest espeak=build/data-assets/espeak/espeak-data-manifest.json \
   --data-manifest espeak-ng=build/data-assets/espeak-ng-data-manifest.json \
   --data-manifest piper-streaming=build/data-assets/piper-streaming/piper-streaming-models-manifest.json \
   --data-manifest newfon=build/data-assets/newfon-rulex-data-manifest.json \
@@ -1858,7 +1888,9 @@ arch.
 Other flags:
 
 - `--bundle ENGINE[:ARCH]=DIR` overrides the bundle directory for an engine
-  (repeatable for `rhvoice`, `piper`, `piper-streaming`, `newfon`, `espeak-ng`);
+  (repeatable for `rhvoice`, `piper`, `piper-streaming`, `newfon`, `espeak-ng`
+  and `espeak`; a normalized schema-1 bundle dir for `espeak` uses the generic
+  external path, while the frozen legacy archive flags below still work);
   `--espeak-legacy-dir DIR`
   converts a legacy classic-espeak directory through
   `scripts/build_espeak_plugin_bundle.py`, and `--espeak-wrapper PATH`
