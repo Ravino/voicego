@@ -2,8 +2,8 @@
 
 External **Tremola** Russian character-voice speech engine plugin for voicego
 (clean-room port, ten voices). The synthesis core and voice pack live in the
-upstream repository `Ravino/voicego-engine-tremola` (tag `v0.1.0`, C ABI v1);
-this directory is the Go plugin wrapper shipped as `tremola` 1.0.0.
+upstream repository `Ravino/voicego-engine-tremola` (tag `v0.1.1`, C ABI v1);
+this directory is the Go plugin wrapper shipped as `tremola` 1.0.1.
 
 ## Build modes
 
@@ -19,8 +19,8 @@ this directory is the Go plugin wrapper shipped as `tremola` 1.0.0.
 ## Voice pack and data
 
 The plugin bundles no voice data. The public catalog data asset
-`tremola-voice-full` 1.0.0 (from release `voicepacks-v1`, archive SHA-256
-`97be1e67e2a041d62d79b229a04eccadf2b7c46938857cca8a23de696dbc151b`) installs
+`tremola-voice-full` 1.0.1 (from release `voicepacks-v1`, archive SHA-256
+`d5889a67931f1e3ff981f35daff7e7592ff68cae1bca659d78e32593207e2c37`) installs
 the 14-file pack under `<data_path>/full/`:
 
 ```text

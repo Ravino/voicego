@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Pin a packed engine voice-pack release into the plugin upstreams lock.
 
-Reads the ``voicepacks-manifest.json`` and archives produced by
+Reads the release manifest and archives produced by
 ``build_engine_voice_assets.py pack-release``, verifies archive SHA-256/size
 and sidecars, and writes the matching ``kind: "data"`` lock entry
 (``<engine>-voice-packs``) with pinned URLs, digests and sizes.
+
+For releases that keep older archives alongside a new asset version under an
+immutable shared release, the combined ``voicepacks-manifest.json`` may still
+describe the older version.  In that case a versioned combined manifest
+(``voicepacks-manifest-<version>.json``) or the per-asset
+``<asset_id>-<version>.manifest.json`` sidecars are used instead.
 """
 from __future__ import annotations
 
@@ -151,6 +157,104 @@ def _engine_config(engine: str) -> dict[str, Any]:
     raise PinError(f"unsupported engine {engine!r}")
 
 
+def _read_release_manifest(path: Path) -> dict[str, Any]:
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise PinError(f"cannot stat release manifest {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PinError(f"release manifest is not a regular file: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise PinError(f"cannot read release manifest {path}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PinError(f"invalid release manifest JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise PinError(f"release manifest must be a JSON object: {path}")
+    return doc
+
+
+def _manifest_matches(doc: dict[str, Any], engine: str, tag: str, version: str) -> bool:
+    return (
+        doc.get("engine") == engine
+        and doc.get("tag") == tag
+        and doc.get("asset_version") == version
+    )
+
+
+def _per_asset_manifest_assets(
+    engine: str,
+    release_dir: Path,
+    tag: str,
+    version: str,
+    cfg: dict[str, Any],
+) -> Optional[list[dict[str, Any]]]:
+    expected_packs = [pack for pack, _display in cfg["packs"]]
+    assets: list[dict[str, Any]] = []
+    for pack in expected_packs:
+        asset_id = f"{engine}-voice-{pack}"
+        path = release_dir / f"{asset_id}-{version}.manifest.json"
+        if not path.exists() and not path.is_symlink():
+            return None
+        doc = _read_release_manifest(path)
+        if doc.get("engine") != engine or doc.get("asset_version") != version:
+            raise PinError(f"per-asset manifest engine/version mismatch: {path.name}")
+        if doc.get("id") not in (None, pack) or doc.get("asset_id") != asset_id:
+            raise PinError(f"per-asset manifest pack/asset_id mismatch: {path.name}")
+        expected_archive = f"{asset_id}-{version}.tar.gz"
+        if doc.get("archive") != expected_archive:
+            raise PinError(f"per-asset manifest archive mismatch: {path.name}")
+        source_revision = doc.get("source_revision")
+        if source_revision is not None and source_revision != tag:
+            raise PinError(f"per-asset manifest source_revision mismatch: {path.name}")
+        assets.append(
+            {
+                "id": pack,
+                "asset_id": asset_id,
+                "archive": doc.get("archive"),
+                "sha256": doc.get("sha256"),
+                "size": doc.get("size"),
+            }
+        )
+    return assets
+
+
+def _release_assets(
+    engine: str,
+    release_dir: Path,
+    tag: str,
+    version: str,
+    cfg: dict[str, Any],
+) -> list[Any]:
+    manifest_path = release_dir / "voicepacks-manifest.json"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        doc = _read_release_manifest(manifest_path)
+        if _manifest_matches(doc, engine, tag, version):
+            assets = doc.get("assets")
+            if not isinstance(assets, list) or not assets:
+                raise PinError("release manifest has no assets")
+            return assets
+    versioned_path = release_dir / f"voicepacks-manifest-{version}.json"
+    if versioned_path.exists() or versioned_path.is_symlink():
+        doc = _read_release_manifest(versioned_path)
+        if not _manifest_matches(doc, engine, tag, version):
+            raise PinError("versioned release manifest engine/tag/version mismatch")
+        assets = doc.get("assets")
+        if not isinstance(assets, list) or not assets:
+            raise PinError("versioned release manifest has no assets")
+        return assets
+    assets = _per_asset_manifest_assets(engine, release_dir, tag, version, cfg)
+    if assets is not None:
+        return assets
+    if manifest_path.exists() or manifest_path.is_symlink():
+        raise PinError(
+            f"release manifest does not describe {engine} {tag} asset version "
+            f"{version} and no versioned or per-asset manifests were found"
+        )
+    raise PinError(f"release manifest not found: {manifest_path}")
+
+
 def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Optional[str]) -> dict[str, Any]:
     cfg = _engine_config(engine)
     tag = tag or cfg["tag"]
@@ -162,22 +266,7 @@ def build_entry(engine: str, release_dir: Path, tag: Optional[str], version: Opt
         )
     if release_dir.is_symlink() or not release_dir.is_dir():
         raise PinError(f"release directory is not a real directory: {release_dir}")
-    manifest_path = release_dir / "voicepacks-manifest.json"
-    try:
-        st = manifest_path.lstat()
-    except OSError as exc:
-        raise PinError(f"cannot stat release manifest {manifest_path}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise PinError(f"release manifest is not a regular file: {manifest_path}")
-    try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise PinError(f"invalid release manifest JSON: {exc}") from exc
-    if doc.get("engine") != engine or doc.get("tag") != tag or doc.get("asset_version") != version:
-        raise PinError("release manifest engine/tag/version mismatch")
-    assets = doc.get("assets")
-    if not isinstance(assets, list) or not assets:
-        raise PinError("release manifest has no assets")
+    assets = _release_assets(engine, release_dir, tag, version, cfg)
     expected_packs = [pack for pack, _display in cfg["packs"]]
     artifacts: list[dict[str, Any]] = []
     seen: list[str] = []

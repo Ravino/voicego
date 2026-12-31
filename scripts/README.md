@@ -1286,7 +1286,10 @@ supplied.
   verifies the per-pack manifests/sidecars and writes the `lumen-voice-packs`,
   `vesper-voice-packs`, `zarya-voice-packs`, `kadet-voice-packs`,
   `largo-voice-packs` or `tremola-voice-packs` lock entry
-  with every archive URL, SHA-256 and size.
+  with every archive URL, SHA-256 and size. When the shared
+  `voicepacks-manifest.json` still describes an older asset version, it uses a
+  versioned `voicepacks-manifest-<version>.json` or the per-asset
+  `<asset_id>-<version>.manifest.json` sidecars without modifying the release.
 - **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|kadet|largo|tremola|newfon`** — links the
   normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
   Debian 11 builder container, stages the bundled dictionaries/configs/docs and licenses,

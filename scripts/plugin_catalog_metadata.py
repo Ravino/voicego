@@ -701,10 +701,10 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
     },
     "tremola": {
         "license": "MIT OR Apache-2.0",
-        "license_url": "https://github.com/Ravino/voicego-engine-tremola/blob/v0.1.0/LICENSE",
+        "license_url": "https://github.com/Ravino/voicego-engine-tremola/blob/v0.1.1/LICENSE",
         "license_class": "free",
-        "source_url": "https://github.com/Ravino/voicego-engine-tremola/releases/tag/v0.1.0",
-        "source_revision": "5bceb30539044cf7b5bfee21b4b1c622ce6e141e",
+        "source_url": "https://github.com/Ravino/voicego-engine-tremola/releases/tag/v0.1.1",
+        "source_revision": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
         "build_recipe": "tremola-engine-release-v1",
     },
 }
@@ -824,7 +824,7 @@ TREMOLA_VOICE_SOURCE_URL = (
 )
 TREMOLA_VOICE_SOURCE_REVISION = "voicepacks-v1"
 TREMOLA_VOICE_DATA_BUILD_RECIPE = "tremola-voice-pack-release-v1"
-TREMOLA_VOICE_ASSET_VERSION = "1.0.0"
+TREMOLA_VOICE_ASSET_VERSION = "1.0.1"
 TREMOLA_VOICE_LOCK_ENTRY = "tremola-voice-packs"
 # (pack id, display name, native sample rate) in catalog order.
 TREMOLA_VOICE_PACKS: list[tuple[str, str, int]] = [
