@@ -5,6 +5,11 @@
 # go.mod's `go` / `toolchain` directives.
 #
 # Jobs:
+#   changes             always-run monorepo planner (scripts/ci_target_plan.py):
+#                       emits core gate + targeted engine matrix; no path filters
+#                       on pull_request so required checks never stay Pending
+#   engine-ci           reusable engine-build.yml mode=ci for changed engines
+#   ci-summary          stable required check accepting success/skipped deps
 #   build-vet-fmt       default stub build (cgo on + CGO_ENABLED=0), vet, gofmt,
 #                       module download + checksum verify, systemd-unit and
 #                       tmp-cleanup static regressions
@@ -58,6 +63,7 @@ on:
       - "**/*.md"
       - "LICENSE"
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       bench_gate:
@@ -91,8 +97,54 @@ env:
   VOICEGO_TEST_TMP_ROOT: /tmp/vg
 
 jobs:
+  changes:
+    name: changes planner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core: ${{ steps.plan.outputs.core }}
+      has_engines: ${{ steps.plan.outputs.has_engines }}
+      engine_matrix: ${{ steps.plan.outputs.engine_matrix }}
+      reason: ${{ steps.plan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan affected CI targets
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.event.merge_group.base_sha || '' }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          python3 -B scripts/ci_target_plan.py plan \
+            --repo . \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --json-out build/ci-target-plan.json \
+            --github-output "${GITHUB_OUTPUT}"
+
+  engine-ci:
+    name: engine ci / ${{ matrix.engine }}
+    needs: changes
+    if: needs.changes.outputs.has_engines == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.engine_matrix) }}
+    uses: ./.github/workflows/engine-build.yml
+    with:
+      engine: ${{ matrix.engine }}
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
+      mode: ci
+      upload: false
+
   build-vet-fmt:
     name: build / vet / fmt-check
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -121,6 +173,8 @@ jobs:
         run: make clean-tmp-regression
 
   test:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: test (stub backends)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -134,6 +188,8 @@ jobs:
         run: make test
 
   race:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: race (stub backends)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -146,24 +202,9 @@ jobs:
       - name: Race tests (stub backends)
         run: make race
 
-  test-race-summary:
-    name: test / race
-    needs: [test, race]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require test and race success
-        env:
-          TEST_RESULT: ${{ needs.test.result }}
-          RACE_RESULT: ${{ needs.race.result }}
-        run: |
-          set -euo pipefail
-          echo "test=${TEST_RESULT} race=${RACE_RESULT}"
-          test "${TEST_RESULT}" = "success"
-          test "${RACE_RESULT}" = "success"
-
   plugin-contract:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: plugin contract
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -183,6 +224,8 @@ jobs:
         run: make plugin-contract
 
   python-stdlib-tests:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: python stdlib tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -235,6 +278,8 @@ jobs:
           fi
 
   installer-contracts:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: installer contracts / coexistence
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -274,6 +319,8 @@ jobs:
           fi
 
   ctest:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: ctest (native)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -296,6 +343,8 @@ jobs:
         run: make verify-ldd
 
   real-headless-tests:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: real-headless-tests (native sinks)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -315,6 +364,8 @@ jobs:
         run: REAL_HEADLESS_STRICT=1 make real-headless-tests
 
   security:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     name: SBOM / govulncheck
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -337,6 +388,52 @@ jobs:
       # so future findings or tool/setup failures fail the job.
       - name: govulncheck (pinned)
         run: make vuln
+
+  ci-summary:
+    name: ci-summary
+    if: always()
+    needs:
+      - changes
+      - build-vet-fmt
+      - test
+      - race
+      - plugin-contract
+      - python-stdlib-tests
+      - installer-contracts
+      - ctest
+      - real-headless-tests
+      - security
+      - engine-ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all non-skipped jobs to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          if not isinstance(needs, dict):
+              print("invalid needs context", file=sys.stderr)
+              raise SystemExit(1)
+          failures = []
+          for name in sorted(needs):
+              result = needs[name].get("result")
+              if name == "changes":
+                  if result != "success":
+                      failures.append(f"{name}={result}")
+              elif result not in ("success", "skipped"):
+                  failures.append(f"{name}={result}")
+          if failures:
+              print("ci-summary failed: " + ", ".join(failures), file=sys.stderr)
+              raise SystemExit(1)
+          print("ci-summary: all required jobs succeeded or were skipped")
+          PY
 
   bench-gate:
     name: bench-gate (optional)

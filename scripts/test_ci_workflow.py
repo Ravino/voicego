@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Offline tests for the targeted monorepo CI planner and workflows."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import vg_tmp  # noqa: E402
+
+vg_tmp.configure()
+
+import ci_target_plan as planner  # noqa: E402
+import plugin_ci_commands as commands  # noqa: E402
+
+
+class CiTargetPlanTest(unittest.TestCase):
+    def test_docs_only_and_unknown_paths(self) -> None:
+        docs = planner.plan_changes(["docs/guide.md", "README.md", "LICENSE"])
+        self.assertTrue(docs["docs_only"])
+        self.assertFalse(docs["core"])
+        self.assertEqual(docs["engines"], [])
+        self.assertFalse(docs["has_engines"])
+        core = planner.plan_changes(["internal/dispatch/queue.go"])
+        self.assertTrue(core["core"])
+        self.assertEqual(core["engines"], [])
+        mixed = planner.plan_changes(["docs/guide.md", "cmd/voicego-engine-zarya/main.go"])
+        self.assertFalse(mixed["docs_only"])
+        self.assertFalse(mixed["core"])
+        self.assertEqual(mixed["engines"], ["zarya"])
+
+    def test_engine_paths_map_to_narrow_matrix(self) -> None:
+        cases = {
+            "cmd/voicego-engine-zarya/main.go": "zarya",
+            "cmd/voicego-engine-espeak-ng/main.go": "espeak-ng",
+            "scripts/build_zarya_voice_assets.py": "zarya",
+            "scripts/test_build_zarya_voice_assets.py": "zarya",
+            "scripts/granit_smoke.sh": "granit",
+            "scripts/build_espeak_ng_data_asset.py": "espeak-ng",
+            "packaging/metadata/kadet/plugin.json": "kadet",
+        }
+        for path, engine in cases.items():
+            plan = planner.plan_changes([path])
+            self.assertEqual(plan["engines"], [engine], path)
+            self.assertFalse(plan["core"], path)
+            self.assertTrue(plan["has_engines"])
+            rows = plan["engine_matrix"]["include"]
+            self.assertEqual(
+                rows,
+                [{"engine": engine, "arch": "amd64", "runner": "ubuntu-24.04"}],
+            )
+        both = planner.plan_changes(
+            ["scripts/zarya_smoke.sh", "scripts/largo_smoke.sh"]
+        )
+        self.assertEqual(both["engines"], ["largo", "zarya"])
+        self.assertEqual(len(both["engine_matrix"]["include"]), 2)
+
+    def test_shared_paths_trigger_core_and_all_engines(self) -> None:
+        for path in (
+            "pkg/sdk/engine/iface.go",
+            "internal/pluginmgr/trust.go",
+            "go.mod",
+            "plugins/upstreams.lock.json",
+            "scripts/plugin_build_revisions.py",
+            ".github/workflows/engine-build.yml",
+        ):
+            plan = planner.plan_changes([path])
+            self.assertTrue(plan["core"], path)
+            self.assertEqual(plan["engines"], sorted(planner.ENGINES), path)
+            self.assertTrue(plan["has_engines"])
+
+    def test_empty_diff_and_fallback_full(self) -> None:
+        empty = planner.plan_changes([])
+        self.assertTrue(empty["core"])
+        self.assertEqual(empty["engines"], [])
+        self.assertEqual(empty["reason"], "empty-diff")
+        full = planner.full_plan("missing-base")
+        self.assertTrue(full["core"])
+        self.assertTrue(full["fallback_full"])
+        self.assertEqual(full["engines"], sorted(planner.ENGINES))
+        self.assertTrue(full["has_engines"])
+
+    def test_git_diff_and_missing_base_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="voicego-ci-plan-", dir=str(vg_tmp.tmp_root())
+        ) as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid",
+                GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.invalid",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+            (repo / "cmd" / "voicego-engine-zarya").mkdir(parents=True)
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, env=env, check=True
+            )
+            base = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            (repo / "cmd" / "voicego-engine-zarya" / "main.go").write_text(
+                "package main\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "zarya"], cwd=repo, env=env, check=True
+            )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            plan = planner.compute_plan(
+                repo=repo,
+                base=base,
+                head=head,
+                changed_files=None,
+                fallback_full=False,
+            )
+            self.assertEqual(plan["engines"], ["zarya"])
+            self.assertFalse(plan["core"])
+            self.assertEqual(plan["reason"], "mapped")
+            missing = planner.compute_plan(
+                repo=repo,
+                base="0" * 40,
+                head=head,
+                changed_files=None,
+                fallback_full=False,
+            )
+            self.assertTrue(missing["fallback_full"])
+            self.assertTrue(missing["core"])
+            self.assertTrue(missing["has_engines"])
+            # CLI writes GITHUB_OUTPUT values with a valid JSON matrix.
+            changed = Path(tmp) / "changed.txt"
+            changed.write_text(
+                "scripts/zarya_smoke.sh\nscripts/largo_smoke.sh\n", encoding="utf-8"
+            )
+            out = Path(tmp) / "gh-output"
+            json_out = Path(tmp) / "plan.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "ci_target_plan.py"),
+                    "plan",
+                    "--repo",
+                    str(repo),
+                    "--changed-files",
+                    str(changed),
+                    "--json-out",
+                    str(json_out),
+                    "--github-output",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            values = dict(
+                line.split("=", 1)
+                for line in out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(values["core"], "false")
+            self.assertEqual(values["has_engines"], "true")
+            matrix = json.loads(values["engine_matrix"])
+            self.assertEqual(
+                [row["engine"] for row in matrix["include"]],
+                ["largo", "zarya"],
+            )
+
+
+class CiWorkflowTest(unittest.TestCase):
+    def test_ci_workflow_structure(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        )
+        triggers = workflow.get(True) or workflow.get("on") or {}
+        if "pull_request" not in triggers:
+            raise AssertionError("ci workflow missing pull_request trigger")
+        if triggers["pull_request"] not in (None, {}):
+            raise AssertionError("pull_request must stay unfiltered for stable checks")
+        self.assertIn("merge_group", triggers)
+        jobs = workflow["jobs"]
+        self.assertIn("changes", jobs)
+        self.assertNotIn("if", jobs["changes"])
+        self.assertIn("steps", jobs["changes"])
+        changes_runs = "\n".join(
+            step.get("run", "") for step in jobs["changes"]["steps"] if step.get("run")
+        )
+        self.assertIn("scripts/ci_target_plan.py plan", changes_runs)
+        for output in ("core", "has_engines", "engine_matrix"):
+            self.assertIn(output, jobs["changes"]["outputs"])
+        core_jobs = (
+            "build-vet-fmt",
+            "test",
+            "race",
+            "plugin-contract",
+            "python-stdlib-tests",
+            "installer-contracts",
+            "ctest",
+            "real-headless-tests",
+            "security",
+        )
+        for job in core_jobs:
+            data = jobs[job]
+            self.assertEqual(data.get("needs"), "changes", job)
+            self.assertEqual(data.get("if"), "needs.changes.outputs.core == 'true'", job)
+        self.assertNotIn("test-race-summary", jobs)
+        engine_ci = jobs["engine-ci"]
+        self.assertEqual(engine_ci.get("needs"), "changes")
+        self.assertEqual(engine_ci.get("if"), "needs.changes.outputs.has_engines == 'true'")
+        self.assertEqual(engine_ci.get("uses"), "./.github/workflows/engine-build.yml")
+        self.assertEqual(
+            engine_ci["with"]["mode"], "ci"
+        )
+        self.assertIn("fromJSON(needs.changes.outputs.engine_matrix)", str(engine_ci))
+        summary = jobs["ci-summary"]
+        self.assertEqual(summary.get("if"), "always()")
+        for job in ("changes", "engine-ci", *core_jobs):
+            self.assertIn(job, summary["needs"])
+        summary_runs = "\n".join(
+            step.get("run", "") for step in summary["steps"] if step.get("run")
+        )
+        self.assertIn('result not in ("success", "skipped")', summary_runs)
+        # No build/test job references repository secrets.
+        raw = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("secrets.", raw)
+        self.assertEqual(workflow.get("permissions"), {"contents": "read"})
+
+    def test_engine_build_ci_mode_is_secret_free(self) -> None:
+        import yaml
+
+        for name in ("engine-build.yml", "data-assets.yml"):
+            path = REPO_ROOT / ".github/workflows" / name
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("secrets.", text, name)
+            workflow = yaml.safe_load(text)
+            triggers = workflow.get(True) or workflow.get("on") or {}
+            self.assertIn("workflow_call", triggers, name)
+            self.assertEqual(workflow.get("permissions"), {"contents": "read"}, name)
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/engine-build.yml").read_text(encoding="utf-8")
+        )
+        inputs = (workflow.get(True) or workflow.get("on"))["workflow_call"]["inputs"]
+        self.assertIn("mode", inputs)
+        self.assertEqual(workflow["jobs"]["ci"]["if"], "inputs.mode == 'ci'")
+        self.assertEqual(workflow["jobs"]["build"]["if"], "inputs.mode != 'ci'")
+        ci_runs = "\n".join(
+            step.get("run", "") for step in workflow["jobs"]["ci"]["steps"] if step.get("run")
+        )
+        for needle in (
+            "scripts/plugin_ci_commands.py info",
+            "scripts/plugin_ci_commands.py prepare",
+            "scripts/plugin_ci_commands.py test",
+            "scripts/plugin_ci_commands.py smoke",
+        ):
+            self.assertIn(needle, ci_runs)
+
+    def test_yaml_and_shell_syntax(self) -> None:
+        import yaml
+
+        count = 0
+        for name in ("ci.yml", "engine-build.yml", "data-assets.yml"):
+            path = REPO_ROOT / ".github/workflows" / name
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job in workflow["jobs"].values():
+                for step in job.get("steps", []) or []:
+                    run = step.get("run")
+                    if not isinstance(run, str):
+                        continue
+                    proc = subprocess.run(
+                        ["bash", "-n"],
+                        input=run,
+                        text=True,
+                        capture_output=True,
+                    )
+                    if proc.returncode != 0:
+                        raise AssertionError(
+                            f"{name} shell syntax error in {step.get('name')}: {proc.stderr}"
+                        )
+                    count += 1
+        print(f"ci yaml/shell: bash -n passed {count} run blocks")
+
+    def test_engine_registry_covers_all_engines(self) -> None:
+        self.assertEqual(
+            sorted(commands.ENGINE_COMMANDS), sorted(planner.ENGINES)
+        )
+        for engine in planner.ENGINES:
+            info = commands.engine_spec(engine)
+            self.assertIn(info["resolver"][0], ("native", "engine", "piper"), engine)
+            self.assertTrue(info["test"], engine)
+            if engine in ("rhvoice", "espeak", "espeak-ng", "piper", "piper-streaming"):
+                self.assertEqual(info["smoke"], [], engine)
+            else:
+                self.assertTrue(info["smoke"], engine)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "plugin_ci_commands.py"),
+                "info",
+                "--engine",
+                "zarya",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["test"], ["make", "zarya-test"])
+        self.assertEqual(doc["smoke"], ["make", "zarya-smoke"])
+        bad = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "plugin_ci_commands.py"),
+                "info",
+                "--engine",
+                "unknown",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
