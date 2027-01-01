@@ -49,6 +49,18 @@ entries, including the in-tree `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice`
 the earlier `tremola` 1.0.0 and `tremola-voice-full` 1.0.0 archives remain
 published unchanged, and `tremola` 1.0.1 is gated on `min_voicego: 2.8.1`.
 
+**Published external Piper and Piper Streaming (2027-01-01, publish run
+53135328684):** the signed `plugin-index-v2.json` (SHA-256
+`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`) carries external `piper-streaming` 1.1.0 (amd64/arm64, thin plugin
+linked against `Ravino/voicego-engine-piper-streaming` `v0.1.0`
+`libpiper_streaming_tts.a` plus its four declared runtime libraries) and its
+five `piper_streaming_model` data descriptors pointing at the engine
+repository's `voicepacks-v1` release (`piper-streaming-voice-pack-release-v1`,
+asset version 1.0.0); the same catalog carries external `piper` 1.2.0 with
+its five engine-repository model descriptors, while all other engine entries
+remain unchanged. The target is clean under the published plan (no pending
+changes), and the frozen legacy schema-1 assets remain byte-for-byte intact.
+
 The frozen legacy schema-1 inventory on that release — `plugin-index.json`,
 `plugin-index.json.sig`, and the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`
 and `newfon-0.3.0` `linux-amd64` bundles with their `.sha256` sidecars — is
@@ -979,6 +991,16 @@ Verified on GitHub-hosted runners (2026-12-24):
   `b9f7c26798e21e955ed596618f046048142e15db1a0db508dcce91121c3814c8`);
   independent verification is recorded in
   `docs/reports/2026-12-24-catalog-publish-verification.md`.
+- `plugin-catalog-publish.yml` run 53135328684 (2027-01-01) passed the targeted
+  `engine:piper-streaming,data:piper-streaming` plan, native double build,
+  external voice-pack data verification, piper-streaming contract/real tests,
+  quality gate, assembled-catalog reproduction and full smoke matrix, then
+  signed and published the schema-2 catalog (`plugin-index-v2.json` SHA-256
+  `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`, 229 release assets, 150 SHA256SUMS lines). Independent verification
+  confirmed the Ed25519 signature, immutable no-clobber publish, unchanged
+  unrelated engine entries and frozen legacy assets, new `piper-streaming`
+  1.1.0 amd64/arm64 bundles, external `voicepacks-v1` data provenance/URLs,
+  and a clean post-publish plan.
 
 Operational notes for future publishes:
 

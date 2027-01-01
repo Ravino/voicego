@@ -358,9 +358,10 @@ manually (see [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 ## 4. `piper-streaming` — optional out-of-core streaming Piper VITS
 
 - **Plugin id / version:** `piper-streaming` 1.1.0 in-tree (ADR-0024 Phase 4;
-  the previously published catalog still carries 1.0.2 until the next
-  targeted publish), schema-2 manifest, `min_voicego: 2.8.0` (no core release;
-  engine protocol minor 3).
+  published in the signed catalog on 2027-01-01, run 53135328684,
+  `plugin-index-v2.json` SHA-256 `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`),
+  schema-2 manifest, `min_voicego: 2.8.0` (no core release; engine protocol
+  minor 3).
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper-streaming/<version>/voicego-engine-piper-streaming`
   with flat activation symlink `.../plugins/voicego-engine-piper-streaming`
   (managed catalog install; not in core release packages).

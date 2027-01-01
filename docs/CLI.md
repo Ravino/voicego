@@ -486,15 +486,17 @@ options:
 GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
 `plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
 for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is
-published on the `plugin-catalog` release (2026-12-31, publish run 52949389301;
+published on the `plugin-catalog` release (2027-01-01, publish run 53135328684;
 `plugin-index-v2.json` SHA-256
-`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`)
+`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`)
 alongside the frozen schema-1 assets; it includes `arm64` artifacts, external
 Newfon 0.6.0, external Kadet 1.0.0 with `kadet-voice-egor` 1.0.0, external
 Tremola 1.0.1 with `tremola-voice-full` 1.0.1, the
-`espeak` 1.0.4 / `espeak-ng` 1.0.2 / `rhvoice` 1.0.4 / `piper-streaming` 1.0.2
-bundles and `min_voicego: 2.8.1` gating on Newfon, Kadet, Tremola, eSpeak NG and Lumen
-(2.8.0 hosts must upgrade core before installing or updating them). For
+`espeak` 1.1.0 / `espeak-ng` 1.0.2 / `rhvoice` 1.1.0 / `piper` 1.2.0 /
+`piper-streaming` 1.1.0 bundles (the streaming voice packs are hosted on the
+engine `voicepacks-v1` release) and `min_voicego: 2.8.1` gating on Newfon,
+Kadet, Tremola, eSpeak NG and Lumen (2.8.0 hosts must upgrade core before
+installing or updating them). For
 testing, use a locally built `--index PATH` with explicit trust.
 
 The old `voicego plugin model` commands and the `--model`, `--all-models` and

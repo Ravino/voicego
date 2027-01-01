@@ -485,8 +485,10 @@ Newfon, Granit, Lumen, Vesper, Zarya, Kadet, Largo and Tremola from the
 default signed plugin catalog (`voicego plugin search`/`info`/`install`; the
 schema-2 catalog requires voicego 2.8+; the published catalog includes Linux
 `amd64` and `arm64` artifacts, external `newfon` 0.6.0, `kadet` 1.0.0
-(with `kadet-voice-egor` 1.0.0) and `tremola` 1.0.1 (with `tremola-voice-full`
-1.0.1), and `espeak-ng` 1.0.2 gated on `min_voicego: 2.8.1`) or
+(with `kadet-voice-egor` 1.0.0), `tremola` 1.0.1 (with `tremola-voice-full`
+1.0.1), external `piper` 1.2.0 and `piper-streaming` 1.1.0 (streaming voice
+packs hosted on the engine `voicepacks-v1` release), and `espeak-ng` 1.0.2
+gated on `min_voicego: 2.8.1`) or
 from local bundles; the
 catalog and bundle build/sign/publish runbook is in
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md) §8.
@@ -832,12 +834,14 @@ already holds a genuine value are reported. The schema-2 `plugin-index-v2.json`
 `piper-streaming`, `newfon`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`,
 `largo` and `tremola`; the published catalog includes Linux `amd64`/`arm64` artifacts,
 external `newfon` 0.6.0, external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0,
-external `tremola` 1.0.1 with `tremola-voice-full` 1.0.1, and `min_voicego:
-2.8.1` gating on `espeak-ng` 1.0.2, `newfon` 0.6.0, `kadet` 1.0.0 and
-`tremola` 1.0.1 (2.8.0 hosts must upgrade core before installing or updating
-them). The signed catalog is published on the `plugin-catalog` release
-(2026-12-31, publish run 52949389301; `plugin-index-v2.json` SHA-256
-`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`)
+external `tremola` 1.0.1 with `tremola-voice-full` 1.0.1, external `piper`
+1.2.0 and `piper-streaming` 1.1.0 (with five streaming voice-pack assets
+hosted on the engine `voicepacks-v1` release), and `min_voicego: 2.8.1` gating
+on `espeak-ng` 1.0.2, `newfon` 0.6.0, `kadet` 1.0.0 and `tremola` 1.0.1
+(2.8.0 hosts must upgrade core before installing or updating them). The signed
+catalog is published on the `plugin-catalog` release (2027-01-01, publish run
+53135328684; `plugin-index-v2.json` SHA-256
+`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`)
 alongside the frozen schema-1 `plugin-index.json` and its legacy schema-1
 bundle assets, which remain published for 2.7.x clients and are never read by
 the current CLI.

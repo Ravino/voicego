@@ -35,7 +35,10 @@
   and scripts (`piper_streaming_models.py`,
   `build_piper_streaming_assets.sh`, `build_piper_streaming_native.sh`,
   `requirements-piper-streaming.txt`, `build_bundle_legacy.py`).
-  `voicegod` still links no TTS library.
+  `voicegod` still links no TTS library. Published in the signed catalog on
+  2027-01-01 (run 53135328684; `plugin-index-v2.json` SHA-256
+  `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`); the catalog also carries external
+  `piper` 1.2.0 from the preceding run.
 - **ADR-0024 Phase 3: external Piper engine 1.2.0.** Replaced the in-tree
   cgo Go-module sherpa-onnx backend in `cmd/voicego-engine-piper` (plugin
   version 1.2.0) with a thin plugin linking the pinned external static C ABI

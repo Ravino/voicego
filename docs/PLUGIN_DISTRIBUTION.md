@@ -30,20 +30,21 @@ with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. Schema-2 catalog metadata
 requires voicego 2.8.0 or newer. The signed schema-2 catalog on the fixed
-`plugin-catalog` release (published 2026-12-31, publish run 52949389301,
+`plugin-catalog` release (published 2027-01-01, publish run 53135328684,
 `plugin-index-v2.json` SHA-256
-`7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`)
-includes Linux `amd64` and `arm64` catalog artifacts, classic `espeak` 1.0.4
+`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`)
+includes Linux `amd64` and `arm64` catalog artifacts, classic `espeak` 1.1.0
 with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.2,
-`rhvoice` 1.0.4, `piper` 1.1.1, `piper-streaming` 1.0.2 with five pre-split
-streaming model assets, external `newfon` 0.6.0 with the optional
-`newfon-rulex-data` 0.5.0 data asset, external `kadet` 1.0.0 with
-`kadet-voice-egor` 1.0.0, external `tremola` 1.0.1 with `tremola-voice-full`
-1.0.1 (the `tremola` 1.0.0 and `tremola-voice-full` 1.0.0 archives remain
-published), and the existing Granit, Lumen, Vesper, Zarya and Largo releases; it
-gates `newfon` 0.6.0, `kadet` 1.0.0, `tremola` 1.0.1, `espeak-ng` 1.0.2 and
-`lumen` 1.0.1 on `min_voicego: 2.8.1` — upgrade the core to 2.8.1 before
-installing or updating them. The
+`rhvoice` 1.1.0, `piper` 1.2.0, `piper-streaming` 1.1.0 with five split
+streaming model assets hosted on the engine repository `voicepacks-v1`
+release, external `newfon` 0.6.0 with the optional `newfon-rulex-data` 0.5.0
+data asset, `granit` 1.0.1, `lumen` 1.0.1, `vesper` 1.0.1, `zarya` 1.0.0,
+external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0, `largo` 1.0.0, external
+`tremola` 1.0.1 with `tremola-voice-full` 1.0.1 (the `tremola` 1.0.0 and
+`tremola-voice-full` 1.0.0 archives remain published); it gates `newfon` 0.6.0,
+`kadet` 1.0.0, `tremola` 1.0.1, `espeak-ng` 1.0.2 and `lumen` 1.0.1 on
+`min_voicego: 2.8.1` — upgrade the core to 2.8.1 before installing or updating
+them. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
 schema-1 catalog for shipped 2.7.x clients; the current CLI reads only
 `plugin-index-v2.json`. For tests, a locally built `--index PATH` with explicit
@@ -98,7 +99,7 @@ versions). Native engine bundles ship their private TTS libraries under
 | `espeak-ng` | 1.0.0 | bundled `libespeak-ng.so.1` under `$ORIGIN/lib`; `espeak-ng-data` recommended catalog asset (installed into `espeak-ng-data`, bound to `voice_data_path`; or system/user data) |
 | `rhvoice` | 1.1.0 | external `Ravino/voicego-engine-rhvoice` v0.1.0 staticlib (`libRHVoice_tts.a`, static C++ runtime, no bundled shared library; glibc >= 2.31); Russian language + 18 voices with `irina` recommended catalog assets (or system/user data under `/usr/share/RHVoice`) |
 | `piper` | 1.2.0 | external `Ravino/voicego-engine-piper` v0.1.0 staticlib (`libpiper_tts.a`) plus its five declared runtime libraries (`libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`, `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`) under `$ORIGIN/lib`; glibc >= 2.31; a VITS model directory under the effective `models_path` (default `~/.local/share/voicego/models`); `ru_RU-irina-medium` recommended catalog asset 1.1.0 hosted on the engine repository `voicepacks-v1` release (or user models) |
-| `piper-streaming` | 1.0.0 | bundled `libonnxruntime.so` and `libespeak-ng.so.1` under `$ORIGIN/lib`; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); `ru_RU-irina-medium` recommended catalog asset (or user models); `load = "eager"` default in in-tree 1.0.1 (published 1.0.0 still `lazy`; `lazy` remains opt-in); `min_voicego: 2.8.0` |
+| `piper-streaming` | 1.1.0 | external `Ravino/voicego-engine-piper-streaming` v0.1.0 staticlib (`libpiper_streaming_tts.a`) plus its four declared runtime libraries (`libonnxruntime.so`, `libespeak-ng.so.1`, `libstdc++.so.6`, `libgcc_s.so.1`) under `$ORIGIN/lib`; glibc >= 2.31; a pre-split ONNX VITS streaming model directory under the effective `models_path` (default `~/.local/share/voicego/models-streaming`); five `piper_streaming_model` assets (asset version 1.0.0, hosted on the engine repository `voicepacks-v1` release) with `ru_RU-irina-medium` recommended (or user models); `load = "eager"` default in both the manifest and plugin config; `min_voicego: 2.8.0` |
 | `newfon` | 0.6.0 | external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked into the plugin (glibc >= 2.31, no host TTS library); four Russian voices; optional `newfon-rulex-data` 0.5.0 catalog asset installed at `rulex` (seeds `data_path`; `use_rulex` defaults to `false`); schema-2 bundle with upstream license notices |
 | `granit` | 1.0.0 | external `Ravino/voicego-engine-granit` v0.1.0 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 pilot bundle (`min_voicego: 2.8.1`); three recommended voice data assets (`granit-voice-miron16ct`, `granit-voice-miron16`, `granit-voice-miron11`, VGV1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/granit/data` with a `data_path` seed |
 | `lumen` | 1.0.1 | external `Ravino/voicego-engine-lumen` v0.1.2 staticlib linked into the plugin (glibc >= 2.30, no host TTS library); bundled dictionaries; schema-2 bundle (`min_voicego: 2.8.1`); six recommended voice data assets (`lumen-voice-yar`, `lumen-voice-yar_premium`, `lumen-voice-kira`, `lumen-voice-kira_premium`, `lumen-voice-mila`, `lumen-voice-mila_premium`, VGTTSIX1, pinned from release `voicepacks-v1`) installed under `$XDG_DATA_HOME/voicego/engines/lumen/data` with a `data_path` seed |
@@ -342,7 +343,7 @@ recipes and scripts (`piper-models`, `piper-source-build-v1`, the Go-module
 sherpa-onnx backend, `build_bundle_legacy.py`, `install-linux.sh`) stay frozen
 and dual-accepted for already-published versions.
 
-### Classic Piper Streaming Phase 4 migration (engine 1.1.0 + voice-packs)
+### Piper Streaming Phase 4 migration (engine 1.1.0 + voice-packs)
 
 ADR-0024 Phase 4 moves `piper-streaming` to the external
 `Ravino/voicego-engine-piper-streaming` releases. The thin
@@ -2107,7 +2108,12 @@ external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0 and external `newfon`
 52949389301; `plugin-index-v2.json` SHA-256
 `7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`) adds external `tremola` 1.0.1 with
 `tremola-voice-full` 1.0.1 while retaining the 1.0.0 archives, and gates
-`tremola` 1.0.1 on `min_voicego: 2.8.1`. For
+`tremola` 1.0.1 on `min_voicego: 2.8.1`. The 2027-01-01 targeted publish (run
+53135328684; `plugin-index-v2.json` SHA-256
+`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`) adds external `piper-streaming`
+1.1.0 (amd64/arm64) with its five streaming voice-pack data descriptors
+pointing at the engine repository `voicepacks-v1` release while retaining
+the unchanged external `piper` 1.2.0 catalog entry. For
 `piper-streaming`, the amd64 bundle is built in catalog CI (double build
 deterministic); the canonical arm64 pin is archive-verified, and the native
 arm64 container build is built in CI on `ubuntu-24.04-arm` (unverified
@@ -2327,6 +2333,9 @@ transition lets clients verify both catalog generations.
   stay hosted on the engine release `voicepacks-v1` (Option B, recipe
   `piper-streaming-voice-pack-release-v1`, asset version 1.0.0 unchanged);
   and smoke/tests fetch the selected archive directly from the engine release.
+  Published in the signed catalog on 2027-01-01 (run 53135328684;
+  `plugin-index-v2.json` SHA-256 `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`); the same catalog also carries
+  external `piper` 1.2.0 from the preceding run.
 - Local/legacy builders and installers for piper, RHVoice, classic espeak and
   eSpeak NG all emit and accept schema-2 `plugin.json` and install into
   per-engine private `plugins/<engine>/` directories (`plugins/<engine>/lib/`
