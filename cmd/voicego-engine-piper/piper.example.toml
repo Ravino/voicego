@@ -3,12 +3,9 @@
 # Positioning: quality-tier, opt-in, optional out-of-core plugin. Piper-VITS
 # produces dramatically nicer voices than espeak-ng / RHVoice at the cost of
 # higher first-chunk latency and a noticeable cold-load on first SPEAK after
-# spawn. The release distribution does not include piper; the per-user
-# installer appends an enabled stanza with load = "eager" (the plugin's own
-# config can set load = "lazy" so the cold-load is paid only when an operator
-# actually selects a Piper voice, overlapped on the SET OUTPUT_MODULE
-# 216-instant path per SPEC_V2 §3.1). Empirical numbers (4.10, owner's Debian
-# 13 / i7-1355U, num_threads = 4):
+# spawn. Since 1.2.0 the plugin links the external piper C ABI static library
+# (Ravino/voicego-engine-piper); voice models are catalog data assets under
+# models_path. Empirical numbers (owner's Debian 13 / i7-1355U, num_threads = 4):
 #   - first-chunk:   ~68 ms steady-state (warm tts handle, single sentence)
 #   - cold-load:    ~1.1 s on first SPEAK (onnxruntime model open + warmup)
 # §13 quality-tier carve-out: piper is exempt from the SPEC §1 ≤30 ms p99
@@ -54,8 +51,10 @@
 #                          espeak-ng-data/
 #
 # The voice name advertised by ListVoices is the .onnx STEM (e.g.
-# "en_US-amy-low" — NOT the bundle directory name). Re-fetch a voice from the
-# sherpa-onnx releases page (tts-models tag, vits-piper-* assets).
+# "en_US-amy-low" — NOT the bundle directory name). Catalog model assets
+# (voicego plugin install piper / voicego plugin asset install piper) provide
+# the curated bundles hosted on the Ravino/voicego-engine-piper voicepacks-v1
+# release; user-supplied VITS bundles with the same layout also work.
 #
 # Empty probes ~/.local/share/voicego/models first, then the legacy
 # /tmp/sherpapiper and system directories (/usr/share/voicego/piper-models,
@@ -75,9 +74,11 @@ models_path = ""
 # explicit voice; a name not present in the catalogue fails init.
 # default_voice = "en_US-amy-low"
 
-# Install lower-tier models for faster inference. Models live at sherpa-onnx
-# tts-models releases (github.com/k2-fsa/sherpa-onnx/releases, tag tts-models).
-# Bundle layout the plugin expects (tarball auto-extracts to this shape):
+# Install lower-tier models for faster inference. Catalog model assets are
+# served from the immutable Ravino/voicego-engine-piper voicepacks-v1 release
+# (repacked from the rhasspy piper-voices / k2-fsa sherpa-onnx tts-models
+# bundles, format tar.gz, asset version 1.1.0). Bundle layout the plugin
+# expects (each catalog archive auto-extracts to this shape):
 #
 #   <models_path>/vits-piper-<lang>_<COUNTRY>-<voice>-<tier>/
 #     <voice>.onnx
@@ -85,20 +86,20 @@ models_path = ""
 #     tokens.txt
 #     espeak-ng-data/
 #
+# Catalog provisioning (recommended):
+#     voicego plugin install piper --yes
+#     voicego plugin asset install piper --asset ru_RU-irina-medium --yes
+# Or download an archive manually, for example:
+#     wget -P ~/.local/share/voicego/models/ \
+#       https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/en_US-amy-low-1.1.0.tar.gz
+#     tar -C ~/.local/share/voicego/models -xzf \
+#       ~/.local/share/voicego/models/en_US-amy-low-1.1.0.tar.gz
+#
 # Tier availability per language is upstream-driven, NOT a free knob:
 #   - English (en_US): amy ships in low (16 kHz) + medium (22.05 kHz). low is
-#     the speed sweet spot — install:
-#         wget -P ~/.local/share/voicego/models/ \
-#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
-#         tar -C ~/.local/share/voicego/models -xjf \
-#           ~/.local/share/voicego/models/vits-piper-en_US-amy-low.tar.bz2
-#   - Russian (ru_RU): denis / dmitri / irina / ruslan are MEDIUM-ONLY upstream.
-#     No "low" or "x_low" tier is published — denis-medium (22.05 kHz, ~64 MB)
-#     is the smallest Russian Piper bundle that exists. Install:
-#         wget -P ~/.local/share/voicego/models/ \
-#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-denis-medium.tar.bz2
-#         tar -C ~/.local/share/voicego/models -xjf \
-#           ~/.local/share/voicego/models/vits-piper-ru_RU-denis-medium.tar.bz2
+#     the speed sweet spot.
+#   - Russian (ru_RU): dmitri / irina are MEDIUM-ONLY upstream (22.05 kHz,
+#     ~64 MB).
 #
 # The "low" / "x_low" / "medium" / "high" tier suffix is part of the bundle
 # directory name AND the .onnx stem. Plugin auto-detects bundles on next start;
@@ -219,12 +220,11 @@ provider = "cpu"
 #          medium (22.05 kHz, ~63 MB):    warm ~110 ms, cold ~1.6 s
 #          high   (22.05 kHz, ~115 MB):   warm ~180 ms, cold ~2.5 s
 #      For screen-reader use the "low" tier is the speed/quality sweet spot;
-#      "x_low" is worth trying on slow CPUs (RPi-class boards). Models live
-#      at github.com/k2-fsa/sherpa-onnx/releases under tts-models tag, asset
-#      pattern: vits-piper-<lang>_<COUNTRY>-<voice>-<tier>.tar.bz2.
-#      Install into models_path with:
-#          tar -C ~/.local/share/voicego/models -xjf vits-piper-*.tar.bz2
-#      The plugin auto-detects bundles on next start.
+#      "x_low" is worth trying on slow CPUs (RPi-class boards). Catalog
+#      models come from the Ravino/voicego-engine-piper voicepacks-v1 release
+#      (pattern <id>-1.1.0.tar.gz, single top-level vits-piper-<id>/ dir).
+#      Install with `voicego plugin install piper --yes` or extract an archive
+#      into models_path; the plugin auto-detects bundles on next start.
 #
 #   4. Preload. With preload_voices warming the catalogue (the shipped
 #      default), the first SPEAK after process start IS warm — no cold-load

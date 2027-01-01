@@ -112,6 +112,10 @@ def _data_specs(engine: str, seed: int = 0) -> dict[str, dict[str, object]]:
     return specs
 
 
+def _piper_assets() -> list[dict[str, object]]:
+    return metadata.plugin_assets("piper", artifact_specs=_data_specs("piper"))
+
+
 def _host_requirements() -> dict[str, object]:
     return {
         "os": "linux",
@@ -215,10 +219,10 @@ class HostRequirementsTest(unittest.TestCase):
 
 class DescriptorTest(unittest.TestCase):
     def _descriptor(self) -> dict[str, object]:
-        return copy.deepcopy(metadata.PIPER_MODEL_ASSETS[0])
+        return copy.deepcopy(_piper_assets()[0])
 
     def test_curated_piper_descriptors(self) -> None:
-        descriptors = metadata.plugin_assets("piper")
+        descriptors = _piper_assets()
         self.assertEqual(
             [d["id"] for d in descriptors],
             [
@@ -231,44 +235,28 @@ class DescriptorTest(unittest.TestCase):
         )
         self.assertEqual([d["recommended"] for d in descriptors], [True, False, False, False, False])
         self.assertEqual([d["license_class"] for d in descriptors], ["unknown"] * 5)
-        self.assertEqual(descriptors[0]["artifacts"][0]["sha256"], "1fc0f54e5e084fe287c07909f2f6e0ba6d857864cf800e3ab80286a4e8233008")
-        self.assertEqual(descriptors[0]["artifacts"][0]["size"], 67153308)
-        self.assertEqual(descriptors[1]["artifacts"][0]["sha256"], "c70f5284a09a7fd4ed203b39b2ff51cac1432b422b852eb647b481dade3cf639")
-        self.assertEqual(descriptors[1]["artifacts"][0]["size"], 67095344)
-        self.assertEqual(descriptors[0]["artifacts"][0]["variant"], "linux-amd64")
-        self.assertEqual(descriptors[1]["artifacts"][0]["variant"], "linux-amd64")
-        added = {
-            "en_US-lessac-medium": (
-                "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
-                67230653,
-            ),
-            "ru_RU-dmitri-medium": (
-                "c86d0803737de13d441923ff3b3f309482fab8d7af3ec85949942809eb9a3660",
-                67188551,
-            ),
-            "de_DE-thorsten-medium": (
-                "50487d9c95fdf2191f31d2588569381063ba1591dcd4c7d4bdd30f12b2191714",
-                67214254,
-            ),
-        }
+        specs = _data_specs("piper")
         for descriptor in descriptors:
             common.validate_asset_descriptor(descriptor, str(descriptor["id"]))
+            spec = specs[descriptor["id"]]
             artifact = descriptor["artifacts"][0]
             self.assertEqual(artifact["host_requirements"], {"os": "any", "arch": "any"})
-            self.assertEqual(artifact["format"], "tar.bz2")
+            self.assertEqual(artifact["format"], "tar.gz")
             self.assertEqual(descriptor["requires_plugin"], ">=1.1.0 <2.0.0")
-            if descriptor["id"] in added:
-                sha, size = added[descriptor["id"]]
-                self.assertEqual(artifact["variant"], "universal")
-                self.assertEqual(artifact["os"], "any")
-                self.assertEqual(artifact["arch"], "any")
-                self.assertEqual(artifact["sha256"], sha)
-                self.assertEqual(artifact["size"], size)
-                self.assertTrue(
-                    artifact["url"].endswith(
-                        f"/vits-piper-{descriptor['id']}.tar.bz2"
-                    )
-                )
+            self.assertEqual(descriptor["asset_version"], "1.1.0")
+            self.assertEqual(descriptor["source_url"], metadata.PIPER_MODEL_SOURCE_URL)
+            self.assertEqual(descriptor["source_revision"], "voicepacks-v1")
+            self.assertEqual(descriptor["build_recipe"], "piper-model-release-v1")
+            self.assertEqual(artifact["variant"], "data")
+            self.assertEqual(artifact["os"], "any")
+            self.assertEqual(artifact["arch"], "any")
+            self.assertEqual(artifact["sha256"], spec["sha256"])
+            self.assertEqual(artifact["size"], spec["size"])
+            self.assertEqual(
+                artifact["url"],
+                "https://github.com/Ravino/voicego-engine-piper/releases/download/"
+                f"voicepacks-v1/{descriptor['id']}-1.1.0.tar.gz",
+            )
 
     def test_rejects_runtime_and_unknown_fields(self) -> None:
         for field, value in [
@@ -315,7 +303,7 @@ class DescriptorTest(unittest.TestCase):
 
 class ManifestTest(unittest.TestCase):
     def test_schema1_assetless_manifests(self) -> None:
-        piper_descriptors = metadata.plugin_assets("piper")
+        piper_descriptors = _piper_assets()
         # Frozen schema-1 manifest shape remains accepted for legacy plugins.
         espeak = _legacy_espeak_schema1_manifest()
         common.validate_manifest(espeak)
@@ -463,13 +451,13 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(kind["install_options"]["properties"]["variant"]["enum_source"], "artifacts.variant")
         self.assertEqual(kind["install_options"]["properties"]["initial_default"]["default"], True)
         common.validate_manifest(manifest)
-        common.validate_plugin_assets_against_manifest(metadata.plugin_assets("piper"), manifest, "piper")
+        common.validate_plugin_assets_against_manifest(_piper_assets(), manifest, "piper")
 
         old = copy.deepcopy(manifest)
         old["plugin_version"] = "1.0.0"
         # No descriptor is applicable to 1.0.0, so the schema-2 manifest fails.
         with self.assertRaises(common.CatalogError):
-            common.validate_plugin_assets_against_manifest(metadata.plugin_assets("piper"), old, "piper")
+            common.validate_plugin_assets_against_manifest(_piper_assets(), old, "piper")
         with self.assertRaises(common.CatalogError):
             common.validate_plugin_assets_against_manifest([], manifest, "piper")
 
@@ -622,7 +610,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_multi_version_descriptors_select_matching_version(self) -> None:
         manifest = metadata.manifest_metadata("piper", "1.2.0", "testrev", _files("piper"))
-        descriptors = metadata.plugin_assets("piper")
+        descriptors = _piper_assets()
         old_desc = copy.deepcopy(descriptors[0])
         old_desc["id"] = "piper-1.1-model"
         old_desc["requires_plugin"] = ">=1.1.0 <1.2.0"
@@ -782,7 +770,7 @@ class ManifestTest(unittest.TestCase):
 class LayoutPinTest(unittest.TestCase):
     def _manifest_and_descriptor(self) -> tuple[dict[str, object], dict[str, object]]:
         manifest = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
-        descriptor = copy.deepcopy(metadata.plugin_assets("piper")[0])
+        descriptor = copy.deepcopy(_piper_assets()[0])
         return manifest, descriptor
 
     def test_layout_pin_refinement_accepted(self) -> None:
@@ -1026,7 +1014,12 @@ class CatalogTest(unittest.TestCase):
         espeak = metadata.manifest_metadata("espeak", "1.0.0", "testrev", _files("espeak"))
         return builder.build_catalog_doc(
             [
-                _result("piper", piper, metadata.ENGINE_META["piper"]["catalog_tags"]),
+                _result(
+                    "piper",
+                    piper,
+                    metadata.ENGINE_META["piper"]["catalog_tags"],
+                    data_artifacts=_data_specs("piper"),
+                ),
                 _result(
                     "piper-streaming",
                     piper_streaming,
@@ -1060,7 +1053,10 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(catalog["requires_manifest_schema"], 2)
         self.assertEqual(catalog["generated_at"], "2026-12-23T00:00:00Z")
         plugins = catalog["plugins"]
-        self.assertEqual(plugins["piper"]["assets"], metadata.plugin_assets("piper"))
+        self.assertEqual(
+            plugins["piper"]["assets"],
+            metadata.plugin_assets("piper", artifact_specs=_data_specs("piper")),
+        )
         self.assertEqual(
             plugins["piper-streaming"]["assets"],
             metadata.plugin_assets(
@@ -1599,7 +1595,12 @@ class CatalogTest(unittest.TestCase):
             piper = metadata.manifest_metadata("piper", "1.1.0", "testrev", _files("piper"))
             rhvoice = metadata.manifest_metadata("rhvoice", "1.0.0", "testrev", _files("rhvoice"))
             return [
-                _result("piper", piper, metadata.ENGINE_META["piper"]["catalog_tags"]),
+                _result(
+                    "piper",
+                    piper,
+                    metadata.ENGINE_META["piper"]["catalog_tags"],
+                    data_artifacts=_data_specs("piper"),
+                ),
                 _result(
                     "rhvoice",
                     rhvoice,

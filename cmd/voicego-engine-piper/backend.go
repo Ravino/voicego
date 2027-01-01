@@ -1,3 +1,5 @@
+//go:build !piper_real
+
 package main
 
 import (
@@ -6,10 +8,10 @@ import (
 )
 
 // backend is the narrow FFI seam separating the engine's serializer + per-voice
-// LRU from the sherpa-onnx OfflineTts FFI. The real backend (backend_real.go,
-// build tag piper_real) drives sherpa-onnx-go-linux; the default backend
-// (backend_stub.go) is a pure-Go fake so the binary + unit tests build + run on
-// CI hosts without libsherpa-onnx-c-api.so / libonnxruntime.so.
+// LRU from the piper backend. The real backend (native.go / engine_native.go, build tag
+// piper_real) links the external C ABI static library libpiper_tts.a; the
+// default backend (backend_stub.go) is a pure-Go fake so the binary + unit
+// tests build + run on CI hosts without the engine staticlib/runtime libs.
 //
 // THREADING — sherpa-onnx OfflineTts.GenerateWithCallback fires the
 // per-segment callback SYNCHRONOUSLY on the calling goroutine (DIFFERENT from

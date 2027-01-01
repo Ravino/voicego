@@ -9,7 +9,7 @@ on:
     workflow_call:
         inputs:
             target:
-                description: Planner data target (core, granit, lumen, ..., piper-streaming)
+                description: Planner data target (core, espeak, rhvoice, piper, granit, ..., piper-streaming)
                 required: true
                 type: string
             engines:
@@ -69,6 +69,7 @@ jobs:
                       "core": {"espeak-ng", "newfon"},
                       "espeak": {"espeak"},
                       "rhvoice": {"rhvoice"},
+                      "piper": {"piper"},
                       "granit": {"granit"},
                       "lumen": {"lumen"},
                       "vesper": {"vesper"},
@@ -172,6 +173,13 @@ jobs:
                         --lock plugins/upstreams.lock.json \
                         --cache-dir build/pins/cache \
                         --out build/data-assets/rhvoice
+                      ;;
+                    piper)
+                      mkdir -p build/data-assets/piper
+                      python3 -B scripts/build_piper_voice_assets.py build-catalog \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out build/data-assets/piper
                       ;;
                     granit)
                       mkdir -p build/data-assets/granit

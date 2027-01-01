@@ -23,8 +23,9 @@
 #   rhvoice    (optional out-of-core plugin) normalized external engine
 #              input in RHVOICE_ENGINE_DIR: include/rhvoice_tts.h +
 #              libRHVoice_tts.a
-#   piper      (optional out-of-core plugin) piper_real:
-#              github.com/k2-fsa/sherpa-onnx-go-linux in the module cache
+#   piper      (optional out-of-core plugin) normalized external engine
+#              input in PIPER_ENGINE_DIR: include/piper_tts.h +
+#              libpiper_tts.a + lib/ runtime libraries
 #
 # Exit codes:
 #   0  all requested prerequisites are present
@@ -194,13 +195,23 @@ check_rhvoice() {
 }
 
 check_piper() {
-    local dir
-    dir="$(cd "${REPO}" && GOPROXY=off "${GO_BIN}" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux 2>/dev/null || true)"
-    if [ -n "${dir}" ] && [ -d "${dir}" ]; then
-        echo "ok:      piper_real (optional out-of-core plugin): module github.com/k2-fsa/sherpa-onnx-go-linux present (${dir})"
+    local dir="${PIPER_ENGINE_DIR:-}"
+    if [ -z "${dir}" ]; then
+        echo "MISSING: piper_real: PIPER_ENGINE_DIR not set (normalized external engine release input)"
+        return 3
+    fi
+    local missing=()
+    [ -f "${dir}/include/piper_tts.h" ] || missing+=("header include/piper_tts.h")
+    [ -f "${dir}/libpiper_tts.a" ] || [ -f "${dir}/lib/libpiper_tts.a" ] || missing+=("staticlib libpiper_tts.a")
+    local lib
+    for lib in libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so libonnxruntime.so libstdc++.so.6 libgcc_s.so.1; do
+        [ -f "${dir}/lib/${lib}" ] || missing+=("lib/${lib}")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      piper_real: normalized external engine input present (${dir})"
         return 0
     fi
-    echo "MISSING: piper_real (optional out-of-core plugin): module github.com/k2-fsa/sherpa-onnx-go-linux not in module cache (run 'go mod download github.com/k2-fsa/sherpa-onnx-go-linux')"
+    echo "MISSING: piper_real: $(join_semi "${missing[@]}") in ${dir} (run scripts/resolve_plugin_inputs.py engine --engine piper)"
     return 3
 }
 

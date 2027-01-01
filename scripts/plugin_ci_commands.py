@@ -65,7 +65,7 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "smoke": [],
     },
     "piper": {
-        "resolver": ("piper", "piper"),
+        "resolver": ("engine", "piper"),
         "packages": [],
         "commands": [
             ["make", "piper-install-test"],
@@ -175,20 +175,6 @@ def engine_test_scripts(repo: Path, engine: str) -> list[Path]:
     return matched
 
 
-def _go_modcache(repo: Path) -> Path:
-    proc = subprocess.run(
-        ["go", "env", "GOMODCACHE"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise CommandError(
-            f"go env GOMODCACHE failed: {(proc.stderr or proc.stdout).strip()[-300:]}"
-        )
-    return Path(proc.stdout.strip())
-
-
 def prepare_engine(engine: str, *, arch: str, repo: Path, cache_dir: Path) -> dict[str, Any]:
     spec = engine_spec(engine)
     resolver, resolved_engine = spec["resolver"]
@@ -196,38 +182,6 @@ def prepare_engine(engine: str, *, arch: str, repo: Path, cache_dir: Path) -> di
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
-    if resolver == "piper":
-        if arch == "amd64":
-            go_arch = "x86_64"
-        elif arch == "arm64":
-            go_arch = "aarch64"
-        else:
-            raise CommandError(f"unsupported piper arch {arch!r}")
-        src = (
-            _go_modcache(repo)
-            / "github.com"
-            / "k2-fsa"
-            / "sherpa-onnx-go-linux@v1.13.2"
-            / "lib"
-            / f"{go_arch}-unknown-linux-gnu"
-        )
-        if not src.is_dir():
-            raise CommandError(
-                f"missing sherpa-onnx Go module libraries at {src}; run go mod download first"
-            )
-        for child in src.iterdir():
-            if child.is_dir():
-                shutil.copytree(child, out / child.name, dirs_exist_ok=True)
-            else:
-                shutil.copy2(child, out / child.name)
-        for lib in (
-            "libonnxruntime.so",
-            "libsherpa-onnx-c-api.so",
-            "libsherpa-onnx-cxx-api.so",
-        ):
-            if not (out / lib).is_file():
-                raise CommandError(f"piper input copy is missing {lib}")
-        return {"engine": engine, "resolver": resolver, "out": str(out)}
     cmd = [
         sys.executable,
         "-B",

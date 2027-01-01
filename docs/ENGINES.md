@@ -218,24 +218,35 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper/<version>/voicego-engine-piper`
   with flat activation symlink `.../plugins/voicego-engine-piper` (managed
-  catalog install); the legacy schema-2 installer stages
+  catalog install); the frozen legacy pre-1.2.0 installer stages
   `.../plugins/piper/voicego-engine-piper` with private libs in
   `.../plugins/piper/lib/` and the same flat activation symlink (not in core
   release packages)
-- **Build tag:** `piper_real` (default build links a stub for CI)
-- **Links:** `libsherpa-onnx-c-api.so` + `libonnxruntime.so` (and bundled
-  runtime libs as needed) ship privately with the plugin — inside the managed
-  version directory's `lib/`, or `plugins/piper/lib/` for the legacy schema-2
-  installer; no system install needed)
-- **Source:** `cmd/voicego-engine-piper/`, doc-comment `doc.go`
+- **Build tag:** `linux && piper_real && cgo` (default build links a pure-Go
+  stub for CI). Plugin version 1.2.0 links the pinned external static C ABI
+  wrapper (`include/piper_tts.h`, `libpiper_tts.a`) from
+  `Ravino/voicego-engine-piper` release `v0.1.0` (pin
+  `ada7419e8e946ffcb1ff3a29344009f52017d861`) via
+  `cmd/voicego-engine-piper/build_bundle.py` / `build_native.sh` against a
+  normalized resolver input; the builder runs inside the Debian 11 builder
+  with the declared runtime-library link flags. Both are optional outside
+  `make gate`.
+- **Links:** the five declared runtime libraries
+  (`libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`,
+  `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`) ship privately in
+  `lib/` inside the managed version directory (or `plugins/piper/lib/` for the
+  legacy schema-2 installer); `$ORIGIN/lib` RUNPATH resolves them and no
+  system install is needed. No TTS library is linked into `voicegod`.
+- **Source:** `cmd/voicego-engine-piper/` (thin plugin), doc-comment
+  `doc.go`; external engine repo `Ravino/voicego-engine-piper`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
-  (the legacy installer generates `~/.config/voicego/engines/piper.toml` with
-  an absolute `models_path`, default `~/.local/share/voicego/models`;
-  schema-2 binding seeds never replace a present `models_path` (a fresh
-  catalog install keeps the template's `models_path = ""` as `key_present`),
-  and the bundled template leaves `default_voice` and `default_language`
-  commented out so model-asset seed rules can set them when absent, blank or
-  placeholder)
+  (catalog install seeds `~/.config/voicego/engines/piper.toml`; the frozen
+  legacy installer generates one with an absolute `models_path`, default
+  `~/.local/share/voicego/models`; schema-2 binding seeds never replace a
+  present `models_path` (a fresh catalog install keeps the template's
+  `models_path = ""` as `key_present`), and the bundled template leaves
+  `default_voice` and `default_language` commented out so model-asset seed
+  rules can set them when absent, blank or placeholder)
 
 ### Latency
 
@@ -283,22 +294,26 @@ unless forced. Asset selections and `--install-option` apply only at
 install/asset time; runtime parameters stay in the engine TOML, `voicego ctl`
 and SSIP. The old `plugin model` commands and `--model`/`--all-models`/
 `--no-models` flags are removed with no backward compatibility. The current
-schema-2 catalog lists five models: `ru_RU-irina-medium` (recommended,
-Russian Irina
-medium, ~67 MB) and `en_US-amy-low` (English Amy low, ~67 MB), plus the
-2.8-line additions `en_US-lessac-medium`, `ru_RU-dmitri-medium` and
+schema-2 catalog lists five models with asset version 1.1.0:
+`ru_RU-irina-medium` (recommended, Russian Irina medium, ~67 MB) and
+`en_US-amy-low` (English Amy low, ~67 MB), plus the 2.8-line additions
+`en_US-lessac-medium`, `ru_RU-dmitri-medium` and
 `de_DE-thorsten-medium` (not recommended, so defaults stay unchanged;
-arch-neutral `universal` variant), all from the
-k2-fsa/sherpa-onnx `tts-models` tag; each descriptor carries upstream
-`MODEL_CARD` license metadata displayed by the CLI, without blocking gates.
-Archives are cached and verified by SHA-256; asset state is tracked in
+arch-neutral `universal` variant). The immutable archives are hosted on the
+`Ravino/voicego-engine-piper` `voicepacks-v1` release (Option B; catalog URLs
+point directly at the engine repository release) and verified and
+deterministically repacked by `scripts/build_piper_voice_assets.py`
+(recipe `piper-model-release-v1`); each descriptor keeps upstream `MODEL_CARD`
+license metadata displayed by the CLI, without blocking gates. Archives are
+cached and verified by SHA-256; asset state is tracked in
 `$XDG_STATE_HOME/voicego/assets/piper.json`. `--offline` uses verified cached
 archives/catalog only. Local model trees created by 2.7.x are reported
-`unmanaged` and left alone; `cmd/voicego-engine-piper/build_bundle.py` now
-emits schema-2 local bundles like the catalog piper bundles. You can still
-place your own VITS bundles (`.onnx` plus
-`tokens.txt` and `espeak-ng-data/`) under `models_path` manually (see
-[`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
+`unmanaged` and left alone; `cmd/voicego-engine-piper/build_bundle.py` emits
+schema-2 local bundles like the catalog piper bundles, while the legacy
+pre-1.2.0 in-repo recipes (`build_bundle_legacy.py`, `install-linux.sh`,
+`piper-models` lock entry) stay frozen. You can still place your own VITS
+bundles (`.onnx` plus `tokens.txt` and `espeak-ng-data/`) under `models_path`
+manually (see [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 
 ### Known limitations
 

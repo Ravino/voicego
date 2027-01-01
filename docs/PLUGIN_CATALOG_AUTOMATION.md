@@ -157,9 +157,9 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The current lock is fully pinned: 24 entries (including the external
+  valid. The current lock is fully pinned: 30 entries (including the external
   `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`, `tremola` and `newfon` engine
-  entries and their voice-pack data entries), 33 inputs, 65 expected outputs, 0 `needs_pin`;
+  entries and their voice-pack data entries), 33 inputs, 96 expected outputs, 0 `needs_pin`;
   validation with `--require-pinned` passes:
 
   ```sh
@@ -187,7 +187,11 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   voice-pack data (`espeak-voice-packs`, recipe
   `espeak-voice-pack-release-v1`; the frozen legacy `espeak-data` entry with
   recipe `espeak-classic-data-build-v1` stays dual-accepted during the
-  deprecation window), `espeak-ng-data` (recipe
+  deprecation window), external Piper engine releases (`piper-engine`, recipe
+  `piper-engine-release-v1`) and model data (`piper-voice-packs`, recipe
+  `piper-model-release-v1`; the archives stay hosted on the engine repository
+  `voicepacks-v1` release, Option B, and the frozen legacy `piper-models`
+  entry stays dual-accepted), `espeak-ng-data` (recipe
   `espeak-ng-data-build-v1`), `newfon-rulex-data` (recipe
   `newfon-rulex-data-build-v1`), the Granit, Lumen, Vesper, Zarya, Kadet, Largo
   and Tremola voice-pack release assets pinned from each repository's
@@ -297,11 +301,14 @@ checkout in the main repository:
   `piper` and `piper-streaming` while their existing in-repo lock entries and
   recipes stay frozen and dual-accepted; the new `*-engine`/`*-voice-packs`
   entries are added per engine in the migration phases. Phase 1 migrated
-  `espeak`; Phase 2 migrates `rhvoice`: `rhvoice-engine` +
-  `rhvoice-voice-packs` are live, the thin plugin 1.1.0 links the static
-  `libRHVoice_tts.a` C ABI wrapper with no bundled shared library, and the
-  legacy `rhvoice-source`/`rhvoice-data` entries, recipes and build scripts
-  remain frozen and dual-accepted.
+  `espeak`; Phase 2 migrated `rhvoice`; Phase 3 migrates `piper`:
+  `piper-engine` + `piper-voice-packs` are live, the thin plugin 1.2.0 links
+  the static `libpiper_tts.a` C ABI wrapper plus its five declared runtime
+  libraries under `lib/`, and the legacy `piper-models`/in-repo
+  Go-module-sherpa source recipes and build scripts remain frozen and
+  dual-accepted. `piper` model archives stay hosted on
+  `Ravino/voicego-engine-piper` `voicepacks-v1` (Option B), so the catalog
+  stages only `piper-data-manifest.json` and points data URLs at that release.
 - **Pinning procedure.** On a reviewed bump run:
   `python3 scripts/pin_engine_release.py --engine granit --ref vX.Y.Z
   --commit <40-hex> --from-dir <downloaded-release-dir> --write-lock`
@@ -601,8 +608,8 @@ The legacy full-run description below remains the reference checklist for
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (24 entries, 33
-   inputs, 65 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen`,
+   `scripts/plugin_upstreams.py validate --require-pinned` (30 entries, 33
+   inputs, 96 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen`,
    `vesper`, `zarya`, `kadet`, `largo`, `tremola` and `newfon` build-revision lock
    cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
@@ -619,9 +626,10 @@ The legacy full-run description below remains the reference checklist for
    (glibc 2.31) container
    (`contrib/build/builder-images.lock`, `--network none`, `--read-only`
    workdir mount). It builds the native libraries and cgo engine plugins,
-   emits schema-2 bundles (classic espeak 1.0.2, RHVoice 1.0.2, piper 1.1.0,
-   espeak-ng 1.0.0, newfon 0.6.0 external staticlib, kadet 1.0.0 external
-   staticlib, tremola 1.0.1 external staticlib) and the schema-2 `granit`
+   emits schema-2 bundles (classic espeak 1.1.0, RHVoice 1.1.0, piper 1.2.0
+   external staticlibs, espeak-ng 1.0.0, newfon 0.6.0 external staticlib,
+   kadet 1.0.0 external staticlib, tremola 1.0.1 external staticlib) and the
+   schema-2 `granit`
    1.0.0 pilot bundle (pinned
    `libgranit_tts.a`, static `-static-libgcc`),
    runs `scripts/elf_audit.py` to produce
@@ -637,17 +645,20 @@ The legacy full-run description below remains the reference checklist for
    (RHVoice `voicepacks-v1` language + 18 voice assets verified and
    deterministically repacked by `build_rhvoice_voice_assets.py`, classic
    eSpeak `voicepacks-v1` data verified and deterministically repacked by
-   `build_espeak_voice_assets.py`, `espeak-ng-data`, `newfon-rulex-data`, and
-   the Granit, Lumen, Vesper, Zarya, Kadet, Largo and Tremola voice-pack
-   release archives), runs the deterministic data recipes
-   (`rhvoice-voice-pack-release-v1`, `espeak-voice-pack-release-v1`,
+   `build_espeak_voice_assets.py`, Piper `voicepacks-v1` model archives
+   verified and deterministically repacked by `build_piper_voice_assets.py`
+   into `piper-data-manifest.json` with URLs left on the engine release,
+   `espeak-ng-data`, `newfon-rulex-data`, and the Granit, Lumen, Vesper,
+   Zarya, Kadet, Largo and Tremola voice-pack release archives), runs the
+   deterministic data recipes (`rhvoice-voice-pack-release-v1`,
+   `espeak-voice-pack-release-v1`, `piper-model-release-v1`,
    `espeak-ng-data-build-v1`,
    `newfon-rulex-data-build-v1`, `granit-voice-pack-release-v1`,
    `lumen-voice-pack-release-v1`, `vesper-voice-pack-release-v1`,
    `zarya-voice-pack-release-v1`, `kadet-voice-pack-release-v1`,
    `largo-voice-pack-release-v1`, `tremola-voice-pack-release-v1`), validates
    every data manifest (`rhvoice-data-manifest.json`,
-   `espeak-data-manifest.json`,
+   `espeak-data-manifest.json`, `piper-data-manifest.json`,
    `granit-voice-data-manifest.json`, `lumen-voice-data-manifest.json`,
    `vesper-voice-data-manifest.json`, `zarya-voice-data-manifest.json`,
    `kadet-voice-data-manifest.json`, `largo-voice-data-manifest.json` and
@@ -692,9 +703,12 @@ The legacy full-run description below remains the reference checklist for
    incompatible with unmet reasons and installation refuses before download.
    Any smoke failure blocks signing and publication. Piper model assets
    declare arch-neutral `host_requirements` (`any`/`any`) and are mounted for
-   every positive row; the three models added in the 2.8-line refresh use
-   the `universal` variant while the two existing models keep their
-   `linux-amd64` label.
+   every positive row; the classic piper smoke fetches only the recommended
+   `ru_RU-irina-medium-1.1.0.tar.gz` archive from the engine repository
+   `voicepacks-v1` release, while the smoke catalog rewriter keeps external
+   model descriptors off the local catalog asset server. The three models
+   added in the 2.8-line refresh use the `universal` variant while the two
+   existing models keep their `linux-amd64` label.
 5. **`sign-publish` (protected `plugin-catalog` environment, `contents: write`):**
    requires human reviewer approval and the environment secret. It downloads
    the staged artifacts, resolves the pinned inputs again, reproduces the data
@@ -894,8 +908,8 @@ Default policy for this phase:
 As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
-deterministic archives, real fully pinned upstream lock entries (now 24
-entries, 33 inputs, 65 expected outputs, 0 `needs_pin`),
+deterministic archives, real fully pinned upstream lock entries (now 30
+entries, 33 inputs, 96 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the

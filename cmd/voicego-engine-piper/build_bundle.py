@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Build a self-contained voicego-engine-piper release bundle.
 
-The bundle contains the plugin binary linked with the piper_real tag, its
-sherpa-onnx/onnxruntime shared libraries and their non-glibc closure under
-lib/ (resolved through $ORIGIN/lib), the example engine config, both
-third-party licenses and a schema-2 plugin.json manifest. Voice models are NOT
-bundled: they are supplied by the user and referenced from the generated
-engine config.
+The bundle contains the plugin binary linked with the ``piper_real`` tag
+against the pinned external piper C ABI staticlib (``libpiper_tts.a``), the
+five declared runtime libraries under ``lib/``, the example engine config, the
+main and engine license texts (root LICENSE and ``licenses/*.txt``), and a
+schema-2 ``plugin.json`` manifest with the Piper model data asset contract.
+Piper VITS models are separate catalog data assets installed under
+``models_path`` and are never included in the plugin archive.
 
-The output directory must be absent or empty unless --force is given.
+The engine input directory must be normalized: ``include/piper_tts.h``,
+``libpiper_tts.a`` (top level or ``lib/``), declared runtime libraries under
+``lib/``, root ``LICENSE`` and ``licenses/*.txt``/``*.md``. CLI executables,
+docs, configs and upstream sources from the release tarball are stripped by the
+resolver and must not be present.
 """
 from __future__ import annotations
 
@@ -22,27 +27,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parents[2] / "scripts"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = REPO_ROOT / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import engine_staticlib_audit as esa  # noqa: E402
 import native_bundle_common as native  # noqa: E402
 
 ENGINE = "piper"
 PLUGIN_BIN = "voicego-engine-piper"
 EXAMPLE_CONFIG = "piper.example.toml"
-ONNXRUNTIME_LICENSE = "onnxruntime-LICENSE.txt"
-SHERPA_LICENSE = "sherpa-onnx-LICENSE.txt"
+ENGINE_LICENSE = "LICENSE-ENGINE.txt"
 PACKAGE = "./cmd/voicego-engine-piper"
-SHERPA_MODULE = "github.com/k2-fsa/sherpa-onnx-go-linux"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-piper/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.1.1"
-LIB_FILES = (
-    "libsherpa-onnx-c-api.so",
-    "libsherpa-onnx-cxx-api.so",
-    "libonnxruntime.so",
-)
-MAIN_LIBS = ("libsherpa-onnx-c-api.so", "libonnxruntime.so")
+PLUGIN_VERSION_FALLBACK = "1.2.0"
 
 
 class BuildError(Exception):
@@ -68,7 +67,7 @@ def run_checked(argv: list[str], *, cwd: Path, env: dict[str, str], what: str) -
         raise BuildError(f"cannot run {what}: {exc}") from exc
     if proc.returncode != 0:
         output = (proc.stdout or "").strip()
-        tail = "\n".join(output.splitlines()[-15:])
+        tail = "\n".join(output.splitlines()[-20:])
         raise BuildError(f"{what} failed (exit {proc.returncode}):\n{tail}")
     return proc
 
@@ -97,21 +96,11 @@ def _valid_goroot(path: Path) -> bool:
 
 
 def default_tmp_dir(repo_root: Path) -> Path:
-    """Return the early build-step scratch dir under the project tmp root.
-
-    Uses scripts/vg_tmp.py (which validates the safe path and respects
-    TEST_TMP_ROOT / TMPDIR overrides) when importable, falling back to an
-    explicit TMPDIR or ``<repo>/tmp/.py``.
-    """
     try:
         import vg_tmp  # type: ignore[import-not-found]
     except ImportError:
         override = os.environ.get("TMPDIR")
-        root = (
-            _absolute(override)
-            if override
-            else _absolute(repo_root) / "tmp" / ".py"
-        )
+        root = _absolute(override) if override else _absolute(repo_root) / "tmp" / ".py"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         return root
     return vg_tmp.tmp_root()
@@ -122,6 +111,7 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["TZ"] = "UTC"
+    env["SOURCE_DATE_EPOCH"] = "0"
     env.pop("LANGUAGE", None)
     env["TMPDIR"] = str(tmp_dir)
     env["CGO_ENABLED"] = "1"
@@ -144,138 +134,24 @@ def build_env(repo_root: Path, go_path: Path, tmp_dir: Path) -> dict[str, str]:
     return env
 
 
-def module_version(repo_root: Path) -> str:
-    text = (repo_root / "go.mod").read_text(encoding="utf-8")
-    match = re.search(rf"^\s*{re.escape(SHERPA_MODULE)}\s+(v\S+)", text, re.MULTILINE)
-    if not match:
-        raise BuildError(f"go.mod does not require {SHERPA_MODULE}")
-    return match.group(1)
-
-
-def arch_lib_subdir() -> str:
-    machine = platform.machine().lower()
-    mapping = {
-        "x86_64": "x86_64-unknown-linux-gnu",
-        "amd64": "x86_64-unknown-linux-gnu",
-        "aarch64": "aarch64-unknown-linux-gnu",
-        "arm64": "aarch64-unknown-linux-gnu",
-        "armv7l": "arm-unknown-linux-gnueabihf",
-        "arm": "arm-unknown-linux-gnueabihf",
-    }
-    if machine not in mapping:
-        raise BuildError(f"unsupported build host architecture for sherpa-onnx: {machine}")
-    return mapping[machine]
-
-
-def gomodcache_candidates(repo_root: Path, go_path: Path, env: dict[str, str]) -> list[Path]:
-    candidates: list[Path] = []
-    if os.environ.get("GOMODCACHE"):
-        candidates.append(_absolute(os.environ["GOMODCACHE"]))
-    for base in (
-        env.get("GOPATH"),
-        str(repo_root / ".toolchain/gopath"),
-        str(Path.home() / "go"),
-    ):
-        if base:
-            candidates.append(Path(base) / "pkg/mod")
-    try:
-        proc = subprocess.run(
-            [str(go_path), "env", "GOMODCACHE"],
-            cwd=str(repo_root),
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            candidates.append(Path(proc.stdout.strip()))
-    except OSError:
-        pass
-    seen: set[Path] = set()
-    uniq: list[Path] = []
-    for candidate in candidates:
-        if candidate not in seen:
-            seen.add(candidate)
-            uniq.append(candidate)
-    return uniq
-
-
-def locate_sherpa_libs(repo_root: Path, go_path: Path, env: dict[str, str], override: str | None) -> tuple[Path, Path]:
-    version = module_version(repo_root)
-    if override:
-        lib_dir = _absolute(override)
-        module_dir = (
-            lib_dir.parents[1]
-            if lib_dir.parent.name.endswith("-linux-gnu") or "gnueabihf" in lib_dir.parent.name
-            else lib_dir
-        )
-    else:
-        module_dir = None
-        for cache in gomodcache_candidates(repo_root, go_path, env):
-            candidate = cache / f"{SHERPA_MODULE}@{version}"
-            if candidate.is_dir():
-                module_dir = candidate
-                break
-        if module_dir is None:
-            raise BuildError(
-                f"sherpa-onnx module {SHERPA_MODULE}@{version} not found in the Go module cache.\n"
-                "Populate it first (go mod download) or pass --sherpa-lib-dir DIR."
-            )
-        lib_dir = module_dir / "lib" / arch_lib_subdir()
-    if not lib_dir.is_dir():
-        raise BuildError(
-            f"sherpa-onnx shared library directory not found for {arch_lib_subdir()}: {lib_dir}\n"
-            "Pass --sherpa-lib-dir DIR containing the arch libs."
-        )
-    missing = [name for name in LIB_FILES if not (lib_dir / name).is_file()]
-    if missing:
-        raise BuildError(f"sherpa-onnx library directory {lib_dir} is missing: {', '.join(missing)}")
-    return lib_dir, module_dir
-
-
-def copy_regular_file(source: Path, destination: Path, mode: int, what: str) -> None:
-    if source.is_symlink() or not source.is_file():
-        raise BuildError(f"{what} is not a regular file: {source}")
-    if source.stat().st_size == 0:
-        raise BuildError(f"{what} is empty: {source}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
-    os.chmod(destination, mode)
-
-
-def locate_license(repo_root: Path, module_dir: Path, names: tuple[str, ...], override: str | None, what: str) -> Path:
-    if override:
-        path = _absolute(override)
-        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-            raise BuildError(f"{what} license is not a nonempty regular file: {path}")
-        return path
-    candidates = [repo_root / "packaging/licenses" / name for name in names]
-    candidates.extend(module_dir / name for name in names)
-    for candidate in candidates:
-        if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_size > 0:
-            return candidate
-    raise BuildError(f"{what} license text not found; pass the matching --*-license option")
-
-
 def detect_plugin_version(repo_root: Path) -> str:
     try:
         text = (repo_root / PLUGIN_SOURCE_REL).read_text(encoding="utf-8")
     except OSError:
         return PLUGIN_VERSION_FALLBACK
-    match = re.search(r'const\s+pluginVersion\s*=\s*"([^"]+)"', text)
+    match = re.search(r'^\s*pluginVersion\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return match.group(1) if match else PLUGIN_VERSION_FALLBACK
 
 
 def detect_revision(repo_root: Path) -> str:
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
             stderr=subprocess.DEVNULL,
             timeout=10,
         )
         rev = out.decode("ascii", "strict").strip()
-        if re.match(r"^[0-9a-f]{7,40}$", rev):
+        if re.match(r"^[0-9a-f]{40}$", rev):
             return rev
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         pass
@@ -317,12 +193,60 @@ def finalize_bundle(stage: Path, out: Path, force: bool) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def copy_regular_file(source: Path, destination: Path, mode: int, what: str) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise BuildError(f"{what} is not a regular file: {source}")
+    if source.stat().st_size == 0:
+        raise BuildError(f"{what} is empty: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    os.chmod(destination, mode)
+
+
+def locate_staticlib(engine_dir: Path) -> Path:
+    return native.locate_engine_staticlib(engine_dir, ENGINE)
+
+
+def locate_header(engine_dir: Path) -> Path:
+    return native.locate_engine_header(engine_dir, ENGINE)
+
+
 def build(args: argparse.Namespace) -> Path:
     repo_root = _absolute(args.repo)
     if not (repo_root / "go.mod").is_file():
         raise BuildError(f"not a voicego checkout (missing go.mod): {repo_root}")
     out = _absolute(args.out) if args.out else repo_root / "build/piper-bundle"
     out = validate_out_dir(out, args.force)
+
+    engine_dir = _absolute(args.engine_dir or os.environ.get("PIPER_ENGINE_DIR", ""))
+    if not engine_dir.is_dir():
+        raise BuildError(
+            "missing --engine-dir (or PIPER_ENGINE_DIR) pointing at the normalized "
+            "piper release inputs"
+        )
+    header_path = locate_header(engine_dir)
+    staticlib_path = locate_staticlib(engine_dir)
+
+    expected_header = args.header_sha256 or os.environ.get("PIPER_HEADER_SHA256") or None
+    abi_major = args.abi_major if args.abi_major is not None else int(os.environ.get("PIPER_ABI_MAJOR", "1"))
+    abi_minor = args.abi_minor if args.abi_minor is not None else 0
+    max_glibc = args.max_glibc or os.environ.get("PIPER_MAX_GLIBC", "2.31")
+    try:
+        audit = esa.audit_engine_dir(
+            engine_dir,
+            args.arch,
+            header_sha256=expected_header,
+            abi_major=abi_major,
+            abi_minor=abi_minor,
+            max_glibc=max_glibc,
+            engine=ENGINE,
+        )
+    except esa.EngineAuditError as exc:
+        raise BuildError(f"engine input audit failed: {exc}") from exc
+    if not audit.get("ok"):
+        raise BuildError(
+            "engine input audit failed: " + "; ".join(audit.get("violations") or [])
+        )
 
     go_path = find_go(repo_root, args.go)
     readelf_path = args.readelf or (shutil.which("readelf") or "")
@@ -337,17 +261,27 @@ def build(args: argparse.Namespace) -> Path:
     except native.BundleError as exc:
         raise BuildError(str(exc)) from exc
 
-    env = build_env(repo_root, go_path, default_tmp_dir(repo_root))
-    lib_source, module_dir = locate_sherpa_libs(repo_root, go_path, env, args.sherpa_lib_dir)
-    onnx_license = locate_license(
-        repo_root, module_dir, (ONNXRUNTIME_LICENSE,), args.onnxruntime_license, "onnxruntime"
-    )
-    sherpa_license = locate_license(
-        repo_root, module_dir, (SHERPA_LICENSE, "LICENSE"), args.sherpa_license, "sherpa-onnx"
-    )
     example_path = repo_root / "cmd/voicego-engine-piper/piper.example.toml"
     if example_path.is_symlink() or not example_path.is_file():
         raise BuildError(f"missing example config: {example_path}")
+    main_license = repo_root / "LICENSE"
+    if main_license.is_symlink() or not main_license.is_file():
+        raise BuildError(f"missing main LICENSE: {main_license}")
+
+    env = build_env(repo_root, go_path, default_tmp_dir(repo_root))
+    if args.arch == "arm64":
+        env.setdefault("CC", os.environ.get("AARCH64_CC", "aarch64-linux-gnu-gcc"))
+        if shutil.which(env["CC"]) is None:
+            raise BuildError(f"cross compiler not found: {env['CC']}")
+    elif args.arch == "amd64":
+        env["GOARCH"] = "amd64"
+    env["GOOS"] = "linux"
+    env["GOARCH"] = args.arch
+    env["CGO_ENABLED"] = "1"
+    env["CGO_CFLAGS"] = f"-I{header_path.parent}"
+    env["CGO_LDFLAGS"] = native.engine_cgo_ldflags(ENGINE, engine_dir, staticlib_path)
+    env["TZ"] = "UTC"
+    env["SOURCE_DATE_EPOCH"] = "0"
 
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.stage-", dir=out.parent))
@@ -374,34 +308,40 @@ def build(args: argparse.Namespace) -> Path:
             raise BuildError(f"go build produced an empty binary: {plugin_path}")
         os.chmod(plugin_path, 0o755)
 
-        bundled_lib_dir = stage / "lib"
-        bundled_lib_dir.mkdir(mode=0o755)
-        os.chmod(bundled_lib_dir, 0o755)
+        # The declared runtime libraries are staged under lib/ and located via
+        # the $ORIGIN RUNPATH; the ELF audit verifies the closure below.
+        lib_dir = stage / "lib"
+        lib_dir.mkdir(mode=0o755)
+        os.chmod(lib_dir, 0o755)
         try:
-            runtime_sources = [_absolute(lib_source)] + [_absolute(p) for p in (args.runtime_lib_dir or [])]
-            native.collect_runtime_libraries(
-                runtime_sources,
-                LIB_FILES,
-                bundled_lib_dir,
-                search_dirs=native.default_runtime_search_dirs(),
-                readelf=readelf_path,
-            )
-            native.configure_runpaths(stage, ENGINE, patchelf=maybe_patchelf, readelf=readelf_path)
+            native.stage_runtime_libs(engine_dir, lib_dir, ENGINE)
         except native.BundleError as exc:
             raise BuildError(str(exc)) from exc
 
         copy_regular_file(example_path, stage / EXAMPLE_CONFIG, 0o644, "example config")
-        copy_regular_file(onnx_license, stage / ONNXRUNTIME_LICENSE, 0o644, "onnxruntime license")
-        copy_regular_file(sherpa_license, stage / SHERPA_LICENSE, 0o644, "sherpa-onnx license")
+        copy_regular_file(main_license, stage / "LICENSE.txt", 0o644, "main license")
+        copy_regular_file(engine_dir / "LICENSE", stage / ENGINE_LICENSE, 0o644, "engine LICENSE")
+        licenses_src = engine_dir / "licenses"
+        if licenses_src.is_dir():
+            licenses = sorted(
+                p for p in licenses_src.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix in (".txt", ".md")
+            )
+            if len(licenses) > 64:
+                raise BuildError(f"too many engine license files under {licenses_src}: {len(licenses)}")
+            if licenses:
+                dst_lic = stage / "licenses"
+                dst_lic.mkdir(mode=0o755)
+                os.chmod(dst_lic, 0o755)
+                for src in licenses:
+                    copy_regular_file(src, dst_lic / src.name, 0o644, f"engine license {src.name}")
 
-        files = native.collect_staged_files(stage)
         try:
-            for required in (PLUGIN_BIN, EXAMPLE_CONFIG, ONNXRUNTIME_LICENSE, SHERPA_LICENSE):
+            native.configure_runpaths(stage, ENGINE, patchelf=maybe_patchelf, readelf=readelf_path)
+            files = native.collect_staged_files(stage)
+            for required in (PLUGIN_BIN, EXAMPLE_CONFIG, "LICENSE.txt", ENGINE_LICENSE):
                 if required not in files:
                     raise native.BundleError(f"required bundle file missing: {required}")
-            for name in LIB_FILES:
-                if f"lib/{name}" not in files:
-                    raise native.BundleError(f"required bundled library missing: lib/{name}")
             report, hr = native.audit_bundle_or_raise(
                 stage,
                 ENGINE,
@@ -417,6 +357,10 @@ def build(args: argparse.Namespace) -> Path:
                 files,
                 host_requirements=hr,
             )
+            if manifest.get("schema_version") != 2:
+                raise native.BundleError(
+                    f"piper bundle must emit schema-2 manifest, got {manifest.get('schema_version')}"
+                )
             native.write_manifest(stage, manifest)
         except native.BundleError as exc:
             raise BuildError(str(exc)) from exc
@@ -430,8 +374,9 @@ def build(args: argparse.Namespace) -> Path:
             archive_out = _absolute(args.archive_out)
             if archive_out.exists() and not args.force:
                 raise BuildError(f"refusing to overwrite existing archive {archive_out} (use --force)")
+            manifest_path = out / ("manifest.json" if (out / "manifest.json").is_file() else "plugin.json")
             try:
-                native.pack_bundle_archive(out, archive_out, manifest_name="plugin.json")
+                native.pack_bundle_archive(out, archive_out, manifest_name=manifest_path.name)
                 native.write_sha256_file(archive_out)
             except native.BundleError as exc:
                 raise BuildError(str(exc)) from exc
@@ -444,17 +389,18 @@ def build(args: argparse.Namespace) -> Path:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]), help="voicego checkout (default: repo root)")
+    p.add_argument("--engine-dir", default=None, help="normalized piper engine input directory (or PIPER_ENGINE_DIR)")
     p.add_argument("--out", default=None, help="output bundle directory (default: <repo>/build/piper-bundle)")
     p.add_argument("--force", action="store_true", help="replace an existing output directory")
     p.add_argument("--go", default=None, help="go binary to use")
     p.add_argument("--patchelf", default=None, help="patchelf binary to use (default: PATH)")
-    p.add_argument("--sherpa-lib-dir", default=None, help="directory containing the arch sherpa/onnxruntime .so files")
-    p.add_argument("--runtime-lib-dir", action="append", default=[], help="extra directory searched for runtime deps")
-    p.add_argument("--onnxruntime-license", default=None, help="onnxruntime license text file")
-    p.add_argument("--sherpa-license", default=None, help="sherpa-onnx license text file")
     p.add_argument("--version", default=None, help="plugin version override")
     p.add_argument("--revision", default=None, help="manifest source.revision override")
     p.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="target architecture")
+    p.add_argument("--header-sha256", default=None, help="expected include/piper_tts.h SHA-256")
+    p.add_argument("--abi-major", type=int, default=None, help="expected C ABI major (default: 1)")
+    p.add_argument("--abi-minor", type=int, default=None, help="expected C ABI minor (default: 0)")
+    p.add_argument("--max-glibc", default=None, help="maximum staticlib GLIBC version (default: 2.31)")
     p.add_argument("--readelf", default=None, help="readelf binary (default: PATH)")
     p.add_argument("--ldd", default=None, help="ldd binary (default: PATH)")
     p.add_argument("--host-requirements", default=None, help="existing sidecar to verify against fresh audit")
@@ -464,14 +410,54 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+LEGACY_ONLY_FLAGS = {
+    "--sherpa-lib-dir",
+    "--runtime-lib-dir",
+    "--onnxruntime-license",
+    "--sherpa-license",
+}
+NEW_ONLY_FLAGS = {
+    "--engine-dir",
+    "--header-sha256",
+    "--abi-major",
+    "--abi-minor",
+    "--max-glibc",
+    "--readelf",
+    "--ldd",
+    "--host-requirements",
+    "--archive-out",
+}
+
+
+def _legacy_invocation(argv: list[str]) -> bool:
+    flags = {arg.split("=", 1)[0] for arg in argv if arg.startswith("--")}
+    if flags & LEGACY_ONLY_FLAGS:
+        return True
+    if os.environ.get("PIPER_ENGINE_DIR"):
+        return False
+    if flags & NEW_ONLY_FLAGS:
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if _legacy_invocation(raw_argv):
+        legacy = Path(__file__).resolve().with_name("build_bundle_legacy.py")
+        if not legacy.is_file():
+            print(f"error: frozen legacy piper builder not found: {legacy}", file=sys.stderr)
+            return 1
+        proc = subprocess.run(
+            [sys.executable, str(legacy), *raw_argv], check=False
+        )
+        return proc.returncode
+    args = parser().parse_args(raw_argv)
     try:
         out = build(args)
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"built Piper bundle: {out}")
+    print(f"built piper bundle: {out}")
     return 0
 
 

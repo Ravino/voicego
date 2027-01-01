@@ -150,10 +150,9 @@ func prereqAnyDir(paths ...string) bool {
 }
 
 // TestRealPrereq_Piper is the prerequisite-guarded compile/run check for the
-// piper_real backend. It skips clearly when cgo/cc is unavailable or the
-// sherpa-onnx Go module is not in the module cache; when present it compiles
-// the piper_real binary. The real run is skipped when the model bundle
-// (/tmp/sherpapiper or $VOICEGO_PIPER_MODEL_ROOT) is absent. It never opens an
+// external piper staticlib engine. Set PIPER_ENGINE_DIR to the normalized
+// release directory (include/piper_tts.h + libpiper_tts.a + lib/ runtime libs);
+// when absent the test skips with an actionable message. It never opens an
 // audio device.
 func TestRealPrereq_Piper(t *testing.T) {
 	if testing.Short() {
@@ -161,31 +160,70 @@ func TestRealPrereq_Piper(t *testing.T) {
 	}
 	prereqRequireCGO(t)
 	prereqRequireCC(t)
-	env := append(os.Environ(), "GOPROXY=off")
-	out, err := prereqRunGoWith(t, 30*time.Second, env,
-		"list", "-m", "-f", "{{.Dir}}", "github.com/k2-fsa/sherpa-onnx-go-linux")
-	dir := strings.TrimSpace(out)
-	if err != nil || dir == "" {
-		if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
-			t.Skipf("piper_real prerequisite absent: go module github.com/k2-fsa/sherpa-onnx-go-linux not in module cache (%v: %s); "+
-				"run 'go mod download github.com/k2-fsa/sherpa-onnx-go-linux' (skipping compile/run test)",
-				err, dir)
+	engineDir := strings.TrimSpace(os.Getenv("PIPER_ENGINE_DIR"))
+	if engineDir == "" {
+		t.Skip("PIPER_ENGINE_DIR not set (normalized piper engine input); skipping compile/run test")
+	}
+	header := filepath.Join(engineDir, "include", "piper_tts.h")
+	staticlib := filepath.Join(engineDir, "libpiper_tts.a")
+	if _, err := os.Stat(staticlib); err != nil {
+		staticlib = filepath.Join(engineDir, "lib", "libpiper_tts.a")
+	}
+	runtimeLibs := []string{
+		"libsherpa-onnx-c-api.so",
+		"libsherpa-onnx-cxx-api.so",
+		"libonnxruntime.so",
+		"libstdc++.so.6",
+		"libgcc_s.so.1",
+	}
+	for label, path := range map[string]string{
+		"header":    header,
+		"staticlib": staticlib,
+	} {
+		st, err := os.Stat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			t.Skipf("normalized piper %s missing at %s; run resolve_plugin_inputs.py engine (skipping compile/run test)", label, path)
 		}
 	}
+	libDir := filepath.Join(engineDir, "lib")
+	for _, name := range runtimeLibs {
+		st, err := os.Stat(filepath.Join(libDir, name))
+		if err != nil || !st.Mode().IsRegular() {
+			t.Skipf("normalized piper runtime library missing: %s; run resolve_plugin_inputs.py engine (skipping compile/run test)", filepath.Join(libDir, name))
+		}
+	}
+	ldflags := []string{staticlib, "-L" + libDir, "-Wl,-rpath-link," + libDir}
+	for _, name := range runtimeLibs {
+		ldflags = append(ldflags, "-l:"+name)
+	}
+	ldflags = append(ldflags, "-Wl,--no-as-needed", "-lm", "-lpthread", "-ldl")
+	goEnv := append(os.Environ(),
+		"CGO_ENABLED=1",
+		"CGO_CFLAGS=-I"+filepath.Join(engineDir, "include"),
+		"CGO_LDFLAGS="+strings.Join(ldflags, " "),
+	)
 	exe := filepath.Join(t.TempDir(), "voicego-engine-piper")
-	if out, err := prereqRunGo(t, "build", "-tags", "piper_real", "-o", exe, "."); err != nil {
-		t.Fatalf("go build -tags piper_real failed despite module prerequisite: %v\n%s", err, out)
+	if out, err := prereqRunGoWith(t, 2*time.Minute, goEnv, "build", "-tags", "piper_real", "-o", exe, "."); err != nil {
+		t.Fatalf("go build -tags piper_real failed despite normalized engine input: %v\n%s", err, out)
 	}
-	modelRoot := os.Getenv("VOICEGO_PIPER_MODEL_ROOT")
+	modelRoot := strings.TrimSpace(os.Getenv("PIPER_TEST_MODELS_DIR"))
 	if modelRoot == "" {
-		modelRoot = "/tmp/sherpapiper"
+		for _, cand := range []string{"/usr/share/voicego/piper-models", "/usr/local/share/voicego/piper-models", "/tmp/sherpapiper"} {
+			if prereqAnyDir(cand) {
+				modelRoot = cand
+				break
+			}
+		}
 	}
-	if !prereqAnyDir(filepath.Join(modelRoot, "vits-piper-en_US-amy-low")) {
-		t.Skipf("piper_real binary compiled OK, but model bundle %s/vits-piper-en_US-amy-low is absent; "+
-			"skipping real run (download the vits-piper-en_US-amy-low model)", modelRoot)
+	if modelRoot == "" || !prereqAnyDir(modelRoot) {
+		t.Skip("piper binary compiled OK, but no piper models directory is present; set PIPER_TEST_MODELS_DIR")
 	}
-	testOut, testErr := prereqRunGo(t, "test", "-count=1", "-tags", "piper_real", "-run", "^TestReal_Catalogue$", ".")
-	if testErr != nil {
-		t.Fatalf("piper real test failed: %v\n%s", testErr, testOut)
+	runEnv := append(goEnv,
+		"PIPER_TEST_MODELS_DIR="+modelRoot,
+		"LD_LIBRARY_PATH="+libDir,
+	)
+	out, err := prereqRunGoWith(t, 2*time.Minute, runEnv, "test", "-count=1", "-tags", "piper_real", "-run", "^TestReal_Catalogue$", ".")
+	if err != nil {
+		t.Fatalf("piper real test failed: %v\n%s", err, out)
 	}
 }

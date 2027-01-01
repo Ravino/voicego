@@ -141,6 +141,7 @@ from plugin_catalog_common import (  # noqa: E402
     write_tar_gz,
 )
 import plugin_build_revisions as build_revisions  # noqa: E402
+import plugin_catalog_metadata as metadata  # noqa: E402
 from plugin_catalog_metadata import (  # noqa: E402
     ENGINE_META,
     ENGINE_ORDER,
@@ -152,6 +153,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     LARGO_VOICE_DATA_BUILD_RECIPE,
     LUMEN_VOICE_DATA_BUILD_RECIPE,
     NEWFON_DATA_BUILD_RECIPE,
+    PIPER_MODEL_DATA_BUILD_RECIPE,
     PIPER_STREAMING_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
     RHVOICE_VOICE_DATA_BUILD_RECIPE,
@@ -527,6 +529,7 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
 DATA_MANIFEST_RECIPES = {
     "rhvoice": RHVOICE_VOICE_DATA_BUILD_RECIPE,
     "espeak": ESPEAK_VOICE_DATA_BUILD_RECIPE,
+    "piper": PIPER_MODEL_DATA_BUILD_RECIPE,
     "espeak-ng": ESPEAK_NG_DATA_BUILD_RECIPE,
     "newfon": NEWFON_DATA_BUILD_RECIPE,
     "granit": GRANIT_VOICE_DATA_BUILD_RECIPE,
@@ -820,47 +823,72 @@ def load_data_manifest(path: Path, engine: str) -> dict[str, dict[str, Any]]:
             fail(
                 f"{label} archive {declared_archive!r} != expected {expected_archive!r}"
             )
+        external = engine in metadata.EXTERNAL_DATA_URL_BASES
         raw_source_path = entry.get("path", entry.get("archive_path"))
-        if raw_source_path is None:
-            # Data builders place archives beside the manifest and identify
-            # them by ``archive``; accept that layout without inventing a path.
-            raw_source_path = declared_archive or expected_archive
-        if not isinstance(raw_source_path, str) or not raw_source_path.strip():
-            fail(f"{label} requires a path or archive name for the built data archive")
-        source_path = Path(raw_source_path).expanduser()
-        if not source_path.is_absolute():
-            source_path = manifest_path.parent / source_path
-        if source_path.is_symlink():
-            fail(f"{label} data archive must not be a symlink: {source_path}")
-        source_path = source_path.resolve()
-        if declared_archive is None and source_path.name != expected_archive:
-            fail(
-                f"{label} archive filename {source_path.name!r} != expected "
-                f"{expected_archive!r} (name the archive or pass archive)"
-            )
-        sha = entry.get("sha256")
-        if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
-            fail(f"{label} has an invalid sha256")
-        size = entry.get("size")
-        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
-            fail(f"{label} has an invalid size")
-        actual_sha, actual_size = sha256_file(source_path, f"data artifact {asset_id}")
-        if actual_size != size:
-            fail(
-                f"{label} {source_path} size mismatch: declared {size}, actual {actual_size}"
-            )
-        if actual_sha != sha:
-            fail(
-                f"{label} {source_path} sha256 mismatch: declared {sha}, actual {actual_sha}"
-            )
-        spec: dict[str, Any] = {
-            "id": asset_id,
-            "asset_version": asset_version,
-            "archive_name": expected_archive,
-            "staged_path": source_path,
-            "sha256": sha,
-            "size": size,
-        }
+        if external:
+            # External data assets live on the immutable engine repository
+            # release; the manifest records verified digests/sizes and URLs.
+            sha = entry.get("sha256")
+            if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+                fail(f"{label} has an invalid sha256")
+            size = entry.get("size")
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                fail(f"{label} has an invalid size")
+            url = entry.get("url")
+            expected_base = metadata.data_url_base(engine).rstrip("/")
+            expected_url = f"{expected_base}/{expected_archive}"
+            if url is not None and url != expected_url:
+                fail(f"{label} url {url!r} != expected {expected_url!r}")
+            spec: dict[str, Any] = {
+                "id": asset_id,
+                "asset_version": asset_version,
+                "archive_name": expected_archive,
+                "external": True,
+                "url": expected_url,
+                "sha256": sha,
+                "size": size,
+            }
+        else:
+            if raw_source_path is None:
+                # Data builders place archives beside the manifest and identify
+                # them by ``archive``; accept that layout without inventing a path.
+                raw_source_path = declared_archive or expected_archive
+            if not isinstance(raw_source_path, str) or not raw_source_path.strip():
+                fail(f"{label} requires a path or archive name for the built data archive")
+            source_path = Path(raw_source_path).expanduser()
+            if not source_path.is_absolute():
+                source_path = manifest_path.parent / source_path
+            if source_path.is_symlink():
+                fail(f"{label} data archive must not be a symlink: {source_path}")
+            source_path = source_path.resolve()
+            if declared_archive is None and source_path.name != expected_archive:
+                fail(
+                    f"{label} archive filename {source_path.name!r} != expected "
+                    f"{expected_archive!r} (name the archive or pass archive)"
+                )
+            sha = entry.get("sha256")
+            if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+                fail(f"{label} has an invalid sha256")
+            size = entry.get("size")
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                fail(f"{label} has an invalid size")
+            actual_sha, actual_size = sha256_file(source_path, f"data artifact {asset_id}")
+            if actual_size != size:
+                fail(
+                    f"{label} {source_path} size mismatch: declared {size}, actual {actual_size}"
+                )
+            if actual_sha != sha:
+                fail(
+                    f"{label} {source_path} sha256 mismatch: declared {sha}, actual {actual_sha}"
+                )
+            spec = {
+                "id": asset_id,
+                "asset_version": asset_version,
+                "archive_name": expected_archive,
+                "staged_path": source_path,
+                "sha256": sha,
+                "size": size,
+            }
         metadata_section = entry.get("metadata")
         if metadata_section is not None:
             if not isinstance(metadata_section, dict):
@@ -1387,7 +1415,7 @@ def _base_descriptor_specs(
     descriptors = plugin.get("assets") or []
     templates = {template["id"]: template for template in asset_templates(engine)}
     specs: dict[str, dict[str, Any]] = {}
-    base = url_base.rstrip("/")
+    base = metadata.data_url_base(engine, url_base).rstrip("/")
     for desc in descriptors:
         if not isinstance(desc, dict):
             fail(f"base {engine} asset descriptor is not an object")
@@ -1425,6 +1453,9 @@ def _base_descriptor_specs(
             "sha256": sha,
             "size": size,
         }
+        if engine in metadata.EXTERNAL_DATA_URL_BASES:
+            specs[asset_id]["external"] = True
+            specs[asset_id]["url"] = art.get("url")
     missing = sorted(set(templates) - set(specs))
     extra = sorted(set(specs) - set(templates))
     if missing or extra:
@@ -1554,12 +1585,8 @@ def build_catalog_doc(
             # the base descriptors while materializing the current metadata
             # templates, so descriptor metadata refreshes (source URL, recipe,
             # display fields) are not lost when the native bundle is rebuilt in
-            # the same transaction.  Classic piper model descriptors are
-            # upstream metadata templates (variant linux-amd64/arm64, archive
-            # tar.bz2), not catalog-hosted data archives, so they bypass
-            # data-spec reconstruction and copy the templates directly.
-            if engine != "piper":
-                merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
+            # the same transaction.
+            merged_data = _base_descriptor_specs(engine, base_plugin, url_base)
         plugin = catalog_plugin(
             engine,
             signer.public_key_b64 if signer is not None else "",
@@ -1669,7 +1696,7 @@ def build_catalog_doc(
         # Verify the materialized data descriptors still match the staged
         # archives (URL base, archive name, SHA-256 and size).
         specs = merged_data
-        base = url_base.rstrip("/")
+        base = metadata.data_url_base(engine, url_base).rstrip("/")
         for desc in plugin["assets"]:
             artifacts = desc.get("artifacts") or []
             data_artifacts = [a for a in artifacts if a.get("variant") == "data"]
@@ -1693,7 +1720,15 @@ def build_catalog_doc(
                     f"{engine} asset {desc['id']!r} descriptor sha256/size mismatch "
                     "against staged data artifact"
                 )
-            if "staged_path" in spec:
+            if spec.get("external"):
+                if not str(art.get("url", "")).startswith(
+                    metadata.data_url_base(engine, url_base).rstrip("/") + "/"
+                ):
+                    fail(
+                        f"{engine} asset {desc['id']!r} external URL {art.get('url')!r} "
+                        "does not use the external data base"
+                    )
+            elif "staged_path" in spec:
                 if spec.get("archive_name") not in (None, expected_archive):
                     fail(
                         f"{engine} asset {desc['id']!r} archive name "
@@ -1722,14 +1757,6 @@ def build_catalog_doc(
                 signer.public_key_b64 if signer is not None else "",
                 url_base=url_base,
                 artifact_specs=data_specs if data_specs else None,
-            )
-        elif engine == "piper":
-            # Piper model descriptors are upstream URLs defined by metadata.
-            plugin = catalog_plugin(
-                engine,
-                signer.public_key_b64 if signer is not None else "",
-                url_base=url_base,
-                artifact_specs=None,
             )
         else:
             specs = _base_descriptor_specs(engine, base_plugin, url_base)
@@ -2003,6 +2030,10 @@ def write_outputs(
         data_name = spec.get("archive_name") or data_archive_name(
             asset_id, spec.get("asset_version", "1.0.0")
         )
+        if spec.get("external"):
+            # External data assets are verified and hashed from the pinned
+            # release; they are never written into the local output directory.
+            return
         staged_path = spec.get("staged_path")
         if not isinstance(staged_path, Path):
             fail(f"data artifact {asset_id!r} is missing staged_path")
@@ -2639,6 +2670,47 @@ def _verify_frozen_legacy_assets(
             )
 
 
+def _external_catalog_asset_digests(local: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Return checksums for data assets hosted outside the catalog release.
+
+    Option B keeps classic piper model archives on the immutable engine
+    repository release; the catalog index still lists them and SHA256SUMS
+    covers both archives and sidecars, but the main plugin-catalog release does
+    not host their bytes.
+    """
+    result: dict[str, str] = {}
+    if INDEX_FILENAME not in local:
+        return result
+    try:
+        catalog = json.loads(local[INDEX_FILENAME]["path"].read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return result
+    if not isinstance(catalog, dict):
+        return result
+    for engine, plugin in (catalog.get("plugins") or {}).items():
+        base = metadata.EXTERNAL_DATA_URL_BASES.get(engine)
+        if not base or not isinstance(plugin, dict):
+            continue
+        prefix = base.rstrip("/") + "/"
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
+                continue
+            for art in desc.get("artifacts") or []:
+                if not isinstance(art, dict) or art.get("variant") != "data":
+                    continue
+                url = art.get("url")
+                digest = art.get("sha256")
+                if not isinstance(url, str) or not url.startswith(prefix):
+                    continue
+                name = url.rsplit("/", 1)[-1]
+                if not isinstance(digest, str) or len(digest) != 64:
+                    continue
+                result[name] = digest
+                sidecar = f"{digest}  {name}\n".encode("ascii")
+                result[name + ".sha256"] = sha256_bytes(sidecar)
+    return result
+
+
 def _verify_remote_publish_metadata(
     local: dict[str, dict[str, Any]],
     existing: dict[str, dict[str, Any]],
@@ -2689,12 +2761,21 @@ def _verify_remote_publish_metadata(
             "refusing to publish: remote SHA256SUMS is missing coverage for "
             f"{missing}"
         )
+    external = _external_catalog_asset_digests(local)
     for name in sorted(recorded):
         if name not in existing:
-            fail(
-                "refusing to publish: remote SHA256SUMS references unknown remote "
-                f"file {name!r}"
-            )
+            expected_external = external.get(name)
+            if expected_external is None:
+                fail(
+                    "refusing to publish: remote SHA256SUMS references unknown remote "
+                    f"file {name!r}"
+                )
+            if recorded[name] != expected_external:
+                fail(
+                    "refusing to publish: external asset SHA256SUMS digest mismatch "
+                    f"for {name!r}"
+                )
+            continue
         asset = existing[name]
         remote_sha = _remote_asset_sha256(
             asset,
@@ -3217,8 +3298,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     extra_data_specs: list[dict[str, Any]] = []
     for engine in data_only_engines:
         specs = loaded_data.get(engine)
-        if engine == "piper":
-            specs = None
         data_only_specs[engine] = specs
         if specs:
             for asset_id in sorted(specs):

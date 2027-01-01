@@ -187,7 +187,8 @@ PIPER_STREAMING_REAL_STRICT        ?= 0
 # Per-engine *_INPUTS must point at the staged inputs:
 #   RHVOICE_INPUTS  directory containing RHVoice/ (staged source + submodules)
 #   ESPEAK_INPUTS   directory containing classic espeak src/Makefile
-#   PIPER_INPUTS    directory containing the sherpa-onnx/onnxruntime libs
+#   PIPER_INPUTS    normalized external piper engine release directory
+#                   (include/piper_tts.h + libpiper_tts.a + lib/ runtime libs)
 #   NEWFON_INPUTS   Newfon/Rulex checkout (defaults to NEWFON_SRC if set)
 # Optional *_SMOKE_DATA directories enable the unpacked-bundle handshake
 # smoke inside the container (espeak: parent of espeak-data; rhvoice: data
@@ -364,13 +365,14 @@ real-prereqs:
 	@GO="$(GO)" "$(CURDIR)/scripts/check_native_prereqs.sh"
 
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
-## optional out-of-core classic espeak (ESPEAK_ENGINE_DIR normalized staticlib)/rhvoice/piper backends
-## (cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go, gated
-## behind the voicego_real_prereq build tag; the core espeak-ng backend is
-## covered by ctest and the real-backend stage). Never part of default
+## optional out-of-core classic espeak, rhvoice and piper backends
+## (ESPEAK_ENGINE_DIR / RHVOICE_ENGINE_DIR / PIPER_ENGINE_DIR normalized
+## engine inputs; cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go,
+## gated behind the voicego_real_prereq build tag; the core espeak-ng backend
+## is covered by ctest and the real-backend stage). Never part of default
 ## `make test`/`make race` or `make gate`; each test skips clearly when
-## cgo/cc, headers/libs, the sherpa module, voice data or the piper model is
-## absent.
+## cgo/cc, normalized engine input/runtime libraries, voice data or a piper
+## model is absent.
 real-prereq-tests:
 	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
 		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
@@ -1033,14 +1035,16 @@ rhvoice-install-test:
 			bash "$(CURDIR)/cmd/voicego-engine-rhvoice/install-linux.sh" --dry-run; \
 	fi
 
-## piper-bundle: optional out-of-core piper/ONNX plugin bundle (NOT in gate).
+## piper-bundle: optional out-of-core piper plugin bundle (NOT in gate).
 ## Default NATIVE_BUNDLE_MODE=container builds inside the digest-pinned
-## Debian 11 image (PIPER_INPUTS = directory with sherpa-onnx/onnxruntime
-## libs), bundles those libs + libstdc++/libgcc_s, audits ELF and writes
-## schema-2 bundle + sidecar/report/archive via the container runner. Set
-## NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-piper/build_bundle.py
-## (or build.py) directly on the host (PIPER_FLAGS forwarded; PIPER_OUT must
-## be absent/empty unless --force is passed).
+## Debian 11 image (PIPER_INPUTS = normalized external piper engine release
+## directory from scripts/resolve_plugin_inputs.py engine --engine piper:
+## include/piper_tts.h + libpiper_tts.a + declared lib/ runtime libraries),
+## audits ELF and writes schema-2 bundle + sidecar/report/archive via the
+## container runner. Set NATIVE_BUNDLE_MODE=local to run
+## cmd/voicego-engine-piper/build_bundle.py directly on the host
+## (PIPER_FLAGS forwarded; PIPER_OUT must be absent/empty unless --force is
+## passed).
 piper-bundle:
 	$(call require_native_mode)
 	$(call require_container_input,$(PIPER_INPUTS),PIPER_INPUTS)

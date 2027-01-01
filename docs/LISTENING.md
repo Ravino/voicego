@@ -60,7 +60,9 @@ ship as signed schema-2 plugin bundles linked against pinned external static
 C ABI wrappers, plus their data assets, installed with
 `voicego plugin install` (seeded config plus managed `engines.d/` drop-in);
 the pre-1.1.0 bundled-library helpers remain frozen for older versions. Piper
-keeps local `build_bundle.py` + `install-linux.sh`. Run the full four-engine
+1.2.0 links the external `Ravino/voicego-engine-piper` static C ABI wrapper
+with its declared runtime libraries; its catalog models stay hosted on the
+engine repository `voicepacks-v1` release. Run the full four-engine
 acceptance only after installing all three optional plugins; otherwise drop
 their stanzas/tests.
 
@@ -74,15 +76,12 @@ sudo make install PREFIX=/usr
 # For this runbook's build/voicegod invocation:
 go build -tags alsa_real,jack_real,pipewire_real -o build/voicegod ./cmd/voicegod
 
-# Optional out-of-core classic espeak and RHVoice, per user from the catalog
-# (installs the 1.1.0 static-wrapper bundles and recommended data/voice assets;
-# see INSTALL.md §5):
+# Optional out-of-core classic espeak, RHVoice and piper, per user from the
+# catalog (installs the 1.1.0/1.2.0 static-wrapper bundles and recommended
+# data/model assets; see INSTALL.md §5):
 voicego plugin install espeak
 voicego plugin install rhvoice
-python3 cmd/voicego-engine-piper/build_bundle.py \
-  --out build/piper-bundle --force
-bash cmd/voicego-engine-piper/install-linux.sh \
-  --bundle build/piper-bundle --models-dir "$HOME/.local/share/voicego/models"
+voicego plugin install piper --yes
 ```
 
 The optional installers write plugins to
@@ -104,9 +103,11 @@ Production install paths: see `docs/DEPLOYMENT.md §1`.
   non-free / Ubuntu multiverse; plugin 1.1.0 links the static wrapper and
   needs no `librhvoice5`). Voice names are case-sensitive.
 - piper VITS models: one subdirectory per voice (e.g.
-  `vits-piper-en_US-amy-low/`) under the configured `models_path`; the piper
-  installer defaults to `$HOME/.local/share/voicego/models` (see its
-  `--models-dir`), and models are user-supplied from sherpa-onnx releases.
+  `vits-piper-en_US-amy-low/`) under the configured `models_path`; the catalog
+  installs the recommended model into `$HOME/.local/share/voicego/models`, and
+  the model archives are hosted on the `Ravino/voicego-engine-piper`
+  `voicepacks-v1` release (user-supplied VITS bundles with the same layout
+  also work).
 
 Core per-plugin TOML template: `configs/release/engines/espeak-ng.toml`
 (source tree: `configs/engines/`), installed to

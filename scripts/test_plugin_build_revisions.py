@@ -43,6 +43,7 @@ EXPECTED_PINS = {
     "piper": {
         "1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
         "1.1.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+        "1.2.0": "ada7419e8e946ffcb1ff3a29344009f52017d861",
     },
     "piper-streaming": {
         "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",
@@ -93,7 +94,7 @@ EXPECTED_PINS = {
 }
 EXPECTED_RESOLVED = {
     "espeak": "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15",
-    "piper": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "piper": "ada7419e8e946ffcb1ff3a29344009f52017d861",
     "piper-streaming": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "rhvoice": "b216c73628e90ec2245b00ac7f595a9918db9796",
     "newfon": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
@@ -106,7 +107,7 @@ EXPECTED_RESOLVED = {
     "largo": "285745170c286ed3b9139e0d6b5a76e2552a0161",
     "tremola": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
 }
-EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
+EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "piper", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -234,6 +235,7 @@ class PinsFileTest(unittest.TestCase):
         )
         revisions.check_engine_lock(lock, "espeak", pins["espeak"]["1.1.0"])
         revisions.check_engine_lock(lock, "rhvoice", pins["rhvoice"]["1.1.0"])
+        revisions.check_engine_lock(lock, "piper", pins["piper"]["1.2.0"])
         revisions.check_engine_lock(lock, "granit", pins["granit"]["1.0.0"])
         with self.assertRaisesRegex(revisions.BuildRevisionError, "does not match"):
             revisions.check_engine_lock(lock, "granit", PIN_NEW)
@@ -261,7 +263,7 @@ class PinsFileTest(unittest.TestCase):
                 root, "espeak", 'const pluginVersion = "1.1.0"\n'
             )
             write_engine_source(
-                root, "piper", 'const pluginVersion = "1.1.1"\n'
+                root, "piper", 'const pluginVersion = "1.2.0"\n'
             )
             write_engine_source(
                 root, "piper-streaming", 'const pluginVersion = "1.0.2"\n'

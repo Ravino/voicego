@@ -26,6 +26,22 @@ STREAMING_MODEL_SOURCE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
 )
 STREAMING_MODEL_SOURCE_REVISION = "tts-models"
+PIPER_MODEL_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1"
+)
+PIPER_MODEL_SOURCE_REVISION = "voicepacks-v1"
+PIPER_MODEL_DATA_BUILD_RECIPE = "piper-model-release-v1"
+PIPER_MODEL_ASSET_VERSION = "1.1.0"
+PIPER_MODEL_DATA_URL_BASE = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
+)
+PIPER_MODEL_IDS = {
+    "de_DE-thorsten-medium",
+    "en_US-amy-low",
+    "en_US-lessac-medium",
+    "ru_RU-dmitri-medium",
+    "ru_RU-irina-medium",
+}
 
 
 def _streaming_model_expectation(
@@ -159,6 +175,10 @@ def sha256_file(path: Path) -> str:
     except OSError as exc:
         fail(f"cannot read {path}: {exc}")
     return digest.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def check_regular(path: Path, label: str, *, executable: bool = False) -> os.stat_result:
@@ -341,6 +361,7 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "kadet": ("kadet-voice-pack-release-v1", "kadet-voice-data-manifest.json"),
         "largo": ("largo-voice-pack-release-v1", "largo-voice-data-manifest.json"),
         "tremola": ("tremola-voice-pack-release-v1", "tremola-voice-data-manifest.json"),
+        "piper": (PIPER_MODEL_DATA_BUILD_RECIPE, "piper-data-manifest.json"),
         "piper-streaming": (
             "split-streaming-bundle-v1",
             "piper-streaming-models-manifest.json",
@@ -361,6 +382,11 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         actual_recipe = manifest.get("recipe", manifest.get("build_recipe"))
         if actual_recipe not in allowed_recipes:
             fail(f"{engine} data manifest recipe mismatch")
+        if engine == "piper":
+            if manifest.get("source_url") != PIPER_MODEL_SOURCE_URL:
+                fail("piper data manifest source_url mismatch")
+            if manifest.get("source_revision") != PIPER_MODEL_SOURCE_REVISION:
+                fail("piper data manifest source_revision mismatch")
         if manifest.get("dry_run") is True:
             fail(f"{engine} data manifest is a dry-run preview")
         assets = manifest.get("assets")
@@ -395,22 +421,36 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
                 fail(f"{engine} data asset {archive}: invalid sha256")
             if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
                 fail(f"{engine} data asset {archive}: invalid size")
-            path = root / archive
-            st = check_regular(path, f"{engine} data archive {archive}")
-            if st.st_size != size or sha256_file(path) != sha:
-                fail(f"{engine} data archive mismatch: {archive}")
-            allowed.add(archive)
-            if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
-                engine == "espeak" and actual_recipe == "espeak-voice-pack-release-v1"
-            ) or (
-                engine == "rhvoice" and actual_recipe == "rhvoice-voice-pack-release-v1"
-            ):
-                sidecar = archive + ".sha256"
-                sidecar_path = root / sidecar
-                check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
-                if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
-                    fail(f"{engine} data sidecar mismatch: {sidecar}")
-                allowed.add(sidecar)
+            if engine == "piper":
+                expected_url = f"{PIPER_MODEL_DATA_URL_BASE}{archive}"
+                if asset.get("url") != expected_url:
+                    fail(
+                        f"piper data manifest asset {asset_id} url "
+                        f"{asset.get('url')!r} != {expected_url!r}"
+                    )
+                if asset.get("build_recipe") != PIPER_MODEL_DATA_BUILD_RECIPE:
+                    fail(f"piper data manifest asset {asset_id} build_recipe mismatch")
+                if asset.get("source_url") != PIPER_MODEL_SOURCE_URL or asset.get(
+                    "source_revision"
+                ) != PIPER_MODEL_SOURCE_REVISION:
+                    fail(f"piper data manifest asset {asset_id} source provenance mismatch")
+            else:
+                path = root / archive
+                st = check_regular(path, f"{engine} data archive {archive}")
+                if st.st_size != size or sha256_file(path) != sha:
+                    fail(f"{engine} data archive mismatch: {archive}")
+                allowed.add(archive)
+                if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
+                    engine == "espeak" and actual_recipe == "espeak-voice-pack-release-v1"
+                ) or (
+                    engine == "rhvoice" and actual_recipe == "rhvoice-voice-pack-release-v1"
+                ):
+                    sidecar = archive + ".sha256"
+                    sidecar_path = root / sidecar
+                    check_regular(sidecar_path, f"{engine} data sidecar {sidecar}")
+                    if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                        fail(f"{engine} data sidecar mismatch: {sidecar}")
+                    allowed.add(sidecar)
             checked.append(asset)
         if engine == "espeak" and seen_ids != {"espeak-data"}:
             fail("espeak data manifest must contain only espeak-data")
@@ -445,6 +485,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             fail("largo data manifest must contain exactly the Lina and Dan voice packs")
         if engine == "tremola" and seen_ids != {"tremola-voice-full"}:
             fail("tremola data manifest must contain exactly the full voice pack")
+        if engine == "piper" and seen_ids != PIPER_MODEL_IDS:
+            fail("piper data manifest ids " f"{sorted(seen_ids)} != {sorted(PIPER_MODEL_IDS)}")
         if engine == "rhvoice" and not any(
             aid.startswith("rhvoice-voice-") for aid in seen_ids
         ):
@@ -463,12 +505,14 @@ def verify_piper_models(stage: Path, lock: Path) -> list[dict[str, Any]]:
     entries = doc.get("entries")
     if not isinstance(entries, list):
         fail("upstream lock entries must be a list")
-    matches = [e for e in entries if isinstance(e, dict) and e.get("id") == "piper-models"]
+    matches = [
+        e for e in entries if isinstance(e, dict) and e.get("id") == "piper-voice-packs"
+    ]
     if len(matches) != 1:
-        fail("upstream lock must contain exactly one piper-models entry")
+        fail("upstream lock must contain exactly one piper-voice-packs entry")
     artifacts = matches[0].get("expected_artifacts")
     if not isinstance(artifacts, list) or not artifacts:
-        fail("piper-models lock entry has no expected_artifacts")
+        fail("piper-voice-packs lock entry has no expected_artifacts")
     root = stage / "smoke-assets" / "piper"
     if root.is_symlink() or not root.is_dir():
         fail(f"missing staged piper smoke models directory: {root}")
@@ -476,28 +520,41 @@ def verify_piper_models(stage: Path, lock: Path) -> list[dict[str, Any]]:
     allowed: set[str] = set()
     for artifact in artifacts:
         if not isinstance(artifact, dict):
-            fail("piper-models artifact must be an object")
+            fail("piper-voice-packs artifact must be an object")
         url = artifact.get("url")
         sha = artifact.get("sha256")
         size = artifact.get("size")
         if not isinstance(url, str) or not isinstance(sha, str) or not HEX64.fullmatch(sha):
-            fail("piper-models artifact has invalid url/sha256")
+            fail("piper-voice-packs artifact has invalid url/sha256")
         name = url.rsplit("/", 1)[-1]
-        if not re.fullmatch(r"vits-piper-[A-Za-z0-9._-]+\.tar\.bz2", name):
-            fail(f"piper-models artifact has unsafe name: {name!r}")
+        archive = artifact.get("archive", name)
+        if archive != name:
+            fail(f"piper-voice-packs artifact archive mismatch: {archive!r} != {name!r}")
+        if not re.fullmatch(
+            r"[a-z]{2}_[A-Z]{2}-[A-Za-z0-9_]+-(?:low|medium|high)"
+            r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz",
+            name,
+        ):
+            fail(f"piper-voice-packs artifact has unsafe name: {name!r}")
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-            fail(f"piper-models artifact {name} has invalid size")
+            fail(f"piper-voice-packs artifact {name} has invalid size")
+        allowed.add(name)
         path = root / name
+        if not path.exists() and not path.is_symlink():
+            checked.append(artifact)
+            continue
         st = check_regular(path, f"piper smoke model {name}")
         if st.st_size != size or sha256_file(path) != sha:
             fail(f"piper smoke model mismatch: {name}")
-        allowed.add(name)
         checked.append(artifact)
+    present = False
     for child in root.iterdir():
         if child.name not in allowed:
             fail(f"unexpected piper smoke model file: {child.name}")
+        present = True
+    if not present:
+        fail(f"missing staged piper smoke models in {root}")
     return checked
-
 
 def verify_streaming_model_assets(streaming_models: object) -> None:
     if not isinstance(streaming_models, list):
@@ -863,24 +920,39 @@ def verify_catalog(
         fail(f"catalog piper model asset ids {sorted(by_id)} != {sorted(expected_ids)}")
     if by_id["ru_RU-irina-medium"].get("recommended") is not True:
         fail("catalog piper ru_RU-irina-medium must be recommended")
-    lock_by_name = {a["url"].rsplit("/", 1)[-1]: a for a in piper_artifacts}
+    lock_by_id = {a.get("id"): a for a in piper_artifacts if isinstance(a, dict)}
+    external_digests: dict[str, str] = {}
     for model_id, item in by_id.items():
         artifacts = item.get("artifacts")
         if not isinstance(artifacts, list) or len(artifacts) != 1:
             fail(f"catalog piper model {model_id} must have one artifact")
         art = artifacts[0]
-        archive = f"vits-piper-{model_id}.tar.bz2"
-        check_url(art.get("url"), archive)
-        if archive not in lock_by_name:
+        pinned = lock_by_id.get(model_id)
+        if pinned is None:
             fail(f"catalog piper model {model_id} is not pinned in the lock")
-        pinned = lock_by_name[archive]
+        archive = pinned.get("archive") or pinned["url"].rsplit("/", 1)[-1]
+        check_url(art.get("url"), archive)
         if art.get("sha256") != pinned["sha256"] or art.get("size") != pinned["size"]:
             fail(f"catalog piper model {model_id} differs from lock pin")
-    # Model archives are downloaded from upstream at install time and are not
-    # part of the catalog release file set.
-    for model_id in expected_ids:
-        name = f"vits-piper-{model_id}.tar.bz2"
-        if name not in declared and name in allowed_files:
+        if item.get("asset_version") != PIPER_MODEL_ASSET_VERSION:
+            fail(f"catalog piper model {model_id} asset_version mismatch")
+        if item.get("kind") != "model" or item.get("language") is None or item.get("voice") != model_id:
+            fail(f"catalog piper model {model_id} metadata mismatch")
+        if item.get("source_url") != PIPER_MODEL_SOURCE_URL:
+            fail(f"catalog piper model {model_id} source_url mismatch")
+        if item.get("source_revision") != PIPER_MODEL_SOURCE_REVISION:
+            fail(f"catalog piper model {model_id} source_revision mismatch")
+        if item.get("build_recipe") != PIPER_MODEL_DATA_BUILD_RECIPE:
+            fail(f"catalog piper model {model_id} build_recipe mismatch")
+        digest = art.get("sha256")
+        if isinstance(digest, str):
+            external_digests[archive] = digest
+            sidecar = f"{digest}  {archive}\n".encode("ascii")
+            external_digests[archive + ".sha256"] = sha256_bytes(sidecar)
+    # Model archives are hosted on the external engine release and are not
+    # part of the catalog release file set; SHA256SUMS still covers them.
+    for name in sorted(external_digests):
+        if name in declared or name in allowed_files:
             fail(f"unexpected model archive in catalog file set: {name}")
 
     for child in sorted(catalog.iterdir()):
@@ -894,17 +966,21 @@ def verify_catalog(
         except UnicodeDecodeError as exc:
             fail(f"catalog SHA256SUMS is not ASCII: {exc}")
         recorded: dict[str, str] = {}
+        allowed_sums = (allowed_files - {"SHA256SUMS"}) | set(external_digests)
         for line in lines:
             m = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
             if not m:
                 fail(f"catalog SHA256SUMS invalid line: {line!r}")
             digest, name = m.groups()
-            if name in recorded or name == "SHA256SUMS" or name not in allowed_files:
+            if name in recorded or name == "SHA256SUMS" or name not in allowed_sums:
                 fail(f"catalog SHA256SUMS invalid or duplicate entry: {name!r}")
             recorded[name] = digest
-            if sha256_file(catalog / name) != digest:
+            if name in external_digests:
+                if external_digests[name] != digest:
+                    fail(f"catalog SHA256SUMS external digest mismatch: {name}")
+            elif sha256_file(catalog / name) != digest:
                 fail(f"catalog SHA256SUMS digest mismatch: {name}")
-        expected = allowed_files - {"SHA256SUMS"}
+        expected = allowed_sums
         if set(recorded) != expected:
             fail(
                 "catalog SHA256SUMS coverage mismatch: "

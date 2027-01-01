@@ -321,9 +321,11 @@ class ValidateTests(unittest.TestCase):
                 "lumen-voice-packs",
                 "newfon-engine",
                 "newfon-rulex-data",
+                "piper-engine",
                 "piper-models",
                 "piper-streaming-models",
                 "piper-streaming-source",
+                "piper-voice-packs",
                 "rhvoice-data",
                 "rhvoice-engine",
                 "rhvoice-source",
@@ -352,6 +354,27 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(by_id["piper-models"]["repo"], "k2-fsa/sherpa-onnx")
         self.assertEqual(by_id["piper-models"]["ref"], "tts-models")
         self.assertEqual(by_id["piper-models"]["asset_watch"], "pinned-only")
+        piper_engine = by_id["piper-engine"]
+        self.assertEqual(piper_engine["repo"], "Ravino/voicego-engine-piper")
+        self.assertEqual(piper_engine["ref"], "v0.1.0")
+        self.assertEqual(piper_engine["commit"], "ada7419e8e946ffcb1ff3a29344009f52017d861")
+        self.assertEqual(piper_engine["engine"]["name"], "piper")
+        self.assertEqual(piper_engine["engine"]["c_abi"], {"major": 1, "minor": 0})
+        piper_voice_packs = by_id["piper-voice-packs"]
+        self.assertEqual(piper_voice_packs["kind"], "data")
+        self.assertEqual(piper_voice_packs["repo"], "Ravino/voicego-engine-piper")
+        self.assertEqual(piper_voice_packs["ref"], "voicepacks-v1")
+        self.assertEqual(piper_voice_packs["asset_watch"], "pinned-only")
+        self.assertEqual(
+            [art["archive"] for art in piper_voice_packs["expected_artifacts"]],
+            [
+                "de_DE-thorsten-medium-1.1.0.tar.gz",
+                "en_US-amy-low-1.1.0.tar.gz",
+                "en_US-lessac-medium-1.1.0.tar.gz",
+                "ru_RU-dmitri-medium-1.1.0.tar.gz",
+                "ru_RU-irina-medium-1.1.0.tar.gz",
+            ],
+        )
         self.assertEqual(
             by_id["espeak-ng-data"]["tag_pattern"], r"^[0-9]+\.[0-9]+(\.[0-9]+)?$"
         )

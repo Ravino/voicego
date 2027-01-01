@@ -280,6 +280,7 @@ def build_fixture(workspace: Path) -> dict:
     (data_stage / "kadet").mkdir(parents=True, exist_ok=True)
     (data_stage / "largo").mkdir(parents=True, exist_ok=True)
     (data_stage / "tremola").mkdir(parents=True, exist_ok=True)
+    (data_stage / "piper").mkdir(parents=True, exist_ok=True)
     (data_stage / "piper-streaming").mkdir(parents=True, exist_ok=True)
 
     write_bytes(signed / "plugin-index-v2.json.sig", b"fixture-signature-bytes\n")
@@ -555,6 +556,52 @@ def build_fixture(workspace: Path) -> dict:
         encoding="utf-8",
     )
 
+    piper_voices = (
+        "de_DE-thorsten-medium",
+        "en_US-amy-low",
+        "en_US-lessac-medium",
+        "ru_RU-dmitri-medium",
+        "ru_RU-irina-medium",
+    )
+    piper_data_entries = []
+    piper_external_sums: dict[str, str] = {}
+    for voice in piper_voices:
+        archive = f"{voice}-1.1.0.tar.gz"
+        digest = sha256_bytes(f"fixture piper external {archive}\n".encode("ascii"))
+        sidecar = f"{digest}  {archive}\n".encode("ascii")
+        piper_external_sums[archive] = digest
+        piper_external_sums[archive + ".sha256"] = sha256_bytes(sidecar)
+        piper_data_entries.append(
+            {
+                "id": voice,
+                "asset_version": "1.1.0",
+                "archive": archive,
+                "sha256": digest,
+                "size": 1000 + len(archive),
+                "url": "https://github.com/Ravino/voicego-engine-piper/releases/"
+                f"download/voicepacks-v1/{archive}",
+                "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
+                "source_revision": "voicepacks-v1",
+                "build_recipe": "piper-model-release-v1",
+            }
+        )
+    (data_stage / "piper" / "piper-data-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "engine": "piper",
+                "recipe": "piper-model-release-v1",
+                "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
+                "source_revision": "voicepacks-v1",
+                "assets": piper_data_entries,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     # Build a schema-2 index referencing every fixture archive so the
     # base-merge preflight can validate the SHA256SUMS union.
     manifest_names = {
@@ -569,6 +616,7 @@ def build_fixture(workspace: Path) -> dict:
         "kadet": "kadet-voice-data-manifest.json",
         "largo": "largo-voice-data-manifest.json",
         "tremola": "tremola-voice-data-manifest.json",
+        "piper": "piper-data-manifest.json",
         "piper-streaming": "piper-streaming-models-manifest.json",
     }
     versions_by_engine: dict[str, dict[str, list[dict]]] = {}
@@ -636,6 +684,7 @@ def build_fixture(workspace: Path) -> dict:
         if mname and (data_stage / engine / mname).is_file():
             doc = json.loads((data_stage / engine / mname).read_text(encoding="utf-8"))
             for asset in doc.get("assets", []):
+                url = asset.get("url") or "https://example.invalid/" + asset["archive"]
                 assets.append(
                     {
                         "id": asset["id"],
@@ -643,7 +692,7 @@ def build_fixture(workspace: Path) -> dict:
                         "artifacts": [
                             {
                                 "variant": "data",
-                                "url": "https://example.invalid/" + asset["archive"],
+                                "url": url,
                                 "sha256": asset["sha256"],
                                 "size": asset["size"],
                             }
@@ -683,6 +732,8 @@ def build_fixture(workspace: Path) -> dict:
         if path.name == "SHA256SUMS":
             continue
         lines.append(f"{sha256_bytes(path.read_bytes())}  {path.name}\n")
+    for name, digest in sorted(piper_external_sums.items()):
+        lines.append(f"{digest}  {name}\n")
     (signed / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
 
     fake_bin = workspace / "fakebin"
@@ -1930,6 +1981,22 @@ DATA_ASSET_MANIFEST_FIXTURES = (
         True,
     ),
     (
+        "piper",
+        "piper-data-manifest.json",
+        "piper-model-release-v1",
+        tuple(
+            (voice, "1.1.0")
+            for voice in (
+                "de_DE-thorsten-medium",
+                "en_US-amy-low",
+                "en_US-lessac-medium",
+                "ru_RU-dmitri-medium",
+                "ru_RU-irina-medium",
+            )
+        ),
+        False,
+    ),
+    (
         "piper-streaming",
         "piper-streaming-models-manifest.json",
         "split-streaming-bundle-v1",
@@ -1951,9 +2018,33 @@ DATA_ASSET_MANIFEST_FIXTURES = (
 def write_data_asset_fixture_tree(data_root: Path) -> None:
     for engine, manifest_name, recipe, assets, sidecars in DATA_ASSET_MANIFEST_FIXTURES:
         engine_dir = data_root / engine
+        engine_dir.mkdir(parents=True, exist_ok=True)
         entries = []
         for asset_id, version in assets:
             archive = f"{asset_id}-{version}.tar.gz"
+            if engine == "piper":
+                info = {
+                    "sha256": __import__("hashlib").sha256(
+                        f"fixture piper data {archive}\n".encode("ascii")
+                    ).hexdigest(),
+                    "size": 1000,
+                }
+                entries.append(
+                    {
+                        "id": asset_id,
+                        "asset_version": version,
+                        "archive": archive,
+                        "sha256": info["sha256"],
+                        "size": info["size"],
+                        "url": "https://github.com/Ravino/voicego-engine-piper/"
+                        f"releases/download/voicepacks-v1/{archive}",
+                        "source_url": "https://github.com/Ravino/voicego-engine-piper/"
+                        "releases/tag/voicepacks-v1",
+                        "source_revision": "voicepacks-v1",
+                        "build_recipe": recipe,
+                    }
+                )
+                continue
             info = write_bytes(
                 engine_dir / archive, f"fixture {engine} data {archive}\n".encode("ascii")
             )
@@ -1971,14 +2062,20 @@ def write_data_asset_fixture_tree(data_root: Path) -> None:
                     "size": info["size"],
                 }
             )
+        manifest_doc = {
+            "schema_version": 1,
+            "engine": engine,
+            "recipe": recipe,
+            "assets": entries,
+        }
+        if engine == "piper":
+            manifest_doc["source_url"] = (
+                "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1"
+            )
+            manifest_doc["source_revision"] = "voicepacks-v1"
         (engine_dir / manifest_name).write_text(
             json.dumps(
-                {
-                    "schema_version": 1,
-                    "engine": engine,
-                    "recipe": recipe,
-                    "assets": entries,
-                },
+                manifest_doc,
                 indent=2,
                 sort_keys=True,
             )
@@ -2223,7 +2320,7 @@ def test_fix_first_workflow_wiring(workflow: dict) -> None:
     if "fetch_piper_models.py" not in fetch_run:
         raise AssertionError("piper smoke fetch step missing fetch_piper_models.py")
     for model_id in piper_ids:
-        needle = f"--only vits-piper-{model_id}.tar.bz2"
+        needle = f"--only {model_id}-1.1.0.tar.gz"
         if needle not in fetch_run:
             raise AssertionError(f"piper smoke fetch missing {needle!r}")
     smoke_build_run = find_step(

@@ -342,9 +342,9 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
   voicego-engine-espeak-ng              voicego-engine-espeak (optional)
    (libespeak-ng)                        (static libespeak_tts.a)
 
-  optional per-user plugins: rhvoice (static libRHVoice_tts.a), piper,
-  piper-streaming, newfon, granit, lumen, vesper, zarya, kadet, largo,
-  tremola (separate subprocesses)
+  optional per-user plugins: rhvoice (static libRHVoice_tts.a), piper
+  (static libpiper_tts.a), piper-streaming, newfon, granit, lumen, vesper,
+  zarya, kadet, largo, tremola (separate subprocesses)
 ```
 
 - **`voicegod`** is the daemon. It terminates SSIP, routes requests, supervises
@@ -463,13 +463,15 @@ largo and tremola are **optional out-of-core plugins** installed per user (no ro
 from native plugin bundles, and their binaries, configs and libraries are not
 in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
-installed alongside the engine. Classic espeak 1.1.0 and RHVoice 1.1.0 ship as
+installed alongside the engine. Classic espeak 1.1.0, RHVoice 1.1.0 and piper 1.2.0 ship as
 signed schema-2 plugin bundles (`<engine>-<version>-linux-<arch>.tar.gz`)
 linked against pinned external static C ABI wrappers (`libespeak_tts.a`,
-`libRHVoice_tts.a`; no bundled `libespeak.so.1`/`libRHVoice.so.5`) and installed
+`libRHVoice_tts.a`, `libpiper_tts.a`; no bundled
+`libespeak.so.1`/`libRHVoice.so.5` for espeak/RHVoice, and piper stages its five
+declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`) and installed
 with `voicego plugin install`, which writes a managed user drop-in under
-`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the pre-1.1.0
-bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or
+`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the
+pre-1.1.0/pre-1.2.0 bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or
 model directory is missing is excluded with a warning at startup and the
 daemon keeps serving the rest (boot fails only with zero available engines; if
 the configured default engine is excluded, voicego falls back to the first
@@ -513,10 +515,12 @@ controls, enables early streaming by default, and installs the recommended
 assets from the signed catalog
 (`ru_RU-irina-medium` recommended; `en_US-amy-low`, plus the 2.8-line additions
 `en_US-lessac-medium`, `ru_RU-dmitri-medium` and `de_DE-thorsten-medium`, not
-recommended so defaults stay unchanged; see
+recommended so defaults stay unchanged; asset version 1.1.0; see
 [`docs/PLUGIN_DISTRIBUTION.md`](docs/PLUGIN_DISTRIBUTION.md)
-§0.2) into `models_path`; the three added models are arch-neutral (`universal`
-variant). `voicego plugin asset` manages them afterwards, and
+§0.2) into `models_path`. The model archives stay hosted on the
+`Ravino/voicego-engine-piper` `voicepacks-v1` release (Option B: catalog URLs
+point directly at the engine release); the three added models are arch-neutral
+(`universal` variant). `voicego plugin asset` manages them afterwards, and
 user-supplied models still work. `install` installs recommended compatible
 assets by default: interactive terminals show a preview and `[Y/n]` prompt
 (default Yes; declining prints the follow-up command), non-interactive runs
@@ -526,17 +530,20 @@ the recommended set. Use `--no-assets` for the engine only,
 `--asset-kind` for explicit choices; `plugin list`/`search`/`info` and
 `plugin asset list` show host compatibility, sizes, licenses/provenance and
 apt-style asset detail. The per-engine `build_bundle.py` builders and legacy
-`install-linux.sh` scripts use schema-2 `plugin.json` bundles for piper, RHVoice,
-classic espeak and espeak-ng; each installer stages the engine under its own private
-`plugins/<engine>/` directory with a private `lib/` and a flat activation
-symlink, so the engines coexist without overwriting a shared `plugins/lib/`.
-Bundled libraries replace the system runtime dependencies (`libonnxruntime`,
-piper); classic espeak 1.1.0 and RHVoice 1.1.0 need no bundled shared library
-(static wrappers), and voice data is still required. Newfon no longer has a local
+`install-linux.sh` scripts use schema-2 `plugin.json` bundles for espeak-ng;
+classic espeak 1.1.0, RHVoice 1.1.0 and piper 1.2.0 are built from normalized
+external engine inputs, and their pre-1.1.0/pre-1.2.0 bundled-library helpers
+remain frozen for older versions. Each installer stages the engine under its
+own private `plugins/<engine>/` directory with a private `lib/` and a flat
+activation symlink, so the engines coexist without overwriting a shared
+`plugins/lib/`. Classic espeak 1.1.0 and RHVoice 1.1.0 need no bundled shared
+library (static wrappers), piper 1.2.0 stages its five declared runtime
+libraries, and voice/model data is still required. Newfon no longer has a local
 source installer: it is built via `build_native.sh`/`build_bundle.py` like the
 other external engines. The catalog assembles schema-2 bundles for piper,
 RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
-`vesper`, `zarya`, `kadet` 1.0.0, `largo` and `tremola` 1.0.1. `make
+`vesper`, `zarya`, `kadet` 1.0.0, `largo` and `tremola` 1.0.1; piper model
+assets 1.1.0 stay hosted on the engine repository `voicepacks-v1` release. `make
 plugin-coexistence-test` checks side-by-side installation of the schema-2
 legacy bundles, and `make espeak-install-test`, `rhvoice-install-test` and
 `piper-install-test` run each installer contract test in scratch trees. The distributed piper template leaves `default_voice`
@@ -589,13 +596,17 @@ variant, or unpack a packed binary with `upx -d`.
     (`include/rhvoice_tts.h` + `libRHVoice_tts.a`, resolved by
     `scripts/resolve_plugin_inputs.py engine`) plus Go, a C/C++ compiler and
     `readelf`
-  - piper: catalog bundles `sherpa-onnx`/ONNX Runtime libraries and
-    `voicego plugin install piper` provisions the recommended VITS model from
-    the signed catalog (five curated models); you can also supply models under
-    `models_path`.
-    Local source builds need Go, a C compiler, `readelf`, `ldd` and the
-    sherpa-onnx Go module (or `--sherpa-lib-dir`); release bundles build with
-    `make piper-bundle` in the digest-pinned Debian 11 container
+  - piper: catalog install brings the static-wrapper plugin (pinned
+    `libpiper_tts.a` from `Ravino/voicego-engine-piper` v0.1.0 plus its five
+    declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`) and
+    provisions the recommended VITS model 1.1.0 from the signed catalog (five
+    curated models hosted on the engine repository `voicepacks-v1` release);
+    you can also supply models under `models_path`. Local source builds need
+    a normalized external engine release input (`include/piper_tts.h`,
+    `libpiper_tts.a`, `lib/` runtime libraries, resolved by
+    `scripts/resolve_plugin_inputs.py engine --engine piper`) plus Go, a
+    C/C++ compiler, `readelf`, `ldd` and `patchelf`; release bundles build
+    with `make piper-bundle` in the digest-pinned Debian 11 container
   - newfon: external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked
     into the plugin (C ABI v1); optional `newfon-rulex-data` asset for Rulex;
     built with `make newfon-bundle` (or `make newfon-bundle-arm64`) from the
@@ -644,11 +655,12 @@ engines use `make <name>-engine-input` plus `make <name>-bundle` or
 workflow builds the `espeak-ng` bundle through
 `scripts/build_native_bundles_container.sh` directly (there is no
 `espeak-ng-bundle` Makefile target).
-Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain for the local
-source flow: schema-2 installers for piper, espeak-ng and the frozen pre-1.1.0
-classic espeak/RHVoice bundles (private per-engine layout, activated by a flat
-symlink); Newfon is now built as an external engine and has no local source
-installer (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
+Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain frozen for older
+bundles: schema-2 installers for espeak-ng and the pre-1.1.0/pre-1.2.0 classic
+espeak, RHVoice and piper bundles (private per-engine layout, activated by a
+flat symlink); espeak 1.1.0+, RHVoice 1.1.0+, piper 1.2.0+, Newfon and the
+other external engines build from normalized engine inputs and have no new
+local source installer (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
 
 ### Building pieces individually
 
@@ -659,7 +671,7 @@ make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
 make espeak-bundle            # optional out-of-core classic espeak bundle (normalized input)
 make espeak-plugin-bundle     # frozen pre-1.1.0 legacy bundle + sign/catalog
 make rhvoice-bundle           # optional out-of-core RHVoice bundle (normalized input)
-make piper-bundle             # optional out-of-core piper bundle
+make piper-bundle             # optional out-of-core piper bundle (normalized input)
 make newfon-engine-input      # pin/resolve external Newfon release input
 make newfon-bundle            # optional out-of-core Newfon bundle
 make kadet-engine-input       # pin/resolve external Kadet release input

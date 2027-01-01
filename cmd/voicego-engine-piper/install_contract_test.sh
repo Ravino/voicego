@@ -1518,6 +1518,11 @@ EOF
 }
 
 test_actual_source_build_and_install() {
+  if [[ ! -f $REPO_ROOT/cmd/voicego-engine-piper/backend_real.go \
+        || ! -f $REPO_ROOT/cmd/voicego-engine-piper/rpath_real.go ]]; then
+    skip "actual_source_build_and_install" "legacy pre-1.2.0 piper backend sources are frozen in history; bundle tests cover the installed legacy path"
+    return 0
+  fi
   local sherpa_dir=
   if [[ -n $GO_BIN ]]; then
     local gopath=$REPO_ROOT/.toolchain/gopath

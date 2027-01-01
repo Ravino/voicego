@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -29,7 +30,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lock", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--entry", default="piper-models")
+    parser.add_argument(
+        "--entry",
+        default="",
+        help="lock entry id (default: auto-detect piper-voice-packs, else piper-models)",
+    )
     parser.add_argument(
         "--only",
         action="append",
@@ -42,9 +47,18 @@ def main() -> int:
         lock = json.loads(args.lock.read_text(encoding="utf-8"))
     except Exception as exc:
         fail(f"read lock: {exc}")
-    entries = [e for e in lock.get("entries", []) if e.get("id") == args.entry]
+    lock_entries = lock.get("entries", [])
+    entry_id = args.entry
+    if not entry_id:
+        present = {
+            e.get("id") for e in lock_entries if isinstance(e, dict)
+        }
+        entry_id = (
+            "piper-voice-packs" if "piper-voice-packs" in present else "piper-models"
+        )
+    entries = [e for e in lock_entries if e.get("id") == entry_id]
     if len(entries) != 1:
-        fail(f"expected exactly one {args.entry} lock entry, found {len(entries)}")
+        fail(f"expected exactly one {entry_id} lock entry, found {len(entries)}")
     expected = entries[0].get("expected_artifacts")
     if not isinstance(expected, list) or not expected:
         fail("lock entry has no expected_artifacts")
@@ -68,7 +82,22 @@ def main() -> int:
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
             fail(f"invalid size for {art_id}")
         name = url.rsplit("/", 1)[-1]
-        if not name.startswith("vits-piper-") or not name.endswith(".tar.bz2"):
+        archive = art.get("archive", name)
+        if not isinstance(archive, str) or archive != name:
+            fail(f"artifact archive {archive!r} does not match URL basename {name!r}")
+        if entry_id == "piper-models":
+            valid_name = name.startswith("vits-piper-") and name.endswith(".tar.bz2")
+        else:
+            valid_name = (
+                bool(
+                    re.fullmatch(
+                        r"[a-z]{2}_[A-Z]{2}-[A-Za-z0-9_]+-(?:low|medium|high)"
+                        r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz",
+                        name,
+                    )
+                )
+            )
+        if not valid_name:
             fail(f"unexpected piper model URL: {url}")
         if only and name not in only:
             continue

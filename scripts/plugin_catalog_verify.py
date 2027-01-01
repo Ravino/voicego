@@ -26,6 +26,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import build_plugin_catalog as builder  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
+import plugin_catalog_metadata as metadata  # noqa: E402
 import plugin_catalog_plan as planner  # noqa: E402
 
 MANIFESTS = {
@@ -33,6 +34,7 @@ MANIFESTS = {
     "espeak": "espeak-data-manifest.json",
     "espeak-ng": "espeak-ng-data-manifest.json",
     "newfon": "newfon-rulex-data-manifest.json",
+    "piper": "piper-data-manifest.json",
     "granit": "granit-voice-data-manifest.json",
     "lumen": "lumen-voice-data-manifest.json",
     "vesper": "vesper-voice-data-manifest.json",
@@ -165,6 +167,9 @@ def verify_merged_catalog(
     except (UnicodeDecodeError, common.CatalogError) as exc:
         raise VerifyError(f"invalid base SHA256SUMS: {exc}") from exc
     refs = builder._base_asset_references(index)
+    external_digests = builder._external_catalog_asset_digests(
+        {builder.INDEX_FILENAME: {"path": index_path}}
+    )
     expected_names = set(builder._checksums_with_sidecars(refs))
     expected_names.add(builder.INDEX_FILENAME)
     if signed:
@@ -241,6 +246,11 @@ def verify_merged_catalog(
                 _regular(local, f"catalog file {name}")
                 if _sha256(local) != digest:
                     raise VerifyError(f"SHA256SUMS digest mismatch for {name}")
+            elif name in external_digests:
+                if external_digests[name] != digest:
+                    raise VerifyError(
+                        f"SHA256SUMS external entry {name} does not match catalog descriptor"
+                    )
             elif base_sums.get(name) != digest:
                 raise VerifyError(
                     f"SHA256SUMS non-local entry {name} does not match base SHA256SUMS"
@@ -276,11 +286,13 @@ def verify_merged_catalog(
             if sidecar.read_bytes() != f"{digest}  {name}\n".encode("ascii"):
                 raise VerifyError(f"local sidecar {name}.sha256 differs from digest")
         else:
-            if base_refs.get(name) != digest:
+            if external_digests.get(name) == digest:
+                pass
+            elif base_refs.get(name) != digest:
                 raise VerifyError(
                     f"non-local asset {name} is not a byte-identical base reference"
                 )
-            if base_sums.get(name) != digest:
+            elif base_sums.get(name) != digest:
                 raise VerifyError(
                     f"non-local asset {name} digest missing from base SHA256SUMS"
                 )
@@ -340,6 +352,14 @@ def verify_merged_catalog(
                     raise VerifyError(f"{engine} asset {asset_id} archive URL mismatch")
                 if art.get("sha256") != asset.get("sha256") or art.get("size") != asset.get("size"):
                     raise VerifyError(f"{engine} asset {asset_id} digest/size mismatch")
+                if engine in metadata.EXTERNAL_DATA_URL_BASES:
+                    base = metadata.data_url_base(engine).rstrip("/")
+                    if art.get("url") != f"{base}/{archive}":
+                        raise VerifyError(
+                            f"{engine} asset {asset_id} external URL {art.get('url')!r} "
+                            f"does not match {base}/{archive}"
+                        )
+                    continue
                 local = catalog_dir / str(archive)
                 if not local.is_file():
                     raise VerifyError(f"rebuilt data archive missing locally: {archive}")

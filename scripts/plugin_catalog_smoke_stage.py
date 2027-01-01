@@ -55,6 +55,27 @@ def _link_or_copy(src: Path, dest: Path) -> None:
     os.chmod(dest, 0o644)
 
 
+def _piper_model_names(index: dict) -> set[str]:
+    """Return classic piper data-asset archive names referenced by the index."""
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        return set()
+    plugin = plugins.get("piper")
+    if not isinstance(plugin, dict):
+        return set()
+    names: set[str] = set()
+    for desc in plugin.get("assets") or []:
+        if not isinstance(desc, dict):
+            continue
+        for art in desc.get("artifacts") or []:
+            if not isinstance(art, dict):
+                continue
+            url = art.get("url")
+            if isinstance(url, str) and "/" in url:
+                names.add(url.rsplit("/", 1)[-1])
+    return names
+
+
 def _catalog_urls(index: dict) -> list[str]:
     urls: set[str] = set()
     plugins = index.get("plugins")
@@ -117,11 +138,12 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
 
     copied_data = 0
     copied_models = 0
+    piper_model_names = _piper_model_names(index)
     for url in _catalog_urls(index):
         name = url.rsplit("/", 1)[-1]
         if not name or "/" in name:
             raise StageError(f"invalid smoke catalog URL: {url}")
-        if name.startswith("vits-piper-"):
+        if name.startswith("vits-piper-") or name in piper_model_names:
             source = None
             for candidate in (
                 stage / "smoke-assets" / "piper" / name,

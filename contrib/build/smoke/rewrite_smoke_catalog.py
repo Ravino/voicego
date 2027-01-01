@@ -36,6 +36,11 @@ SUPPORTED_ARCHES = ("amd64", "arm64")
 DEFAULT_MODELS_PREFIX = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 )
+# Classic piper model archives are hosted by the external piper engine
+# repository's immutable voicepacks-v1 release (ADR-0024 Phase 3, Option B).
+PIPER_RELEASE_PREFIX = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
+)
 ENGINE_ASSET_RE = re.compile(
     r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo|tremola)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
 )
@@ -101,23 +106,72 @@ def verify_archive_signature(
         fail(f"{engine} manifest signature does not verify with its plugin publisher key")
 
 
-def rewrite_urls(
+def _model_prefixes(
+    models_prefix: str, extra_prefixes: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    ordered: list[str] = []
+    for prefix in ((models_prefix,) if models_prefix else ()) + tuple(extra_prefixes) + (
+        PIPER_RELEASE_PREFIX,
+    ):
+        if prefix and prefix not in ordered:
+            ordered.append(prefix)
+    return tuple(ordered)
+
+
+def external_model_names(
+    index: dict,
+    models_prefix: str = DEFAULT_MODELS_PREFIX,
+    extra_prefixes: tuple[str, ...] = (),
+) -> set[str]:
+    """Return basenames of data archives hosted outside the catalog release."""
+    prefixes = _model_prefixes(models_prefix, extra_prefixes)
+    names: set[str] = set()
+    plugins = index.get("plugins")
+    if not isinstance(plugins, dict):
+        return names
+    for plugin in plugins.values():
+        if not isinstance(plugin, dict):
+            continue
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
+                continue
+            for art in desc.get("artifacts") or []:
+                if not isinstance(art, dict):
+                    continue
+                url = art.get("url")
+                if not isinstance(url, str):
+                    continue
+                for prefix in prefixes:
+                    if url.startswith(prefix):
+                        name = url[len(prefix):]
+                        if name and "/" not in name:
+                            names.add(name)
+                        break
+    return names
+
+
+def _rewrite_walk(
     obj: object,
     *,
-    models_prefix: str,
+    prefixes: tuple[str, ...],
     url_base: str,
-    catalog_prefixes: tuple[str, ...] = (),
+    catalog_prefixes: tuple[str, ...],
 ) -> int:
     changed = 0
     if isinstance(obj, dict):
         for key, value in list(obj.items()):
             if key == "url" and isinstance(value, str):
-                if value.startswith(models_prefix):
-                    rest = value[len(models_prefix) :]
-                    if not rest or "/" in rest:
-                        fail(f"unexpected piper model URL: {value}")
-                    obj[key] = url_base.rstrip("/") + "/" + rest
-                    changed += 1
+                matched_model = False
+                for models_prefix in prefixes:
+                    if value.startswith(models_prefix):
+                        rest = value[len(models_prefix) :]
+                        if not rest or "/" in rest:
+                            fail(f"unexpected piper model URL: {value}")
+                        obj[key] = url_base.rstrip("/") + "/" + rest
+                        changed += 1
+                        matched_model = True
+                        break
+                if matched_model:
                     continue
                 for prefix in catalog_prefixes:
                     if prefix and value.startswith(prefix):
@@ -128,28 +182,45 @@ def rewrite_urls(
                         changed += 1
                         break
                 else:
-                    changed += rewrite_urls(
+                    changed += _rewrite_walk(
                         value,
-                        models_prefix=models_prefix,
+                        prefixes=prefixes,
                         url_base=url_base,
                         catalog_prefixes=catalog_prefixes,
                     )
             else:
-                changed += rewrite_urls(
+                changed += _rewrite_walk(
                     value,
-                    models_prefix=models_prefix,
+                    prefixes=prefixes,
                     url_base=url_base,
                     catalog_prefixes=catalog_prefixes,
                 )
     elif isinstance(obj, list):
         for item in obj:
-            changed += rewrite_urls(
+            changed += _rewrite_walk(
                 item,
-                models_prefix=models_prefix,
+                prefixes=prefixes,
                 url_base=url_base,
                 catalog_prefixes=catalog_prefixes,
             )
     return changed
+
+
+def rewrite_urls(
+    obj: object,
+    *,
+    models_prefix: str = "",
+    url_base: str,
+    catalog_prefixes: tuple[str, ...] = (),
+    model_prefixes: tuple[str, ...] = (),
+) -> int:
+    prefixes = _model_prefixes(models_prefix, model_prefixes)
+    return _rewrite_walk(
+        obj,
+        prefixes=prefixes,
+        url_base=url_base,
+        catalog_prefixes=catalog_prefixes,
+    )
 
 
 def limit_smoke_arches(index: dict, requested_arches: list[str]) -> int:
@@ -208,14 +279,21 @@ def limit_smoke_assets(index: dict, limits: dict[str, set[str]]) -> int:
     return removed
 
 
-def prune_missing_data_assets(index: dict, stage: Path) -> int:
+def prune_missing_data_assets(
+    index: dict,
+    stage: Path,
+    external_names: set[str] | None = None,
+) -> int:
     """Drop catalog data assets whose archive is not staged for smoke.
 
     The slim smoke stage intentionally carries only a representative subset of
     large voice packs (for example one Lumen pack); production catalog
     verification runs against the full staged tree before this rewrite.
+    External-model assets (classic piper voicepacks on the engine release) are
+    fetched separately into smoke-assets/piper and never staged under catalog/.
     """
     pruned = 0
+    external = external_names or set()
     plugins = index.get("plugins")
     if not isinstance(plugins, dict):
         return 0
@@ -242,7 +320,7 @@ def prune_missing_data_assets(index: dict, stage: Path) -> int:
                 if not isinstance(url, str):
                     continue
                 name = url.rsplit("/", 1)[-1]
-                if name.startswith("vits-piper-"):
+                if name.startswith("vits-piper-") or name in external:
                     continue
                 if not (stage / "catalog" / name).is_file():
                     missing = True
@@ -413,14 +491,19 @@ def main() -> int:
     if set(plugins_obj) != set(selected_engines):
         fail("smoke catalog plugin pruning did not match selected engines")
 
+    model_prefixes = _model_prefixes(args.models_prefix)
+    external_names = external_model_names(
+        index, args.models_prefix, model_prefixes
+    )
     pruned = limit_smoke_arches(index, requested_arches)
     pruned += limit_smoke_assets(index, asset_limits)
-    pruned += prune_missing_data_assets(index, args.stage)
+    pruned += prune_missing_data_assets(index, args.stage, external_names)
     changed = rewrite_urls(
         index,
         models_prefix=args.models_prefix,
         url_base=args.url_base,
         catalog_prefixes=catalog_prefixes,
+        model_prefixes=model_prefixes,
     )
     urls = collect_asset_urls(index, selected_engines)
     if not urls:
@@ -522,7 +605,7 @@ def main() -> int:
     # when the piper flow runs.
     for url in urls:
         name = url.rsplit("/", 1)[-1]
-        if name.startswith("vits-piper-"):
+        if name.startswith("vits-piper-") or name in external_names:
             continue
         matches = [p for p in (out / name, args.stage / "catalog" / name) if p.is_file()]
         if not matches:

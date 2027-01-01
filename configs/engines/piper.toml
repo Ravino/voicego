@@ -2,7 +2,10 @@
 #
 # Positioning: quality-tier, opt-in. Piper-VITS produces dramatically nicer
 # voices than espeak-ng / RHVoice at the cost of higher first-chunk latency
-# and a noticeable cold-load on first SPEAK after spawn. The voicego.toml.example
+# and a noticeable cold-load on first SPEAK after spawn. Since 1.2.0 the plugin
+# links the external piper C ABI static library (Ravino/voicego-engine-piper)
+# with its declared sherpa-onnx/onnxruntime runtime libraries; voice models are
+# catalog data assets under models_path. The voicego.toml.example
 # ships piper with load = "lazy" so the cold-load is paid only when an operator
 # actually selects a Piper voice (and overlapped, on the SET OUTPUT_MODULE
 # 216-instant path per SPEC_V2 §3.1). Empirical numbers (4.10, owner's Debian
@@ -32,8 +35,10 @@
 #                          espeak-ng-data/
 #
 # The voice name advertised by ListVoices is the .onnx STEM (e.g.
-# "en_US-amy-low" — NOT the bundle directory name). Re-fetch a voice from the
-# sherpa-onnx releases page (tts-models tag, vits-piper-* assets).
+# "en_US-amy-low" — NOT the bundle directory name). Catalog model assets
+# (voicego plugin install piper) provide the curated bundles hosted on the
+# Ravino/voicego-engine-piper voicepacks-v1 release; user-supplied VITS
+# bundles with the same layout also work.
 models_path = "/tmp/sherpapiper"
 
 # Voice loaded when a SPEAK request carries no voice. Must be one of the
@@ -42,19 +47,17 @@ models_path = "/tmp/sherpapiper"
 # for the speed/fidelity sweet spot (en_US-amy-low if you have it).
 default_voice = "en_US-amy-low"
 
-# Install voice bundles for the languages you care about. Bundles live at
-# github.com/k2-fsa/sherpa-onnx/releases (tag tts-models). Tier availability is
-# upstream-driven:
+# Install voice bundles for the languages you care about. Catalog model assets
+# live on the Ravino/voicego-engine-piper voicepacks-v1 release and are managed
+# with `voicego plugin install piper` / `voicego plugin asset`. Tier
+# availability is upstream-driven:
 #   - English (en_US): amy ships in low (16 kHz; fastest) and medium (22.05 kHz).
-#         wget -P ~/.local/share/voicego/models/ \
-#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2
-#         tar -C ~/.local/share/voicego/models -xjf \
-#           ~/.local/share/voicego/models/vits-piper-en_US-amy-low.tar.bz2
-#   - Russian (ru_RU): denis / dmitri / irina / ruslan are MEDIUM-ONLY upstream.
-#         wget -P ~/.local/share/voicego/models/ \
-#           https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-denis-medium.tar.bz2
-#         tar -C ~/.local/share/voicego/models -xjf \
-#           ~/.local/share/voicego/models/vits-piper-ru_RU-denis-medium.tar.bz2
+#   - Russian (ru_RU): dmitri / irina are MEDIUM-ONLY upstream.
+# Manual archive example:
+#     wget -P ~/.local/share/voicego/models/ \
+#       https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/en_US-amy-low-1.1.0.tar.gz
+#     tar -C ~/.local/share/voicego/models -xzf \
+#       ~/.local/share/voicego/models/en_US-amy-low-1.1.0.tar.gz
 # Plugin auto-detects on next start; add to preload_voices below to warm.
 
 # Fallback wire language (BCP-47-ish) when a request omits both voice and
@@ -117,7 +120,7 @@ provider = "cpu"
 #     class). NT=4 conservative fallback; NT=1-2 most predictable on shared
 #     boxes.
 #   - Voice tiers (low/medium/high) trade latency for fidelity — "low" is
-#     ~40 % faster than "medium" at 16 kHz; install x_low / low variants
-#     from sherpa-onnx tts-models releases for cheaper warm SPEAKs.
+#     ~40 % faster than "medium" at 16 kHz; install low variants from the
+#     catalog or the voicepacks-v1 release for cheaper warm SPEAKs.
 #   - VOICEGO_TRACE_FIRSTCHUNK=1 logs per-stage decomposition.
 #   - VOICEGO_TRACE_PIPER_TEXT=1 logs raw request bytes (markup-leak debug).

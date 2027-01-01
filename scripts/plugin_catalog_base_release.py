@@ -34,7 +34,7 @@ SMOKE_DATA_ASSETS: dict[str, tuple[str, ...]] = {
     "largo": ("largo-voice-lina", "largo-voice-dan"),
     "tremola": ("tremola-voice-full",),
     "piper-streaming": ("piper-streaming-ru_RU-irina-medium",),
-    # Classic piper models are fetched from the upstream tts-models release by
+    # Classic piper models are fetched from the external engine release by
     # fetch_piper_models.py; this row also drives the rewrite --limit-assets
     # filter so only the fetched descriptor stays in the smoke catalog.
     "piper": ("ru_RU-irina-medium",),
@@ -46,8 +46,8 @@ def smoke_asset_limits(plan: dict[str, Any]) -> dict[str, tuple[str, ...]]:
 
     Changed engines (plan.smoke_engines) keep every published data asset so
     changed voice packs are exercised; classic piper is always limited to the
-    single upstream model fetched for smoke because its descriptors are not
-    catalog-hosted data archives.
+    single externally hosted model fetched for smoke because its descriptors
+    are not catalog-hosted data archives.
     """
     changed = {
         item.strip()
@@ -232,7 +232,8 @@ def smoke_download_names(base_index: dict[str, Any], plan: dict[str, Any]) -> li
             names.add(archive)
             names.add(archive + ".sha256")
         if engine == "piper":
-            # Classic piper models are upstream assets fetched separately.
+            # Classic piper models are external engine-release assets fetched
+            # separately; they are never downloaded from the catalog release.
             continue
         if engine in data_built:
             continue

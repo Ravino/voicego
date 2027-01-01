@@ -41,12 +41,15 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "piper": {
         "display_name": "Piper (sherpa-onnx)",
         "description": (
-            "Optional Piper (sherpa-onnx) VITS speech engine with bundled "
-            "sherpa-onnx/onnxruntime libraries and user-supplied voice models."
+            "Optional Piper speech engine linked against the external piper "
+            "C ABI wrapper (libpiper_tts.a plus declared sherpa-onnx/ONNX "
+            "Runtime runtime libraries); VITS voice models are supplied as "
+            "catalog data assets or by the user."
         ),
         "tags": ["piper", "piper_real"],
         "catalog_tags": ["piper"],
         "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-piper",
     },
     "piper-streaming": {
         "display_name": "Piper Streaming (split VITS, ONNX Runtime)",
@@ -241,7 +244,7 @@ PIPER_MODELS_DEFAULT = "~/.local/share/voicego/models"
 # terms for these datasets, so the catalog points at the model cards rather
 # than inventing an SPDX identifier.  Entries are updated explicitly; models
 # are never auto-discovered from upstream.
-PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
+LEGACY_PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
     {
         "id": "ru_RU-irina-medium",
         "kind": "model",
@@ -466,6 +469,48 @@ PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
     },
 ]
 
+# Classic Piper model catalog asset templates (ADR-0024 Phase 3).  Asset IDs,
+# install paths, voices and licenses stay identical to the legacy upstream
+# descriptors; archives are hosted on the engine repository's immutable
+# voicepacks-v1 release (Option B) and catalog artifact digests/sizes are
+# attached by the catalog builder from the pinned piper-voice-packs manifest.
+PIPER_MODEL_REQUIRES_PLUGIN = ">=1.1.0 <2.0.0"
+
+
+def _piper_asset_templates() -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    for entry in LEGACY_PIPER_MODEL_ASSETS:
+        templates.append(
+            _data_asset_common(
+                asset_id=entry["id"],
+                kind=entry["kind"],
+                asset_version=PIPER_MODEL_ASSET_VERSION,
+                requires_plugin=PIPER_MODEL_REQUIRES_PLUGIN,
+                display_name=entry["display_name"],
+                description=entry["description"].replace(
+                    "from the k2-fsa/sherpa-onnx tts-models release",
+                    "repacked from the k2-fsa/sherpa-onnx tts-models release",
+                ),
+                license_info={
+                    "license": entry["license"],
+                    "license_url": entry["license_url"],
+                    "license_class": entry["license_class"],
+                },
+                tags=list(entry["tags"]),
+                install_path=entry["install_path"],
+                source_url=PIPER_MODEL_SOURCE_URL,
+                source_revision=PIPER_MODEL_SOURCE_REVISION,
+                build_recipe=PIPER_MODEL_DATA_BUILD_RECIPE,
+                requires=[],
+                recommended=bool(entry["recommended"]),
+                min_voicego=entry["min_voicego"],
+                language=entry["language"],
+                voice=entry["voice"],
+            )
+        )
+    return templates
+
+
 # Separate piper-streaming catalog assets.  They use the plugin's declared
 # ``piper_streaming_model`` asset kind and inherit each source model's honest
 # license status from the classic Piper entries above; archive hashes/sizes
@@ -503,7 +548,7 @@ PIPER_STREAMING_MODEL_ASSETS: list[dict[str, Any]] = [
         "replaces": [],
         "install_path": f"piper-streaming-{entry['id']}",
     }
-    for entry in PIPER_MODEL_ASSETS
+    for entry in LEGACY_PIPER_MODEL_ASSETS
 ]
 
 RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
@@ -593,6 +638,12 @@ RHVOICE_ENGINE_SOURCE_URL = (
 )
 RHVOICE_ENGINE_SOURCE_REVISION = "b216c73628e90ec2245b00ac7f595a9918db9796"
 RHVOICE_ENGINE_BUILD_RECIPE = "rhvoice-engine-release-v1"
+# External engine release consumed by cmd/voicego-engine-piper 1.2.0+.
+PIPER_ENGINE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/tag/v0.1.0"
+)
+PIPER_ENGINE_SOURCE_REVISION = "ada7419e8e946ffcb1ff3a29344009f52017d861"
+PIPER_ENGINE_BUILD_RECIPE = "piper-engine-release-v1"
 RHVOICE_SOURCE_PINNED_URL = (
     "https://github.com/RHVoice/RHVoice/archive/"
     "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
@@ -640,12 +691,12 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "build_recipe": ESPEAK_ENGINE_BUILD_RECIPE,
     },
     "piper": {
-        "license": "Apache-2.0 AND MIT",
-        "license_url": "https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.2/LICENSE",
+        "license": "GPL-3.0-or-later AND Apache-2.0 AND MIT",
+        "license_url": "https://github.com/Ravino/voicego-engine-piper/blob/v0.1.0/LICENSE",
         "license_class": "free",
-        "source_url": PIPER_SOURCE_URL,
-        "source_revision": PIPER_SOURCE_REVISION,
-        "build_recipe": PIPER_NATIVE_BUILD_RECIPE,
+        "source_url": PIPER_ENGINE_SOURCE_URL,
+        "source_revision": PIPER_ENGINE_SOURCE_REVISION,
+        "build_recipe": PIPER_ENGINE_BUILD_RECIPE,
     },
     "newfon": {
         "license": "MIT OR Apache-2.0 AND MIT AND LGPL-2.1-or-later AND GPL-2.0-or-later AND OpenLDAP-2.8",
@@ -880,6 +931,11 @@ PIPER_MODEL_SOURCE_REVISION = "voicepacks-v1"
 PIPER_MODEL_DATA_BUILD_RECIPE = "piper-model-release-v1"
 PIPER_MODEL_ASSET_VERSION = "1.1.0"
 PIPER_MODEL_LOCK_ENTRY = "piper-voice-packs"
+# Option B: classic Piper model archives stay hosted on the immutable engine
+# repository release; catalog data descriptors point directly at this base.
+PIPER_MODEL_DATA_URL_BASE = (
+    "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
+)
 PIPER_STREAMING_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
 )
@@ -2393,9 +2449,9 @@ def _catalog_model_requirement() -> dict[str, Any]:
         "config_key": "models_path",
         "default": PIPER_MODELS_DEFAULT,
         "provided_by": ["catalog", "user"],
-        "format": "sherpa-onnx VITS bundle directories containing <voice>.onnx, tokens.txt and espeak-ng-data/",
+        "format": "Piper VITS bundle directories containing <voice>.onnx, tokens.txt and espeak-ng-data/",
         "size_hint": "64 MB or more per voice bundle",
-        "hint_url": PIPER_MODELS_URL,
+        "hint_url": PIPER_MODEL_SOURCE_URL,
         "optional": False,
     }
 
@@ -2436,6 +2492,12 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
         )},
         {"if_file": "lib/libonnxruntime.so", "entry": _bundled_library(
             "piper_libonnxruntime_so", "libonnxruntime.so", "lib/libonnxruntime.so"
+        )},
+        {"if_file": "lib/libstdc++.so.6", "entry": _bundled_library(
+            "piper_libstdcxx_so6", "libstdc++.so.6", "lib/libstdc++.so.6"
+        )},
+        {"if_file": "lib/libgcc_s.so.1", "entry": _bundled_library(
+            "piper_libgcc_s_so1", "libgcc_s.so.1", "lib/libgcc_s.so.1"
         )},
         {"entry": _catalog_model_requirement()},
     ],
@@ -3374,7 +3436,7 @@ ASSET_KINDS: dict[str, dict[str, Any]] = {
 }
 
 PLUGIN_ASSETS: dict[str, list[dict[str, Any]]] = {
-    "piper": PIPER_MODEL_ASSETS,
+    "piper": _piper_asset_templates(),
     "piper-streaming": PIPER_STREAMING_MODEL_ASSETS,
     "rhvoice": RHVOICE_ASSET_TEMPLATES,
     "espeak": ESPEAK_ASSET_TEMPLATES,
@@ -3495,6 +3557,18 @@ def _normalize_artifact_specs(engine: str, artifact_specs: Any) -> dict[str, dic
     return normalized
 
 
+# Engines whose data assets stay hosted on an external immutable release
+# instead of the main repository plugin-catalog release.
+EXTERNAL_DATA_URL_BASES: dict[str, str] = {
+    "piper": PIPER_MODEL_DATA_URL_BASE,
+}
+
+
+def data_url_base(engine: str, url_base: str = DEFAULT_URL_BASE) -> str:
+    """Return the artifact URL base for an engine's data assets."""
+    return EXTERNAL_DATA_URL_BASES.get(engine, url_base)
+
+
 def plugin_assets(
     engine: str,
     *,
@@ -3502,10 +3576,9 @@ def plugin_assets(
     artifact_specs: Any = None,
 ) -> list[dict[str, Any]]:
     templates = PLUGIN_ASSETS.get(engine, [])
-    if engine == "piper":
-        return _copy_json(templates)
     if not templates:
         return []
+    url_base = data_url_base(engine, url_base)
     if not isinstance(url_base, str) or not url_base.strip():
         raise CatalogError(f"{engine} catalog descriptors require a non-empty url_base")
     specs = _normalize_artifact_specs(engine, artifact_specs)

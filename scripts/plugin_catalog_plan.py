@@ -84,6 +84,7 @@ DATA_GROUPS: dict[str, dict[str, Any]] = {
     },
     "espeak": {"engines": ("espeak",), "recipes": ("espeak-voice-pack-release-v1",)},
     "rhvoice": {"engines": ("rhvoice",), "recipes": ("rhvoice-voice-pack-release-v1",)},
+    "piper": {"engines": ("piper",), "recipes": ("piper-model-release-v1",)},
     "granit": {"engines": ("granit",), "recipes": ("granit-voice-pack-release-v1",)},
     "lumen": {"engines": ("lumen",), "recipes": ("lumen-voice-pack-release-v1",)},
     "vesper": {"engines": ("vesper",), "recipes": ("vesper-voice-pack-release-v1",)},
@@ -100,6 +101,7 @@ DATA_GROUPS: dict[str, dict[str, Any]] = {
 DATA_ENTRY_BY_ENGINE: dict[str, str] = {
     "rhvoice": "rhvoice-voice-packs",
     "espeak": "espeak-voice-packs",
+    "piper": "piper-voice-packs",
     "espeak-ng": "espeak-ng-data",
     "newfon": "newfon-rulex-data",
     "granit": "granit-voice-packs",
@@ -225,6 +227,41 @@ def _asset_reference_details(catalog: dict[str, Any]) -> dict[str, tuple[str, in
     return refs
 
 
+def _external_reference_digests(catalog: dict[str, Any]) -> dict[str, str]:
+    """Checksums for catalog data assets hosted outside the catalog release.
+
+    Option B stores classic piper model archives on the engine repository's
+    immutable voicepacks-v1 release; their SHA256SUMS entries are covered by
+    the signed catalog but never exist as plugin-catalog release assets.
+    """
+    result: dict[str, str] = {}
+    plugins = catalog.get("plugins")
+    if not isinstance(plugins, dict):
+        return result
+    for engine, plugin in plugins.items():
+        base = metadata.EXTERNAL_DATA_URL_BASES.get(engine)
+        if not base or not isinstance(plugin, dict):
+            continue
+        prefix = base.rstrip("/") + "/"
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
+                continue
+            for art in desc.get("artifacts") or []:
+                if not isinstance(art, dict) or art.get("variant") != "data":
+                    continue
+                url = art.get("url")
+                digest = art.get("sha256")
+                if not isinstance(url, str) or not url.startswith(prefix):
+                    continue
+                name = url.rsplit("/", 1)[-1]
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    continue
+                result[name] = digest
+                sidecar = f"{digest}  {name}\n".encode("ascii")
+                result[name + ".sha256"] = _sha256_bytes(sidecar)
+    return result
+
+
 def _release_asset_digest(asset: dict[str, Any], name: str) -> str:
     digest = asset.get("digest")
     if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
@@ -277,6 +314,7 @@ def verify_signed_base(
     except common.CatalogError as exc:
         raise PlanError(str(exc)) from exc
     refs = _asset_reference_details(index_doc)
+    external_refs = _external_reference_digests(index_doc)
     expected: dict[str, str] = {}
     for name, (digest, _size) in refs.items():
         expected[name] = digest
@@ -318,9 +356,17 @@ def verify_signed_base(
             )
 
     for name, (digest, size) in sorted(refs.items()):
+        if name in external_refs:
+            if external_refs[name] != digest:
+                raise PlanError(f"external catalog asset {name!r} digest mismatch")
+            continue
         verify_remote(name, digest, size, "referenced catalog asset")
         sidecar = name + ".sha256"
         sidecar_bytes = f"{digest}  {name}\n".encode("ascii")
+        if sidecar in external_refs:
+            if external_refs[sidecar] != _sha256_bytes(sidecar_bytes):
+                raise PlanError(f"external catalog sidecar {sidecar!r} digest mismatch")
+            continue
         verify_remote(sidecar, _sha256_bytes(sidecar_bytes), len(sidecar_bytes), "asset sidecar")
     verify_remote(builder.INDEX_FILENAME, _sha256_bytes(index_bytes), len(index_bytes), "index")
     verify_remote(
@@ -426,21 +472,8 @@ def _template_archive_identity(engine: str, template: dict[str, Any], url_base: 
         "id": asset_id,
         "asset_version": asset_version,
         "archive": archive,
-        "url": url_base.rstrip("/") + "/" + archive,
+        "url": metadata.data_url_base(engine, url_base).rstrip("/") + "/" + archive,
     }
-    # Classic piper model descriptors embed upstream artifacts directly.
-    artifacts = template.get("artifacts")
-    if isinstance(artifacts, list) and artifacts:
-        art = artifacts[0]
-        if isinstance(art, dict):
-            payload.update(
-                {
-                    "url": art.get("url"),
-                    "sha256": art.get("sha256"),
-                    "size": art.get("size"),
-                    "upstream": True,
-                }
-            )
     return payload
 
 
@@ -477,10 +510,6 @@ def _data_target_state(
             reasons.append(f"published catalog lacks data asset {asset_id}")
             continue
         art = _descriptor_data_artifact(desc)
-        if art is None and engine == "piper":
-            artifacts = desc.get("artifacts") or []
-            if artifacts and isinstance(artifacts[0], dict):
-                art = artifacts[0]
         if art is None:
             raise PlanError(f"published {engine} asset {asset_id} has no data artifact")
         if desc.get("asset_version") != template.get("asset_version"):
@@ -509,12 +538,6 @@ def _data_target_state(
                 reasons.append(
                     f"{asset_id} lock archive {lock_art.get('archive')!r} != {expected_archive!r}"
                 )
-        elif engine == "piper" or expected_identity.get("upstream"):
-            if art.get("sha256") != template.get("artifacts", [{}])[0].get("sha256") or art.get(
-                "size"
-            ) != template.get("artifacts", [{}])[0].get("size"):
-                rebuild = True
-                reasons.append(f"{asset_id} upstream descriptor differs from metadata template")
         else:
             raise PlanError(f"lock entry for {engine} lacks expected artifact {asset_id!r}")
         # Non-archive descriptor metadata (license/display fields) may change
@@ -661,7 +684,6 @@ def compute_plan(
     auto_mode = requests == ["auto"]
     explicit_engines: set[str] = set()
     explicit_data_groups: set[str] = set()
-    piper_models_explicit = False
     if not auto_mode and not all_mode:
         for token in requests:
             if token.startswith("engine:"):
@@ -670,7 +692,8 @@ def compute_plan(
                 group = ALIAS_DATA_GROUP.get(token.split(":", 1)[1], token.split(":", 1)[1])
                 explicit_data_groups.add(group)
             elif token == "models:piper":
-                piper_models_explicit = True
+                # Retained alias for the classic piper model data group.
+                explicit_data_groups.add("piper")
     if all_mode:
         explicit_engines = set(SUPPORTED_ENGINES)
     desired_versions_by_engine: dict[str, str] = {}
@@ -742,21 +765,6 @@ def compute_plan(
         status = state["status"]
         if status in {"rebuild", "refresh"}:
             reasons.extend(f"{engine}: {reason}" for reason in state["reasons"])
-        if engine == "piper":
-            # Classic piper model descriptors are upstream metadata templates;
-            # no catalog-hosted data target exists.  A descriptor drift is a
-            # metadata-only refresh applied by the builder's data-only path.
-            if status in {"rebuild", "refresh"}:
-                if (
-                    auto_mode
-                    or all_mode
-                    or piper_models_explicit
-                    or engine in explicit_engines
-                ):
-                    data_refresh_engines.add("piper")
-            elif piper_models_explicit:
-                reasons.append("models:piper verified against metadata templates")
-            continue
         group = ALIAS_DATA_GROUP[engine]
         if status == "rebuild" or (all_mode and status != "none"):
             if auto_mode or all_mode or group in explicit_data_groups or engine in explicit_data_groups:

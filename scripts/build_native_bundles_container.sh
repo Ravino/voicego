@@ -789,7 +789,13 @@ glibc_allow = {
 }
 required = {
     "espeak-ng": ["libespeak-ng.so.1"],
-    "piper": ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
+    "piper": [
+        "libsherpa-onnx-c-api.so",
+        "libsherpa-onnx-cxx-api.so",
+        "libonnxruntime.so",
+        "libstdc++.so.6",
+        "libgcc_s.so.1",
+    ],
     "piper-streaming": ["libespeak-ng.so.1", "libonnxruntime.so"],
 }.get(engine, [])
 found = {}

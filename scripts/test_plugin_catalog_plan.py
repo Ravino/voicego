@@ -70,8 +70,6 @@ def manifest_files(engine: str) -> dict[str, dict[str, object]]:
 def data_specs_for(engine: str, lock_expected: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
     specs: dict[str, dict[str, object]] = {}
     for template in metadata.asset_templates(engine):
-        if engine == "piper":
-            continue
         asset_id = str(template["id"])
         asset_version = str(template["asset_version"])
         art = lock_expected[asset_id]
@@ -92,23 +90,15 @@ def build_lock(versions: dict[str, str], engine_versions: dict[str, str] | None 
         expected = {}
         for template in metadata.asset_templates(engine):
             asset_id = str(template["id"])
-            if engine == "piper":
-                art = template["artifacts"][0]
-                expected[asset_id] = {
-                    "id": asset_id,
-                    "sha256": art["sha256"],
-                    "size": art["size"],
-                }
-            else:
-                asset_version = str(template["asset_version"])
-                digest = sha256_text(f"data:{engine}:{asset_id}:{asset_version}")
-                size = 1000 + int(digest[:4], 16)
-                expected[asset_id] = {
-                    "id": asset_id,
-                    "archive": metadata.data_archive_name(asset_id, asset_version),
-                    "sha256": digest,
-                    "size": size,
-                }
+            asset_version = str(template["asset_version"])
+            digest = sha256_text(f"data:{engine}:{asset_id}:{asset_version}")
+            size = 1000 + int(digest[:4], 16)
+            expected[asset_id] = {
+                "id": asset_id,
+                "archive": metadata.data_archive_name(asset_id, asset_version),
+                "sha256": digest,
+                "size": size,
+            }
         expected_by_engine[engine] = expected
         entries.append(
             {

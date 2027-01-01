@@ -33,7 +33,8 @@
     },
     "piper": {
       "1.1.0": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
-      "1.1.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701"
+      "1.1.1": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+      "1.2.0": "ada7419e8e946ffcb1ff3a29344009f52017d861"
     },
     "piper-streaming": {
       "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",

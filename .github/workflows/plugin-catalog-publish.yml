@@ -1119,8 +1119,9 @@ jobs:
           if printf '%s\n' "${SMOKE_CATALOG_ENGINES}" | tr ',' '\n' | grep -qx piper; then
             python3 -B contrib/build/smoke/fetch_piper_models.py \
               --lock plugins/upstreams.lock.json \
+              --entry piper-voice-packs \
               --out "${stage}/smoke-assets/piper" \
-              --only vits-piper-ru_RU-irina-medium.tar.bz2
+              --only ru_RU-irina-medium-1.1.0.tar.gz
           fi
 
       - name: Prepare slim smoke staging tree
@@ -1909,6 +1910,10 @@ jobs:
 
           allowed_data: set[str] = set()
           manifest_assets: dict[str, tuple[str, int]] = {}
+          external_data: dict[str, str] = {}
+          PIPER_DATA_URL_BASE = (
+              "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
+          )
           manifest_engines = None
           plan_path = Path("build/catalog-contract/plan.json")
           if plan_path.is_file():
@@ -1927,6 +1932,7 @@ jobs:
               ("kadet", "kadet-voice-data-manifest.json", ("kadet-voice-pack-release-v1",)),
               ("largo", "largo-voice-data-manifest.json", ("largo-voice-pack-release-v1",)),
               ("tremola", "tremola-voice-data-manifest.json", ("tremola-voice-pack-release-v1",)),
+              ("piper", "piper-data-manifest.json", ("piper-model-release-v1",)),
               ("piper-streaming", "piper-streaming-models-manifest.json", ("split-streaming-bundle-v1",)),
           ):
               if manifest_engines is not None and engine not in manifest_engines:
@@ -1992,6 +1998,11 @@ jobs:
                   elif engine == "tremola":
                       if asset_id != "tremola-voice-full":
                           fail(f"tremola data manifest has invalid asset id {asset_id!r}")
+                  elif engine == "piper":
+                      if not re.fullmatch(
+                          r"[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-(?:low|medium|high)", asset_id
+                      ):
+                          fail(f"piper data manifest has invalid asset id {asset_id!r}")
                   if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
                       fail(f"{engine} data manifest has invalid asset version for {asset_id}")
                   if archive != f"{asset_id}-{version}.tar.gz":
@@ -2006,6 +2017,24 @@ jobs:
                   manifest_assets[archive] = (sha, size)
                   allowed_data.add(archive)
                   allowed_data.add(archive + ".sha256")
+                  if engine == "piper":
+                      expected_url = f"{PIPER_DATA_URL_BASE}{archive}"
+                      if asset.get("url") != expected_url:
+                          fail(
+                              f"piper data manifest asset {asset_id} url "
+                              f"{asset.get('url')!r} != {expected_url!r}"
+                          )
+                      if doc.get("source_revision") != "voicepacks-v1":
+                          fail("piper data manifest source_revision mismatch")
+                      if asset.get("source_revision") != "voicepacks-v1":
+                          fail(f"piper data manifest asset {asset_id} source_revision mismatch")
+                      if asset.get("build_recipe") != "piper-model-release-v1":
+                          fail(f"piper data manifest asset {asset_id} build_recipe mismatch")
+                      external_data[archive] = sha
+                      sidecar_bytes = f"{sha}  {archive}\n".encode("ascii")
+                      external_data[archive + ".sha256"] = hashlib.sha256(
+                          sidecar_bytes
+                      ).hexdigest()
               if engine == "rhvoice":
                   if "rhvoice-lang-ru" not in engine_ids:
                       fail("rhvoice data manifest is missing rhvoice-lang-ru")
@@ -2050,6 +2079,14 @@ jobs:
                   fail("largo data manifest asset ids do not match the expected Lina and Dan voices")
               elif engine == "tremola" and engine_ids != {"tremola-voice-full"}:
                   fail("tremola data manifest asset ids do not match the expected full voice pack")
+              elif engine == "piper" and engine_ids != {
+                  "de_DE-thorsten-medium",
+                  "en_US-amy-low",
+                  "en_US-lessac-medium",
+                  "ru_RU-dmitri-medium",
+                  "ru_RU-irina-medium",
+              }:
+                  fail("piper data manifest asset ids do not match the expected five models")
 
           local_info: dict[str, dict] = {}
           for name, path in files.items():
@@ -2075,6 +2112,10 @@ jobs:
                   fail(f"sidecar {name} content does not match archive digest")
 
           for archive, (sha, size) in manifest_assets.items():
+              if archive in external_data:
+                  if external_data[archive] != sha:
+                      fail(f"external data manifest digest mismatch: {archive}")
+                  continue
               if archive not in files:
                   fail(f"missing data archive in signed catalog: {archive}")
               info = local_info[archive]
@@ -2149,6 +2190,9 @@ jobs:
               if name in local_info:
                   if local_info[name]["sha256"] != digest:
                       fail(f"SHA256SUMS digest mismatch for {name}")
+              elif name in external_data:
+                  if external_data[name] != digest:
+                      fail(f"SHA256SUMS external entry digest mismatch for {name}")
               elif base_sums.get(name) != digest:
                   fail(
                       f"SHA256SUMS non-local entry {name!r} does not match the verified "
@@ -2295,7 +2339,7 @@ jobs:
                   print(f"immutable asset already present and identical: {name}")
           base_referenced: dict[str, dict] = {}
           for name in sorted(referenced):
-              if name in local_info or name.endswith(".sha256"):
+              if name in local_info or name in external_data or name.endswith(".sha256"):
                   continue
               if name not in before:
                   fail(f"reused base asset is missing from release: {name}")

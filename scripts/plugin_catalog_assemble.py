@@ -28,6 +28,7 @@ DATA_MANIFEST_FILES: dict[str, str] = {
     "espeak": "espeak-data-manifest.json",
     "espeak-ng": "espeak-ng-data-manifest.json",
     "newfon": "newfon-rulex-data-manifest.json",
+    "piper": "piper-data-manifest.json",
     "granit": "granit-voice-data-manifest.json",
     "lumen": "lumen-voice-data-manifest.json",
     "vesper": "vesper-voice-data-manifest.json",

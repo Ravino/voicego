@@ -840,16 +840,19 @@ that cost out of the first user SPEAK.
 
 ### `configs/engines/piper.toml` — Piper-VITS (quality tier; template lazy)
 
-Optional out-of-core plugin; install per user with the piper bundle installer
-([`docs/INSTALL.md`](INSTALL.md) §5). VITS voice models are user-supplied and
-are not shipped or downloaded: each bundle is a subdirectory with
-`<voice>.onnx`, optional `<voice>.onnx.json`, `tokens.txt` and
-`espeak-ng-data/`; the voice name is the `.onnx` stem. The installer's
-`--models-dir` defaults to `${XDG_DATA_HOME:-~/.local/share}/voicego/models`
-and is written as an absolute `models_path` into the generated config (the
-plugin does not expand `~` or environment variables). The source template's
-`models_path = /tmp/sherpapiper` is a legacy research default, not what the
-installer uses.
+Optional out-of-core plugin; install per user with the piper catalog bundle
+([`docs/INSTALL.md`](INSTALL.md) §5). Since 1.2.0 the plugin links the pinned
+external Piper C ABI static library (`Ravino/voicego-engine-piper`) and ships
+the declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`. VITS
+voice models are catalog data assets (or user-supplied): each bundle is a
+subdirectory with `<voice>.onnx`, optional `<voice>.onnx.json`, `tokens.txt`
+and `espeak-ng-data/`; the voice name is the `.onnx` stem. Catalog models come
+from the engine repository's `voicepacks-v1` release; the frozen legacy
+installer's `--models-dir` defaults to
+`${XDG_DATA_HOME:-~/.local/share}/voicego/models` and is written as an absolute
+`models_path` into the generated config (the plugin does not expand `~` or
+environment variables). The source template's `models_path = /tmp/sherpapiper`
+is a legacy research default, not what the catalog install uses.
 
 **Cold-load watchlist:** ~1.1 s on first SPEAK after spawn (onnxruntime model
 open + warmup). `load = "lazy"` overlaps this with the SET OUTPUT_MODULE

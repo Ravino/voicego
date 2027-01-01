@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 3: external Piper engine 1.2.0.** Replaced the in-tree
+  cgo Go-module sherpa-onnx backend in `cmd/voicego-engine-piper` (plugin
+  version 1.2.0) with a thin plugin linking the pinned external static C ABI
+  wrapper (`include/piper_tts.h`, `libpiper_tts.a`) from
+  `Ravino/voicego-engine-piper` `v0.1.0` (commit
+  `ada7419e8e946ffcb1ff3a29344009f52017d861`) plus the five declared runtime
+  libraries (`libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`,
+  `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`) under `lib/`; kept
+  the stub backend, config schema, voice catalogue and
+  params/mark/cancel/conformance coverage. Added `piper-engine` and
+  `piper-voice-packs` lock entries and build-revision pin, the
+  `piper-engine-release-v1`/`piper-model-release-v1` recipes and the thin
+  `scripts/build_piper_voice_assets.py` verifier for the immutable five-archive
+  `voicepacks-v1` release (asset version 1.1.0). Classic Piper model archives
+  stay hosted on the engine repository release (Option B: catalog data URLs
+  point directly at `Ravino/voicego-engine-piper` `voicepacks-v1`) while
+  keeping the legacy model IDs, install paths, licenses and catalog
+  requirements. Updated planner/assemble/verify/publish/smoke mappings
+  (`fetch_piper_models.py`, `rewrite_smoke_catalog.py`, `verify_stage.py`),
+  and froze the legacy pre-1.2.0 in-repo model/source recipes
+  (`build_bundle_legacy.py`, `install-linux.sh`, `piper-models` lock entry).
+  `voicegod` still links no TTS library.
 - **ADR-0024 Phase 2: external RHVoice engine 1.1.0.** Replaced the in-tree
   cgo `libRHVoice.so.5`/callback/ringbuffer backend in
   `cmd/voicego-engine-rhvoice` (plugin version 1.1.0) with a thin plugin

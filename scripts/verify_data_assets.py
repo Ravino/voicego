@@ -180,6 +180,25 @@ SPECS = {
             "tremola-voice-full",
         },
     },
+    "piper": {
+        "recipe": "piper-model-release-v1",
+        "manifest": "piper-data-manifest.json",
+        "required": "ru_RU-irina-medium",
+        "sidecars": True,
+        "external": True,
+        "pattern": re.compile(r"^[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-(?:low|medium|high)$"),
+        "output_re": re.compile(
+            r"^[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-(?:low|medium|high)-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
+        ),
+        "need_voice": False,
+        "expected_ids": {
+            "de_DE-thorsten-medium",
+            "en_US-amy-low",
+            "en_US-lessac-medium",
+            "ru_RU-dmitri-medium",
+            "ru_RU-irina-medium",
+        },
+    },
     "piper-streaming": {
         "recipe": "split-streaming-bundle-v1",
         "manifest": "piper-streaming-models-manifest.json",
@@ -301,34 +320,36 @@ for engine, spec in SPECS.items():
             fail(f"{where} has invalid size")
         if asset_id in engine_assets:
             fail(f"{engine} manifest duplicates asset id {asset_id!r}")
-        archive_path = root / archive
-        check_regular(archive_path, f"{engine} data archive")
-        actual_sha = sha256_file(archive_path)
-        actual_size = archive_path.stat().st_size
-        if actual_sha != sha or actual_size != size:
-            fail(
-                f"{engine} archive {archive} mismatch: manifest {sha}/{size}, "
-                f"actual {actual_sha}/{actual_size}"
-            )
+        external = bool(spec.get("external"))
         engine_assets[asset_id] = {
             "archive": archive,
             "sha256": sha,
             "size": size,
         }
-        expected_names.add(archive)
-        sidecar_required = bool(spec.get("sidecars")) or recipe in spec.get(
-            "sidecars_recipes", ()
-        )
-        if sidecar_required:
-            sidecar = archive + ".sha256"
-            sidecar_path = root / sidecar
-            check_regular(sidecar_path, f"{engine} data sidecar")
-            if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+        if not external:
+            archive_path = root / archive
+            check_regular(archive_path, f"{engine} data archive")
+            actual_sha = sha256_file(archive_path)
+            actual_size = archive_path.stat().st_size
+            if actual_sha != sha or actual_size != size:
                 fail(
-                    f"{engine} data sidecar {sidecar} does not match "
-                    f"archive {archive} sha256"
+                    f"{engine} archive {archive} mismatch: manifest {sha}/{size}, "
+                    f"actual {actual_sha}/{actual_size}"
                 )
-            expected_names.add(sidecar)
+            expected_names.add(archive)
+            sidecar_required = bool(spec.get("sidecars")) or recipe in spec.get(
+                "sidecars_recipes", ()
+            )
+            if sidecar_required:
+                sidecar = archive + ".sha256"
+                sidecar_path = root / sidecar
+                check_regular(sidecar_path, f"{engine} data sidecar")
+                if sidecar_path.read_bytes() != f"{sha}  {archive}\n".encode("ascii"):
+                    fail(
+                        f"{engine} data sidecar {sidecar} does not match "
+                        f"archive {archive} sha256"
+                    )
+                expected_names.add(sidecar)
     if spec["required"] not in engine_assets:
         fail(f"{engine} manifest is missing required asset {spec['required']!r}")
     if engine == "rhvoice":
@@ -341,6 +362,8 @@ for engine, spec in SPECS.items():
         fail("espeak-ng manifest must contain only espeak-ng-data")
     if engine == "newfon" and set(engine_assets) != {"newfon-rulex-data"}:
         fail("newfon manifest must contain only newfon-rulex-data")
+    if engine == "piper" and set(engine_assets) != spec["expected_ids"]:
+        fail("piper manifest asset ids do not match the expected five models")
     if engine == "piper-streaming" and set(engine_assets) != spec["expected_ids"]:
         fail("piper-streaming manifest asset ids do not match the expected five voices")
     if engine == "granit" and set(engine_assets) != spec["expected_ids"]:
@@ -378,6 +401,7 @@ lock_entry_ids = {
 LEGACY_ENTRIES_REPLACED_BY = {
     "espeak-data": "espeak-voice-packs",
     "rhvoice-data": "rhvoice-voice-packs",
+    "piper-models": "piper-voice-packs",
 }
 seen_outputs = {engine: set() for engine in SPECS}
 for entry in lock_doc.get("entries", []):

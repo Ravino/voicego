@@ -109,6 +109,21 @@ def _result(
     return result
 
 
+def _data_specs(engine: str, seed: int = 0) -> dict[str, dict[str, object]]:
+    specs: dict[str, dict[str, object]] = {}
+    for idx, template in enumerate(metadata.asset_templates(engine)):
+        asset_id = str(template["id"])
+        version = str(template["asset_version"])
+        specs[asset_id] = {
+            "id": asset_id,
+            "asset_version": version,
+            "archive_name": metadata.data_archive_name(asset_id, version),
+            "sha256": f"{seed + idx + 1:064x}",
+            "size": 1000 + idx,
+        }
+    return specs
+
+
 def _catalog_for(
     engine: str,
     specifications: dict[str, dict[str, object]],
@@ -1194,9 +1209,13 @@ class DataManifestLoaderTest(unittest.TestCase):
             builder.parse_data_manifests(["piper-streaming=/tmp/c.json"]),
             {"piper-streaming": Path("/tmp/c.json")},
         )
+        self.assertEqual(
+            builder.parse_data_manifests(["piper=/tmp/a.json"]),
+            {"piper": Path("/tmp/a.json")},
+        )
         for values in (
             ["rhvoice"],
-            ["piper=/tmp/a.json"],
+            ["unknown=/tmp/a.json"],
             ["rhvoice=/tmp/a.json", "rhvoice=/tmp/b.json"],
             ["rhvoice="],
         ):
@@ -1721,9 +1740,10 @@ class MultiarchCatalogBuildTest(unittest.TestCase):
                 "does not match scoped input architectures", stderr.getvalue()
             )
 
-    def test_piper_universal_assets_and_legacy_arch_labels(self) -> None:
+    def test_piper_external_release_data_assets(self) -> None:
+        specs = _data_specs("piper")
         catalog = builder.build_catalog_doc(
-            [_result("piper", version="1.1.0")],
+            [_result("piper", version="1.2.0", data_artifacts=specs)],
             arch="amd64",
             url_base="https://mirror.example.invalid/catalog",
             signer=None,
@@ -1733,27 +1753,23 @@ class MultiarchCatalogBuildTest(unittest.TestCase):
         descriptors = {
             desc["id"]: desc for desc in catalog["plugins"]["piper"]["assets"]
         }
-        universal_ids = {
-            "en_US-lessac-medium",
-            "ru_RU-dmitri-medium",
-            "de_DE-thorsten-medium",
-        }
-        self.assertTrue(universal_ids <= set(descriptors))
-        for asset_id in sorted(universal_ids):
-            desc = descriptors[asset_id]
+        self.assertEqual(set(descriptors), set(specs))
+        for asset_id, desc in descriptors.items():
             self.assertEqual(desc["min_voicego"], "2.8.0", asset_id)
-            self.assertFalse(desc["recommended"], asset_id)
+            self.assertEqual(desc["asset_version"], "1.1.0", asset_id)
+            self.assertEqual(desc["source_revision"], "voicepacks-v1", asset_id)
+            self.assertEqual(desc["build_recipe"], "piper-model-release-v1", asset_id)
             artifact = desc["artifacts"][0]
-            self.assertEqual(artifact["variant"], "universal", asset_id)
+            self.assertEqual(artifact["variant"], "data", asset_id)
             self.assertEqual(artifact["os"], "any", asset_id)
             self.assertEqual(artifact["arch"], "any", asset_id)
-        for asset_id in ("ru_RU-irina-medium", "en_US-amy-low"):
-            desc = descriptors[asset_id]
-            self.assertEqual(desc["min_voicego"], "2.8.0", asset_id)
-            artifact = desc["artifacts"][0]
-            self.assertEqual(artifact["variant"], "linux-amd64", asset_id)
-            self.assertEqual(artifact["os"], "linux", asset_id)
-            self.assertEqual(artifact["arch"], "amd64", asset_id)
+            archive = f"{asset_id}-1.1.0.tar.gz"
+            self.assertEqual(
+                artifact["url"],
+                "https://github.com/Ravino/voicego-engine-piper/releases/download/"
+                f"voicepacks-v1/{archive}",
+                asset_id,
+            )
         self.assertTrue(descriptors["ru_RU-irina-medium"]["recommended"])
         self.assertFalse(descriptors["en_US-amy-low"]["recommended"])
 

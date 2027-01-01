@@ -466,7 +466,7 @@ class IncrementalHelpersTest(unittest.TestCase):
         (stage / "catalog").mkdir(parents=True)
         model_dir = stage / "smoke-assets" / "piper"
         model_dir.mkdir(parents=True)
-        model_name = "vits-piper-ru_RU-irina-medium.tar.bz2"
+        model_name = "ru_RU-irina-medium-1.1.0.tar.gz"
         model_dir.joinpath(model_name).write_bytes(b"piper-model-bytes\n")
         out = self.root / "piper-smoke-catalog"
         proc = subprocess.run(

@@ -629,6 +629,54 @@
       "watched": "tags"
     },
     {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "piper-engine-release-v1",
+      "commit": "ada7419e8e946ffcb1ff3a29344009f52017d861",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "187c64ef213738a71dd68dd8aa0813adb7c01ee30226a4622b2d4ed98be8d33f",
+        "min_glibc": "2.31",
+        "name": "piper",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "piper-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "piper-engine-amd64",
+          "sha256": "0834aa8e2aa6093c3bbda1c02cd4a1b4c3a0317da68a787e7c446e5a9a47e239",
+          "size": 20350021,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/v0.1.0/piper-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "piper-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "piper-engine-arm64",
+          "sha256": "6ed382520321cd34e20868e4a9e1f88c8511a82f3cdc6ec5af05d6c1c39108da",
+          "size": 22904027,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/v0.1.0/piper-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "piper-engine",
+      "kind": "engine",
+      "license": "GPL-3.0-or-later AND Apache-2.0 AND MIT (clean-room piper wrapper; embedded eSpeak NG, sherpa-onnx and ONNX Runtime notices in engine release licenses)",
+      "notes": "Pinned Piper external engine release v0.1.0 consumed by cmd/voicego-engine-piper 1.2.0; artifacts are upstream GitHub release tarballs (amd64/arm64). The resolver stages only include/piper_tts.h, libpiper_tts.a, the declared runtime libraries under lib/ (libsherpa-onnx-c-api.so, libsherpa-onnx-cxx-api.so, libonnxruntime.so, libstdc++.so.6, libgcc_s.so.1), licenses and top-level LICENSE; libpiper_tts.so, the CLI executable, docs, configs and upstream sources are never extracted or linked. Piper VITS models are delivered separately as the piper-voice-packs data asset.",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-piper",
+      "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
       "asset_watch": "pinned-only",
       "build_recipe_id": "download-upstream-archive-v1",
       "expected_artifacts": [
@@ -750,6 +798,58 @@
       "repo": "Ravino/voicego",
       "source_url": "https://github.com/Ravino/voicego/commit/d79a511d0639f14db1be335f91120f1d7111b5df",
       "track_latest": false,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "piper-model-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "de_DE-thorsten-medium-1.1.0.tar.gz",
+          "id": "de_DE-thorsten-medium",
+          "sha256": "cbf58b0430c2010204a1fe5075b11fcaed58538347fb70fdea36008d34ef2fea",
+          "size": 67368818,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/de_DE-thorsten-medium-1.1.0.tar.gz"
+        },
+        {
+          "archive": "en_US-amy-low-1.1.0.tar.gz",
+          "id": "en_US-amy-low",
+          "sha256": "e25f0d1741e6c3a467bc779e86e7bf8b38035490b83298e192916913664ff9e3",
+          "size": 67242976,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/en_US-amy-low-1.1.0.tar.gz"
+        },
+        {
+          "archive": "en_US-lessac-medium-1.1.0.tar.gz",
+          "id": "en_US-lessac-medium",
+          "sha256": "657c0b9a370773e0d8b28d49cb6a803214a8ebe0c44e615fb2e6b59854fb5e3c",
+          "size": 67356060,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/en_US-lessac-medium-1.1.0.tar.gz"
+        },
+        {
+          "archive": "ru_RU-dmitri-medium-1.1.0.tar.gz",
+          "id": "ru_RU-dmitri-medium",
+          "sha256": "0c38d48dae4fd0e95d98b2e1b641493314e003f4f5d600ceb9834f25ac641e42",
+          "size": 67342141,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/ru_RU-dmitri-medium-1.1.0.tar.gz"
+        },
+        {
+          "archive": "ru_RU-irina-medium-1.1.0.tar.gz",
+          "id": "ru_RU-irina-medium",
+          "sha256": "227e28ec7d640e629adac7c964712b7bd61f23f33aaf9c99943233e6eb7243c8",
+          "size": 67325334,
+          "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/ru_RU-irina-medium-1.1.0.tar.gz"
+        }
+      ],
+      "id": "piper-voice-packs",
+      "kind": "data",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "notes": "Pinned classic Piper VITS model bundles archived by Ravino/voicego-engine-piper as immutable voicepacks-vN snapshot releases (asset version 1.1.0); consumed as schema-2 catalog data assets installed under the piper engine models_path. Archives stay hosted on the engine repository release (Option B: catalog URLs point directly at Ravino/voicego-engine-piper voicepacks-v1).",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-piper",
+      "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
+      "track_latest": true,
       "watched": "releases"
     },
     {

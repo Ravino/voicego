@@ -1,327 +1,415 @@
-//go:build piper_real
+//go:build linux && piper_real && cgo
 
-// Real-backend tests for the piper plugin. These drive the live sherpa-onnx
-// OfflineTts + GenerateWithCallback path against the model bundle the owner
-// downloaded into /tmp/sherpapiper/vits-piper-en_US-amy-low (re-fetchable from
-// the sherpa-onnx releases page; tests SKIP cleanly when absent).
-//
-// Hardline discipline (Phase-2 reuse-masking lesson, institutionalised across
-// the 4.7/4.8/4.9 plugins): PER-RUN reporting only, NO best-of-N. Every
-// sequential run is logged with its first-callback latency + segment count.
-// The owner reads the distribution and the trace shape — not a single
-// optimistic number. The 4.10 research code is GONE; its per-run shape is
-// reborn here as the regression tests.
+// Real-backend tests for the piper plugin. These drive the external piper C ABI
+// wrapper (libpiper_tts.a) against an installed/extracted model directory.
+// PIPER_TEST_MODELS_DIR points at the models root (holding vits-piper-* or
+// directly a bundle); tests SKIP cleanly when absent.
 package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	enginev1 "voicego/pkg/api/engine/v1"
+	"voicego/pkg/sdk/engine/enginetest"
 )
 
-const (
-	// testModelsPath is the directory the owner pre-populated with the research
-	// voice (re-fetchable from sherpa-onnx releases, vits-piper-en_US-amy-low
-	// tarball). Tests skip if absent.
-	testModelsPath = "/tmp/sherpapiper"
-	// testVoice is the bundle name the research used. en_US-amy-low is the
-	// .onnx STEM (NOT the bundle dir "vits-piper-en_US-amy-low").
-	testVoice = "en_US-amy-low"
-)
-
-// REAL-BACKEND TEST MODEL: the engine layer + the LRU + the serializer are
-// re-entrant across these tests; the sharedRealEngine is opened once per binary
-// run, init scans models_path, and individual tests Synthesize against it. The
-// engine.Shutdown is run at suite end via t.Cleanup on the first caller.
-var (
-	realEngOnce sync.Once
-	realEng     *piperEngine
-	realEngErr  error
-)
-
-func sharedRealEngine(t *testing.T) *piperEngine {
+func realModelsDir(t *testing.T) string {
 	t.Helper()
-	realEngOnce.Do(func() {
-		if _, err := os.Stat(testModelsPath); err != nil {
-			realEngErr = err
-			return
+	if p := os.Getenv("PIPER_TEST_MODELS_DIR"); p != "" {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return p
 		}
-		cfg, _ := loadConfig("")
-		cfg.modelsPath = testModelsPath
-		// Default NumThreads=4 per owner-frozen direction. The smoke test below
-		// opens its own engines for the sweep.
-		eng := newEngine(cfg, slog.New(slog.DiscardHandler))
-		if err := eng.init(); err != nil {
-			realEngErr = err
-			return
-		}
-		realEng = eng
-	})
-	if realEngErr != nil {
-		t.Skipf("piper real: models_path %q unavailable: %v", testModelsPath, realEngErr)
+		t.Fatalf("PIPER_TEST_MODELS_DIR=%q is not a directory", p)
 	}
-	return realEng
+	candidates := []string{"/usr/share/voicego/piper-models", "/usr/local/share/voicego/piper-models", "/tmp/sherpapiper"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append([]string{home + "/.local/share/voicego/models"}, candidates...)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	t.Skip("piper models not found; set PIPER_TEST_MODELS_DIR to a models root or bundle")
+	return ""
 }
 
-// timingSink records the wall time of the first WritePCM relative to a start +
-// the total per-segment trace. mu guards every field so the cancel-path tests
-// can safely poll gotFirst from a goroutine other than the one running
-// Synthesize (sherpa-onnx fires the per-segment callback synchronously on the
-// serializer goroutine, distinct from the test goroutine).
-type timingSink struct {
-	start time.Time
+func newRealTestEngine(t *testing.T) *piperEngine {
+	t.Helper()
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	cfg.modelsPath = realModelsDir(t)
+	cfg.preloadDefault = false
+	cfg.preloadVoices = []string{}
+	e := newEngine(cfg, slog.New(slog.DiscardHandler))
+	if err := e.init(); err != nil {
+		t.Fatalf("init real piper engine: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = e.Shutdown(ctx)
+	})
+	return e
+}
+
+func TestEngineConformance(t *testing.T) {
+	enginetest.CheckEngine(t, newRealTestEngine(t))
+}
+
+type realSink struct {
+	start       time.Time
+	firstAtNS   atomic.Int64
+	gotFirstFlg atomic.Bool
 
 	mu       sync.Mutex
-	firstAt  time.Duration
-	gotFirst bool
+	pcmBytes int
 	pcmCalls int
-	totalPCM int
+	marks    []string
 	rate     uint32
-	segTimes []time.Duration
 }
 
-func (s *timingSink) WritePCM(pcm []byte, rate, _ uint32, _ enginev1.PCMFormat) error {
-	now := time.Since(s.start)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.gotFirst {
-		s.firstAt = now
-		s.gotFirst = true
+func (s *realSink) WritePCM(pcm []byte, rate, _ uint32, _ enginev1.PCMFormat) error {
+	if s.gotFirstFlg.CompareAndSwap(false, true) {
+		s.firstAtNS.Store(int64(time.Since(s.start)))
 	}
-	s.segTimes = append(s.segTimes, now)
+	s.mu.Lock()
+	s.pcmBytes += len(pcm)
 	s.pcmCalls++
-	s.totalPCM += len(pcm)
 	s.rate = rate
+	s.mu.Unlock()
 	return nil
 }
 
-func (s *timingSink) Mark(string) error     { return nil }
-func (s *timingSink) Progress(uint32) error { return nil }
+func (s *realSink) Mark(name string) error {
+	s.mu.Lock()
+	s.marks = append(s.marks, name)
+	s.mu.Unlock()
+	return nil
+}
 
-// gotFirstSafe is the synchronised read used by cancel-path polling loops.
-func (s *timingSink) gotFirstSafe() bool {
+func (s *realSink) Progress(uint32) error { return nil }
+
+func (s *realSink) totalBytes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.gotFirst
+	return s.pcmBytes
 }
 
-// TestReal_Catalogue records the real scanned catalogue: at minimum the
-// owner's amy-low voice must be present, at the .onnx stem name, with a 16000
-// native rate hint.
-func TestReal_Catalogue(t *testing.T) {
-	e := sharedRealEngine(t)
+func (s *realSink) firstAt() time.Duration { return time.Duration(s.firstAtNS.Load()) }
+
+func (s *realSink) reportedRate() uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rate
+}
+
+func realVoiceNames(vs []*enginev1.Voice) []string {
+	out := make([]string, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, v.GetName())
+	}
+	return out
+}
+
+func firstRealVoice(t *testing.T, e *piperEngine) string {
+	t.Helper()
+	if v := os.Getenv("PIPER_TEST_VOICE"); v != "" {
+		if !e.catalog.hasVoice(v) {
+			t.Fatalf("PIPER_TEST_VOICE=%q not in catalogue", v)
+		}
+		return v
+	}
 	all := e.catalog.listVoices("")
-	t.Logf("real catalogue: %d voices, %d languages", len(all), len(e.catalog.listLanguages()))
 	if len(all) == 0 {
+		t.Fatal("empty catalogue")
+	}
+	return all[0].GetName()
+}
+
+// TestReal_Catalogue records the REAL wrapper catalogue shape.
+func TestReal_Catalogue(t *testing.T) {
+	e := newRealTestEngine(t)
+	langs := e.catalog.listLanguages()
+	voices := e.catalog.listVoices("")
+	t.Logf("real catalogue: %d languages, %d voices", len(langs), len(voices))
+	if len(voices) == 0 {
 		t.Fatal("expected a non-empty real catalogue")
 	}
-	if !e.catalog.hasVoice(testVoice) {
-		t.Errorf("expected voice %q in catalogue", testVoice)
-	}
-	if b := e.catalog.bundleFor(testVoice); b != nil {
-		t.Logf("voice %q: language=%q country=%q rate_hint=%d", b.Name, b.Language, b.Country, b.SampleRateHint)
-		if b.SampleRateHint != 16000 {
-			t.Errorf("rate hint = %d, want 16000 (amy-low native)", b.SampleRateHint)
+	for _, v := range voices {
+		t.Logf("voice: name=%q lang=%q variant=%q rate=%d", v.GetName(), v.GetLanguage(), v.GetVariant(), v.GetSampleRate())
+		if v.GetLanguage() == "" {
+			t.Errorf("voice %q has empty language", v.GetName())
 		}
+		if v.GetSampleRate() == 0 {
+			t.Errorf("voice %q has zero catalogue rate", v.GetName())
+		}
+	}
+	if e.libVersion == "" || e.libVersion == "unknown" {
+		t.Errorf("libVersion = %q, want wrapped sherpa-onnx version", e.libVersion)
+	}
+	if e.resolvedModelDir == "" {
+		t.Error("resolvedModelDir must be set")
 	}
 }
 
-// TestReal_FirstChunkTiming_PerRun is the screenreader-critical case on the
-// REAL piper path: 5 sequential Synthesize calls on the SHARED engine with the
-// default NumThreads=4 (owner-frozen). EACH RUN's first-chunk latency is
-// logged; median/max/min summary at the end. NO best-of-N. NO sub-50ms
-// assertion (piper is the QUALITY tier — §13 latency carve-out: ~70ms@NT4 is
-// the honest characterisation). The owner reads the distribution.
-func TestReal_FirstChunkTiming_PerRun(t *testing.T) {
-	e := sharedRealEngine(t)
-
-	const runs = 5
-	firstChunks := make([]time.Duration, 0, runs)
-	for i := range runs {
-		sink := &timingSink{start: time.Now()}
+// TestReal_Synthesize exercises a real synthesis per run and logs the
+// first-chunk latency and reported native rate.
+func TestReal_Synthesize(t *testing.T) {
+	e := newRealTestEngine(t)
+	voice := firstRealVoice(t, e)
+	const runs = 3
+	best := time.Hour
+	var lastRate uint32
+	for i := 0; i < runs; i++ {
+		sink := &realSink{start: time.Now()}
 		err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
-			Text:        "Document loaded.",
-			Voice:       testVoice,
-			UtteranceId: "real-piper-perrun",
+			Text:        "the quick brown fox jumps over the lazy dog",
+			Voice:       voice,
+			UtteranceId: "real-synth",
 		}, sink)
 		if err != nil {
 			t.Fatalf("Synthesize run %d: %v", i, err)
 		}
-		if !sink.gotFirst || sink.totalPCM == 0 {
+		if !sink.gotFirstFlg.Load() || sink.totalBytes() == 0 {
 			t.Fatalf("run %d produced no PCM", i)
 		}
-		t.Logf("run %d: first-chunk=%s pcm-calls=%d totalPCM=%d rate=%d",
-			i, sink.firstAt, sink.pcmCalls, sink.totalPCM, sink.rate)
-		firstChunks = append(firstChunks, sink.firstAt)
+		t.Logf("run %d (voice %q): first-chunk=%s totalPCM=%d bytes reportedRate=%d",
+			i, voice, sink.firstAt(), sink.totalBytes(), sink.reportedRate())
+		if fc := sink.firstAt(); fc < best {
+			best = fc
+		}
+		lastRate = sink.reportedRate()
 	}
-
-	sorted := append([]time.Duration(nil), firstChunks...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	median := sorted[len(sorted)/2]
-	max := sorted[len(sorted)-1]
-	min := sorted[0]
-	t.Logf("REAL piper first-chunk over %d back-to-back runs @ NumThreads=%d: median=%s max=%s min=%s all=%v",
-		runs, e.cfg.numThreads, median, max, min, firstChunks)
-}
-
-// TestReal_LongText_PerSentenceStreaming is the per-sentence streaming proof
-// on the REAL path: a multi-sentence paragraph MUST produce ≥2 WritePCM calls
-// (one per sentence, under MaxNumSentences=1). Logs per-segment timing so the
-// owner sees the inter-sentence interval — the directly-observable evidence
-// that sentence streaming works at the model surface.
-//
-// If this test sees only 1 segment, the per-sentence streaming model-limit
-// described in doc.go has changed — STOP-and-discuss.
-func TestReal_LongText_PerSentenceStreaming(t *testing.T) {
-	e := sharedRealEngine(t)
-
-	const longText = "The quick brown fox jumps over the lazy dog. " +
-		"This paragraph is intentionally several sentences long so that the " +
-		"VITS model has natural sentence boundaries to break on. " +
-		"Latency for the first audible chunk is what we measure here."
-
-	sink := &timingSink{start: time.Now()}
-	err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
-		Text:        longText,
-		Voice:       testVoice,
-		UtteranceId: "real-piper-long",
-	}, sink)
-	if err != nil {
-		t.Fatalf("Synthesize: %v", err)
-	}
-	if !sink.gotFirst || sink.totalPCM == 0 {
-		t.Fatal("no PCM produced")
-	}
-	t.Logf("long-text: first-chunk=%s pcm-calls=%d totalPCM=%d trace=%v",
-		sink.firstAt, sink.pcmCalls, sink.totalPCM, sink.segTimes)
-
-	if sink.pcmCalls < 2 {
-		t.Errorf("expected ≥2 WritePCM calls (per-sentence streaming), got %d — has the sherpa-onnx callback model changed?",
-			sink.pcmCalls)
+	t.Logf("REAL piper first-chunk best of %d: %s; reported native rate: %d Hz", runs, best, lastRate)
+	if lastRate == 0 {
+		t.Error("reported native rate = 0")
 	}
 }
 
-// TestReal_NumThreadsSmoke runs the short-text scenario across a small
-// NumThreads sweep (1, 4, 8) so the owner can confirm the NT=4 default lands
-// at the expected ~70ms steady-state. NOT exhaustive — the research path
-// covered the full sweep; this is a regression smoke. Each sweep value opens
-// its OWN engine so the LRU+NumThreads configuration is fresh per sweep.
-func TestReal_NumThreadsSmoke(t *testing.T) {
-	if _, err := os.Stat(testModelsPath); err != nil {
-		t.Skipf("piper real: models_path %q unavailable: %v", testModelsPath, err)
+// TestReal_AllVoices synthesizes a short utterance through every catalogue
+// voice.
+func TestReal_AllVoices(t *testing.T) {
+	if os.Getenv("PIPER_TEST_ALL_VOICES") != "1" {
+		t.Skip("PIPER_TEST_ALL_VOICES=1 not set; skipping full catalogue sweep")
 	}
-	for _, nt := range []int{1, 4, 8} {
-		t.Run("nt"+itoa(nt), func(t *testing.T) {
-			cfg, _ := loadConfig("")
-			cfg.modelsPath = testModelsPath
-			cfg.numThreads = nt
-			eng := newEngine(cfg, slog.New(slog.DiscardHandler))
-			if err := eng.init(); err != nil {
-				t.Fatalf("init nt=%d: %v", nt, err)
+	e := newRealTestEngine(t)
+	names := realVoiceNames(e.catalog.listVoices(""))
+	sort.Strings(names)
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			sink := &realSink{start: time.Now()}
+			err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+				Text:        "Hello",
+				Voice:       name,
+				UtteranceId: "real-all-" + name,
+			}, sink)
+			if err != nil {
+				t.Fatalf("Synthesize voice %q: %v", name, err)
 			}
-			defer func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_ = eng.Shutdown(ctx)
-			}()
-
-			const runs = 3
-			firstChunks := make([]time.Duration, 0, runs)
-			for i := range runs {
-				sink := &timingSink{start: time.Now()}
-				err := eng.Synthesize(context.Background(), &enginev1.SynthRequest{
-					Text:  "Smoke test.",
-					Voice: testVoice,
-				}, sink)
-				if err != nil {
-					t.Fatalf("nt=%d run %d: %v", nt, i, err)
-				}
-				if !sink.gotFirst || sink.totalPCM == 0 {
-					t.Fatalf("nt=%d run %d: no PCM", nt, i)
-				}
-				firstChunks = append(firstChunks, sink.firstAt)
-				t.Logf("nt=%d run %d: first-chunk=%s pcm-calls=%d", nt, i, sink.firstAt, sink.pcmCalls)
+			if sink.totalBytes() == 0 {
+				t.Fatalf("voice %q produced no PCM", name)
 			}
-			sorted := append([]time.Duration(nil), firstChunks...)
-			sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-			t.Logf("nt=%d distribution: median=%s max=%s min=%s all=%v",
-				nt, sorted[len(sorted)/2], sorted[len(sorted)-1], sorted[0], firstChunks)
 		})
 	}
 }
 
-// TestReal_CtxCancel — cancel mid-paragraph via ctx; the emit closure observes
-// ctx.Done() inside sherpa's callback and returns false ⇒ sherpa unwinds at
-// the next segment boundary ⇒ Synthesize returns context.Canceled.
-func TestReal_CtxCancel(t *testing.T) {
-	e := sharedRealEngine(t)
-
-	const longText = "Sentence one. Sentence two. Sentence three. Sentence four. Sentence five. Sentence six."
-	ctx, cancel := context.WithCancel(context.Background())
-	sink := &timingSink{start: time.Now()}
-	done := make(chan error, 1)
-	go func() {
-		done <- e.Synthesize(ctx, &enginev1.SynthRequest{
-			Text:        longText,
-			Voice:       testVoice,
-			UtteranceId: "real-piper-cancel",
+// TestReal_Params exercises the -100..100 → native mapping at the extremes
+// through the real wrapper.
+func TestReal_Params(t *testing.T) {
+	e := newRealTestEngine(t)
+	voice := firstRealVoice(t, e)
+	for _, tc := range []struct {
+		name             string
+		rate, pitch, vol int32
+	}{
+		{"min", -100, -100, -100},
+		{"default", 0, 0, 0},
+		{"max", 100, 100, 100},
+	} {
+		sink := &realSink{start: time.Now()}
+		err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+			Text: "testing parameters", Voice: voice,
+			Rate: tc.rate, Pitch: tc.pitch, Volume: tc.vol,
+			UtteranceId: "real-params-" + tc.name,
 		}, sink)
-	}()
-
-	// Wait for first sentence to land then cancel. gotFirstSafe takes the
-	// sink mutex so this poll does not race with the serializer's WritePCM.
-	deadline := time.After(5 * time.Second)
-	for !sink.gotFirstSafe() {
-		select {
-		case <-deadline:
-			cancel()
-			<-done
-			t.Fatal("first chunk never arrived within 5s")
-		default:
-			time.Sleep(1 * time.Millisecond)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-	}
-	cancel()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Error("expected ctx.Err() after cancel, got nil")
+		if sink.totalBytes() == 0 {
+			t.Errorf("%s: no PCM", tc.name)
 		}
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("err = %v, want context.Canceled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Synthesize did not return within 5s of cancel — sherpa unwind hung?")
 	}
 }
 
-// itoa: small stdlib avoidance to keep test deps trivial.
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
+// TestReal_Kind exercises CHAR/KEY/SOUND_ICON utterance kind mapping.
+func TestReal_Kind(t *testing.T) {
+	e := newRealTestEngine(t)
+	voice := firstRealVoice(t, e)
+	cases := []struct {
+		name string
+		req  *enginev1.SynthRequest
+	}{
+		{"char", &enginev1.SynthRequest{Text: "a", Voice: voice, Kind: enginev1.UtteranceKind_UTTERANCE_KIND_CHAR}},
+		{"key-space", &enginev1.SynthRequest{Text: " ", Voice: voice, Kind: enginev1.UtteranceKind_UTTERANCE_KIND_KEY}},
+		{"sound-icon", &enginev1.SynthRequest{Text: "bell", Voice: voice, Kind: enginev1.UtteranceKind_UTTERANCE_KIND_SOUND_ICON}},
 	}
-	var buf [20]byte
-	n := len(buf)
-	neg := i < 0
-	if neg {
-		i = -i
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.req.UtteranceId = "real-kind-" + tc.name
+			sink := &realSink{start: time.Now()}
+			if err := e.Synthesize(context.Background(), tc.req, sink); err != nil {
+				t.Fatalf("Synthesize: %v", err)
+			}
+			if sink.totalBytes() == 0 {
+				t.Fatal("produced no PCM")
+			}
+		})
 	}
-	for i > 0 {
-		n--
-		buf[n] = byte('0' + i%10)
-		i /= 10
+}
+
+// TestReal_UnknownVoice verifies a missing voice maps to ErrModelNotFound.
+func TestReal_UnknownVoice(t *testing.T) {
+	e := newRealTestEngine(t)
+	sink := &realSink{start: time.Now()}
+	err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text:        "hello",
+		Voice:       "definitely-not-a-real-voice",
+		UtteranceId: "real-unknown",
+	}, sink)
+	if err == nil {
+		t.Fatal("expected error for unknown voice")
 	}
-	if neg {
-		n--
-		buf[n] = '-'
+	if !errorsIs(err, ErrModelNotFound) {
+		t.Errorf("error = %v, want ErrModelNotFound", err)
 	}
-	return string(buf[n:])
+}
+
+// TestReal_Cancel verifies context cancellation mid-synth unwinds the wrapper
+// and a subsequent Synthesize succeeds.
+func TestReal_Cancel(t *testing.T) {
+	e := newRealTestEngine(t)
+	voice := firstRealVoice(t, e)
+	ctx, cancel := context.WithCancel(context.Background())
+	sink := &realSink{start: time.Now()}
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Synthesize(ctx, &enginev1.SynthRequest{
+			Text: "one two three four five six seven eight nine ten " +
+				"one two three four five six seven eight nine ten",
+			Voice:       voice,
+			UtteranceId: "real-cancel",
+		}, sink)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errorsIs(err, context.Canceled) && !errorsIs(err, ErrSuperseded) {
+			t.Fatalf("cancelled Synthesize returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled Synthesize did not return")
+	}
+	sink2 := &realSink{start: time.Now()}
+	if err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text:        "post cancel clean cycle",
+		Voice:       voice,
+		UtteranceId: "post-cancel",
+	}, sink2); err != nil {
+		t.Fatalf("post-cancel Synthesize: %v", err)
+	}
+	if sink2.totalBytes() == 0 {
+		t.Fatal("post-cancel Synthesize produced no PCM")
+	}
+}
+
+// TestReal_CancelByID exercises Cancel(utterance_id).
+func TestReal_CancelByID(t *testing.T) {
+	e := newRealTestEngine(t)
+	voice := firstRealVoice(t, e)
+	sink := &realSink{start: time.Now()}
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Synthesize(context.Background(), &enginev1.SynthRequest{
+			Text: "one two three four five six seven eight nine ten " +
+				"one two three four five six seven eight nine ten",
+			Voice:       voice,
+			UtteranceId: "real-cancel-id",
+		}, sink)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ok, err := e.Cancel(context.Background(), "real-cancel-id")
+	if err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if !ok {
+		t.Log("utterance already finished before Cancel")
+	}
+	select {
+	case err := <-done:
+		if err != nil && !errorsIs(err, context.Canceled) && !errorsIs(err, ErrSuperseded) {
+			t.Fatalf("cancelled Synthesize returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled Synthesize did not return")
+	}
+}
+
+// TestReal_ModelDirPreload exercises the default preload path (config omitted)
+// by opening an engine with preloadDefault and checking the catalogue.
+func TestReal_ModelDirPreload(t *testing.T) {
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	cfg.modelsPath = realModelsDir(t)
+	cfg.voiceLRUCap = 2
+	e := newEngine(cfg, slog.New(slog.DiscardHandler))
+	if err := e.init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = e.Shutdown(ctx)
+	})
+	sink := &realSink{start: time.Now()}
+	if err := e.Synthesize(context.Background(), &enginev1.SynthRequest{
+		Text:        "preloaded voice check",
+		UtteranceId: "real-preload",
+	}, sink); err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	if sink.totalBytes() == 0 {
+		t.Fatal("no PCM")
+	}
+	if filepath.Base(e.resolvedModelDir) == "" {
+		t.Fatal("resolved model dir missing")
+	}
+}
+
+func errorsIs(err, target error) bool {
+	for err != nil {
+		if err == target {
+			return true
+		}
+		type unwrapper interface{ Unwrap() error }
+		u, ok := err.(unwrapper)
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
 }

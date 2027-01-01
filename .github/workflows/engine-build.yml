@@ -192,20 +192,7 @@ jobs:
                         --out "build/native-inputs/${ENGINE}-${ARCH}" \
                         --cache-dir build/pins/cache
                       ;;
-                    piper)
-                      case "${ARCH}" in
-                        amd64) go_arch="x86_64" ;;
-                        arm64) go_arch="aarch64" ;;
-                        *) echo "unsupported piper arch: ${ARCH}" >&2; exit 1 ;;
-                      esac
-                      src="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux@v1.13.2/lib/${go_arch}-unknown-linux-gnu"
-                      test -d "${src}"
-                      cp -a "${src}/." "build/native-inputs/piper-${ARCH}/"
-                      for lib in libonnxruntime.so libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so; do
-                        test -s "build/native-inputs/piper-${ARCH}/${lib}"
-                      done
-                      ;;
-                    espeak|rhvoice|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+                    espeak|rhvoice|piper|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
                       python3 -B scripts/resolve_plugin_inputs.py engine \
                         --lock plugins/upstreams.lock.json \
                         --engine "${ENGINE}" \
