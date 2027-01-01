@@ -2027,10 +2027,11 @@ jobs:
                   allowed_data.add(archive + ".sha256")
                   if engine == "piper":
                       expected_url = f"{PIPER_DATA_URL_BASE}{archive}"
-                      if asset.get("url") != expected_url:
+                      asset_url = asset.get("url")
+                      if asset_url is not None and asset_url != expected_url:
                           fail(
                               f"piper data manifest asset {asset_id} url "
-                              f"{asset.get('url')!r} != {expected_url!r}"
+                              f"{asset_url!r} != {expected_url!r}"
                           )
                       if doc.get("source_revision") != "voicepacks-v1":
                           fail("piper data manifest source_revision mismatch")

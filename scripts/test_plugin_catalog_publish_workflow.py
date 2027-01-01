@@ -578,8 +578,6 @@ def build_fixture(workspace: Path) -> dict:
                 "archive": archive,
                 "sha256": digest,
                 "size": 1000 + len(archive),
-                "url": "https://github.com/Ravino/voicego-engine-piper/releases/"
-                f"download/voicepacks-v1/{archive}",
                 "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
                 "source_revision": "voicepacks-v1",
                 "build_recipe": "piper-model-release-v1",
