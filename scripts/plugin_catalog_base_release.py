@@ -34,11 +34,15 @@ SMOKE_DATA_ASSETS: dict[str, tuple[str, ...]] = {
     "largo": ("largo-voice-lina", "largo-voice-dan"),
     "tremola": ("tremola-voice-full",),
     "piper-streaming": ("piper-streaming-ru_RU-irina-medium",),
-    # Classic piper models are fetched from the external engine release by
-    # fetch_piper_models.py; this row also drives the rewrite --limit-assets
+    # External engine-release model/voice packs are fetched by
+    # fetch_piper_models.py; these rows also drive the rewrite --limit-assets
     # filter so only the fetched descriptor stays in the smoke catalog.
     "piper": ("ru_RU-irina-medium",),
 }
+
+# Engines whose data assets are hosted on an external immutable release and
+# therefore never downloaded from the main plugin-catalog release.
+EXTERNAL_SMOKE_DATA_ENGINES = ("piper", "piper-streaming")
 
 
 def smoke_asset_limits(plan: dict[str, Any]) -> dict[str, tuple[str, ...]]:
@@ -56,7 +60,7 @@ def smoke_asset_limits(plan: dict[str, Any]) -> dict[str, tuple[str, ...]]:
     }
     limits: dict[str, tuple[str, ...]] = {}
     for engine, ids in sorted(SMOKE_DATA_ASSETS.items()):
-        if engine in changed and engine != "piper":
+        if engine in changed and engine not in EXTERNAL_SMOKE_DATA_ENGINES:
             continue
         limits[engine] = tuple(ids)
     return limits
@@ -231,9 +235,9 @@ def smoke_download_names(base_index: dict[str, Any], plan: dict[str, Any]) -> li
             archive = _bundled_archive_name(base_index, engine, arch)
             names.add(archive)
             names.add(archive + ".sha256")
-        if engine == "piper":
-            # Classic piper models are external engine-release assets fetched
-            # separately; they are never downloaded from the catalog release.
+        if engine in EXTERNAL_SMOKE_DATA_ENGINES:
+            # External engine-release data assets are fetched separately; they
+            # are never downloaded from the catalog release.
             continue
         if engine in data_built:
             continue

@@ -157,9 +157,10 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The current lock is fully pinned: 30 entries (including the external
-  `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`, `tremola` and `newfon` engine
-  entries and their voice-pack data entries), 33 inputs, 96 expected outputs, 0 `needs_pin`;
+  valid. The current lock is fully pinned: 32 entries (including the external
+  `piper-streaming`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`,
+  `tremola` and `newfon` engine entries and their voice-pack data entries;
+  legacy entries remain frozen), 33 inputs, 103 expected outputs, 0 `needs_pin`;
   validation with `--require-pinned` passes:
 
   ```sh
@@ -608,10 +609,10 @@ The legacy full-run description below remains the reference checklist for
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (30 entries, 33
-   inputs, 96 expected outputs, 0 `needs_pin`) plus the `granit`, `lumen`,
-   `vesper`, `zarya`, `kadet`, `largo`, `tremola` and `newfon` build-revision lock
-   cross-checks, and checks that every frozen
+   `scripts/plugin_upstreams.py validate --require-pinned` (32 entries, 33
+   inputs, 103 expected outputs, 0 `needs_pin`) plus the `piper-streaming`,
+   `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`, `tremola` and
+   `newfon` build-revision lock cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
    the `espeak-1.0.0`, `rhvoice-1.0.1`, `piper-1.0.0`, `newfon-0.3.0` bundles
    with `.sha256` sidecars) is present and matches the frozen inventory
@@ -908,8 +909,8 @@ Default policy for this phase:
 As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
-deterministic archives, real fully pinned upstream lock entries (now 30
-entries, 33 inputs, 96 expected outputs, 0 `needs_pin`),
+deterministic archives, real fully pinned upstream lock entries (now 32
+entries, 33 inputs, 103 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the

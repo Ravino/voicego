@@ -1,12 +1,15 @@
 # voicego-engine-piper-streaming plugin config (ADR-0020).
 #
-# Positioning: separate opt-in streaming Piper engine. It decodes a split
-# VITS model (encoder.onnx + decoder.onnx) through directly linked ONNX
-# Runtime 1.24.4 and phonemizes through a pinned eSpeak NG 1.52.0 backport
-# (espeak_TextToPhonemesWithTerminator). Short utterances (<= 1.0 s encoded)
-# use one whole-graph decode; longer ones stream adaptive decoder windows with
-# a small future-audio buffer instead of waiting for the whole utterance. The
-# internal threshold defaults to 1.0 s and is guard-railed to [0.8, 1.5] s.
+# Positioning: separate opt-in streaming Piper engine. Plugin 1.1.0 links the
+# external piper-streaming C ABI wrapper (libpiper_streaming_tts.a from
+# Ravino/voicego-engine-piper-streaming v0.1.0) plus its declared runtime
+# libraries (libonnxruntime.so, libespeak-ng.so.1, libstdc++.so.6,
+# libgcc_s.so.1) under the bundle's lib/. The wrapper decodes a split VITS
+# model (encoder.onnx + decoder.onnx), phonemizes through its embedded eSpeak
+# NG, and streams adaptive decoder windows with a small future-audio buffer:
+# short utterances (<= 1.0 s encoded) use one whole-graph decode, longer ones
+# stream adaptive windows. The internal threshold default is 1.0 s,
+# guard-railed to [0.8, 1.5] s.
 #
 # This file is the PLUGIN's own config — voicegod NEVER parses it. The host
 # hands its path to the plugin via VOICEGO_PLUGIN_CONFIG at spawn. The matching
@@ -46,8 +49,8 @@ models_path = ""
 # omits both voice and language. Empty leaves it unset.
 # default_language = "ru-RU"
 
-# ONNX Runtime intra-op thread count (inter-op is always 1). Values <= 0 use
-# the documented default (4).
+# Wrapper inference thread count (ONNX Runtime intra-op; inter-op is always 1).
+# Values <= 0 use the documented default (4).
 num_threads = 4
 
 # Model load policy: "eager" (default) warms either the voices in

@@ -200,10 +200,14 @@ SPECS = {
         },
     },
     "piper-streaming": {
-        "recipe": "split-streaming-bundle-v1",
-        "manifest": "piper-streaming-models-manifest.json",
+        "recipe": "piper-streaming-voice-pack-release-v1",
+        "recipes": (
+            "piper-streaming-voice-pack-release-v1",
+            "split-streaming-bundle-v1",
+        ),
+        "manifest": "piper-streaming-data-manifest.json",
         "required": "piper-streaming-ru_RU-irina-medium",
-        "sidecars": True,
+        "external": True,
         "pattern": re.compile(r"^piper-streaming-[A-Za-z0-9_.-]+$"),
         "output_re": re.compile(
             r"^piper-streaming-[A-Za-z0-9_.-]+-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz(?:\.sha256)?$"
@@ -402,12 +406,15 @@ LEGACY_ENTRIES_REPLACED_BY = {
     "espeak-data": "espeak-voice-packs",
     "rhvoice-data": "rhvoice-voice-packs",
     "piper-models": "piper-voice-packs",
+    "piper-streaming-models": "piper-streaming-voice-packs",
 }
 seen_outputs = {engine: set() for engine in SPECS}
 for entry in lock_doc.get("entries", []):
     if not isinstance(entry, dict):
         continue
     if LEGACY_ENTRIES_REPLACED_BY.get(entry.get("id")) in lock_entry_ids:
+        continue
+    if entry.get("kind") != "data":
         continue
     artifacts = entry.get("expected_artifacts", []) or []
     if not isinstance(artifacts, list):

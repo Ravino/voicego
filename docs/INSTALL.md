@@ -430,9 +430,10 @@ Install them for the current
 user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; the published
 catalog includes Linux `amd64`/`arm64` artifacts for `espeak-ng`,
-`piper-streaming`, Newfon 0.6.0 (external staticlib), Kadet 1.0.0 and Tremola
-1.0.0 (external staticlib) and the other external engines with `min_voicego:
-2.8.1` gating;
+`piper-streaming` 1.1.0 (external staticlib wrapper plus four declared runtime
+libraries), Newfon 0.6.0 (external staticlib), Kadet 1.0.0 and Tremola 1.0.1
+(external staticlib) and the other external engines with `min_voicego: 2.8.1`
+gating;
 the schema-2 catalog needs voicego 2.8+; see
 [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md)) or from a local signed bundle. Catalog installs bundle
 the engine's private libraries under `$ORIGIN/lib` and offer recommended data

@@ -9,12 +9,14 @@ by default.  RHVoice, Piper and classic eSpeak manifests are emitted as schema
 2 with catalog asset descriptors (RHVoice, Piper, Newfon and eSpeak/GNU
 eSpeak-ng); Newfon and eSpeak-ng require voicego 2.8.1.
 
-Catalog-hosted data archives (RHVoice language/voice packs, classic
-``espeak-data``, ``espeak-ng-data``, ``newfon-rulex-data``, the three Granit
-Miron voice packs, the five pre-split ``piper-streaming`` voice bundles and
-the external-engine voice packs including ``kadet-voice-egor`` and ``tremola-voice-full``)
-are supplied by a pinned data build manifest passed with ``--data-manifest
-ENGINE=PATH``.  The manifest JSON contract is::
+Data assets (RHVoice language/voice packs, classic ``espeak-data``,
+``espeak-ng-data``, ``newfon-rulex-data``, the three Granit Miron voice packs,
+the five ``piper-streaming`` voice bundles, and the external-engine voice
+packs including ``kadet-voice-egor`` and ``tremola-voice-full``) are supplied
+by a pinned data build manifest passed with ``--data-manifest ENGINE=PATH``.
+For external engines (``piper``, ``piper-streaming``) catalog URLs point at
+the immutable engine repository ``voicepacks-v1`` release and no local archive
+is staged.  The manifest JSON contract is::
 
     {
       "schema_version": 1,
@@ -27,7 +29,9 @@ ENGINE=PATH``.  The manifest JSON contract is::
                 "granit-voice-pack-release-v1" | "lumen-voice-pack-release-v1" |
                 "vesper-voice-pack-release-v1" | "zarya-voice-pack-release-v1" |
                 "kadet-voice-pack-release-v1" | "largo-voice-pack-release-v1" |
-                "tremola-voice-pack-release-v1" | "split-streaming-bundle-v1",
+                "tremola-voice-pack-release-v1" |
+                "piper-streaming-voice-pack-release-v1" |
+                "split-streaming-bundle-v1",
       "assets": [
         {
           "id": "rhvoice-lang-ru",
@@ -155,6 +159,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     NEWFON_DATA_BUILD_RECIPE,
     PIPER_MODEL_DATA_BUILD_RECIPE,
     PIPER_STREAMING_BUILD_RECIPE,
+    PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
     RHVOICE_VOICE_DATA_BUILD_RECIPE,
     TREMOLA_VOICE_DATA_BUILD_RECIPE,
@@ -539,13 +544,14 @@ DATA_MANIFEST_RECIPES = {
     "kadet": KADET_VOICE_DATA_BUILD_RECIPE,
     "largo": LARGO_VOICE_DATA_BUILD_RECIPE,
     "tremola": TREMOLA_VOICE_DATA_BUILD_RECIPE,
-    "piper-streaming": PIPER_STREAMING_BUILD_RECIPE,
+    "piper-streaming": PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE,
 }
 # Frozen pre-migration data recipes accepted alongside the current recipe for
 # already-published versions (dual-accept deprecation window).
 LEGACY_DATA_MANIFEST_RECIPES = {
     "espeak": (ESPEAK_DATA_BUILD_RECIPE,),
     "rhvoice": (RHVOICE_DATA_BUILD_RECIPE,),
+    "piper-streaming": (PIPER_STREAMING_BUILD_RECIPE,),
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (
     "license",

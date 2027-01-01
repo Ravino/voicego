@@ -94,7 +94,7 @@ DATA_GROUPS: dict[str, dict[str, Any]] = {
     "tremola": {"engines": ("tremola",), "recipes": ("tremola-voice-pack-release-v1",)},
     "piper-streaming": {
         "engines": ("piper-streaming",),
-        "recipes": ("split-streaming-bundle-v1",),
+        "recipes": ("piper-streaming-voice-pack-release-v1",),
     },
 }
 
@@ -111,7 +111,7 @@ DATA_ENTRY_BY_ENGINE: dict[str, str] = {
     "kadet": "kadet-voice-packs",
     "largo": "largo-voice-packs",
     "tremola": "tremola-voice-packs",
-    "piper-streaming": "piper-streaming-models",
+    "piper-streaming": "piper-streaming-voice-packs",
 }
 ALIAS_DATA_GROUP: dict[str, str] = {
     engine: ("core" if engine in DATA_GROUPS["core"]["engines"] else engine)

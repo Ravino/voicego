@@ -8,7 +8,8 @@
 #     piper_streaming_models), asset kind piper_streaming_model and its
 #     generic_tree layout (flat root with encoder.onnx, decoder.onnx,
 #     tokens.txt, *.onnx.json, split.json, espeak-ng-data/; forbids *.tar*);
-#   - file map hashes/sizes/modes and mandatory license/notice texts.
+#   - file map hashes/sizes/modes and mandatory license/notice texts under
+#     LICENSE.txt, LICENSE-ENGINE.txt and licenses/.
 # Negative cases (on scratch copies, never the original): a root symlink, an
 # extra root entry and a missing runtime requirement must all be rejected.
 #
@@ -58,8 +59,8 @@ fi
 
 if [[ ! -d "${BUNDLE}" ]]; then
     echo "SKIP: piper-streaming contract: plugin bundle not found: ${BUNDLE}"
-    echo "      build it with scripts/build_piper_streaming_native.sh (needs a"
-    echo "      pinned eSpeak NG stage/source and ORT 1.24.4 lib input) or pass"
+    echo "      build it with cmd/voicego-engine-piper-streaming/build_bundle.py"
+    echo "      from the normalized external piper-streaming engine input or pass"
     echo "      PIPER_STREAMING_BUNDLE=/path/to/bundle."
     if [[ "${STRICT}" == "1" ]]; then
         exit 3
@@ -146,27 +147,17 @@ REQUIRED_TOP = {
     "voicego-engine-piper-streaming",
     "piper-streaming.example.toml",
     "LICENSE.txt",
-    "espeak-ng-LICENSE.txt",
-    "espeak-ng-SOURCE-OFFER.txt",
-    "onnxruntime-LICENSE.txt",
-    "BUILD-INPUTS.json",
+    "LICENSE-ENGINE.txt",
+    "licenses",
     "lib",
-}
-EXPECTED_ORT_INPUT = {
-    "amd64": (
-        "88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf",
-        25008897,
-    ),
-    "arm64": (
-        "7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7",
-        32116504,
-    ),
 }
 NOTICES = (
     "LICENSE.txt",
-    "espeak-ng-LICENSE.txt",
-    "espeak-ng-SOURCE-OFFER.txt",
-    "onnxruntime-LICENSE.txt",
+    "LICENSE-ENGINE.txt",
+    "licenses/GPL-3.0.txt",
+    "licenses/espeak-ng-LICENSE.txt",
+    "licenses/onnxruntime-LICENSE.txt",
+    "licenses/utf8proc-LICENSE.md",
 )
 EXPECTED_REQUIREMENTS = {
     "piper_streaming_libespeak_ng",
@@ -251,14 +242,16 @@ def validate_plugin_bundle(root, checks=None):
             return ""
 
     lic = read_text("LICENSE.txt")
-    want("GNU GENERAL PUBLIC LICENSE" in lic, "LICENSE.txt is not the GPL-3.0 text")
-    want("Version 3" in lic, "LICENSE.txt does not mention GPL version 3")
-    offer = read_text("espeak-ng-SOURCE-OFFER.txt")
-    want("eSpeak NG" in offer, "espeak-ng-SOURCE-OFFER.txt does not name eSpeak NG")
-    want("4870adfa25b1a32b4361592f1be8a40337c58d6c" in offer,
-         "espeak-ng-SOURCE-OFFER.txt lacks pinned eSpeak NG revision")
-    ort_lic = read_text("onnxruntime-LICENSE.txt")
-    want("MIT License" in ort_lic, "onnxruntime-LICENSE.txt is not the MIT text")
+    want("GNU AFFERO GENERAL PUBLIC LICENSE" in lic,
+         "LICENSE.txt is not the AGPL-3.0 text")
+    want("Version 3" in lic, "LICENSE.txt does not mention AGPL version 3")
+    engine_lic = read_text("LICENSE-ENGINE.txt")
+    want("GNU GENERAL PUBLIC LICENSE" in engine_lic,
+         "LICENSE-ENGINE.txt is not the engine license text")
+    ort_lic = read_text("licenses/onnxruntime-LICENSE.txt")
+    want("MIT License" in ort_lic, "licenses/onnxruntime-LICENSE.txt is not the MIT text")
+    espeak_lic = read_text("licenses/espeak-ng-LICENSE.txt")
+    want("eSpeak NG" in espeak_lic, "licenses/espeak-ng-LICENSE.txt does not name eSpeak NG")
 
     manifest_path = os.path.join(root, "plugin.json")
     if not os.path.isfile(manifest_path):
@@ -271,8 +264,8 @@ def validate_plugin_bundle(root, checks=None):
 
     want(m.get("schema_version") == 2, f"schema_version = {m.get('schema_version')!r}, want 2")
     want(m.get("engine") == "piper-streaming", f"engine = {m.get('engine')!r}")
-    want(m.get("plugin_version") == "1.0.2",
-         f"plugin_version = {m.get('plugin_version')!r}, want 1.0.2")
+    want(m.get("plugin_version") == "1.1.0",
+         f"plugin_version = {m.get('plugin_version')!r}, want 1.1.0")
     comp = m.get("compatibility") or {}
     want(comp.get("min_voicego") == "2.8.0",
          f"compatibility.min_voicego = {comp.get('min_voicego')!r}, want 2.8.0")
@@ -355,7 +348,12 @@ def validate_plugin_bundle(root, checks=None):
     want(("default_language", "asset.language") in seed_keys, "asset seeds missing default_language")
 
     # Bundled libraries required by the requirements.
-    for lib in ("libespeak-ng.so.1", "libonnxruntime.so"):
+    for lib in (
+        "libespeak-ng.so.1",
+        "libonnxruntime.so",
+        "libstdc++.so.6",
+        "libgcc_s.so.1",
+    ):
         p = os.path.join(root, "lib", lib)
         if not os.path.isfile(p) or os.path.islink(p):
             errors.append(f"required bundled library missing: lib/{lib}")
@@ -386,62 +384,16 @@ def validate_plugin_bundle(root, checks=None):
         except ValueError:
             errors.append(f"{rel}: invalid manifest mode {meta.get('mode')!r}")
 
-    # BUILD-INPUTS.json records the canonical native input pins and the
-    # post-patchelf bundled library digests.
+    # Manifest provenance must point at the main voicego repository and be
+    # pinned to a full commit revision.
     if checks.get("provenance", True):
-        prov_path = os.path.join(root, "BUILD-INPUTS.json")
-        if not os.path.isfile(prov_path) or os.path.islink(prov_path):
-            errors.append("BUILD-INPUTS.json missing")
-        else:
-            try:
-                with open(prov_path, "r", encoding="utf-8") as fh:
-                    prov = json.load(fh)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"BUILD-INPUTS.json is not valid JSON: {exc}")
-                prov = None
-            if isinstance(prov, dict):
-                want(prov.get("schema_version") == 1,
-                     f"BUILD-INPUTS schema_version = {prov.get('schema_version')!r}, want 1")
-                want(prov.get("engine") == "piper-streaming",
-                     f"BUILD-INPUTS engine = {prov.get('engine')!r}")
-                want(prov.get("plugin_version") == "1.0.2",
-                     f"BUILD-INPUTS plugin_version = {prov.get('plugin_version')!r}")
-                arch = prov.get("arch")
-                want(arch in EXPECTED_ORT_INPUT,
-                     f"BUILD-INPUTS arch = {arch!r}, want one of {sorted(EXPECTED_ORT_INPUT)}")
-                ort = prov.get("onnxruntime") or {}
-                want(ort.get("version") == "1.24.4",
-                     f"BUILD-INPUTS ONNX Runtime version = {ort.get('version')!r}")
-                want(ort.get("api_version") == 24,
-                     f"BUILD-INPUTS ONNX Runtime api_version = {ort.get('api_version')!r}")
-                inp = ort.get("input") or {}
-                want(inp.get("file") == "libonnxruntime.so",
-                     f"BUILD-INPUTS ONNX Runtime input file = {inp.get('file')!r}")
-                if arch in EXPECTED_ORT_INPUT:
-                    want((inp.get("sha256"), inp.get("size")) == EXPECTED_ORT_INPUT[arch],
-                         "BUILD-INPUTS ONNX Runtime input digest/size does not match "
-                         f"the canonical {arch} pin")
-                for label, item, want_path in (
-                    ("onnxruntime", ort.get("bundled") or {}, "lib/libonnxruntime.so"),
-                    ("espeak_ng", (prov.get("espeak_ng") or {}).get("bundled_library") or {},
-                     "lib/libespeak-ng.so.1"),
-                ):
-                    want(item.get("path") == want_path,
-                         f"BUILD-INPUTS {label} bundled path = {item.get('path')!r}")
-                    p = os.path.join(root, want_path)
-                    if os.path.isfile(p) and not os.path.islink(p):
-                        st = os.stat(p)
-                        want(item.get("sha256") == sha256_file(p),
-                             f"BUILD-INPUTS {label} bundled sha256 mismatch")
-                        want(item.get("size") == st.st_size,
-                             f"BUILD-INPUTS {label} bundled size mismatch")
-                espeak = prov.get("espeak_ng") or {}
-                want(espeak.get("version") == "1.52.0",
-                     f"BUILD-INPUTS eSpeak NG version = {espeak.get('version')!r}")
-                want(espeak.get("commit") == "4870adfa25b1a32b4361592f1be8a40337c58d6c",
-                     f"BUILD-INPUTS eSpeak NG commit = {espeak.get('commit')!r}")
-            elif prov is not None:
-                errors.append("BUILD-INPUTS.json root is not an object")
+        source = m.get("source") or {}
+        want(source.get("url") == "https://github.com/Ravino/voicego",
+             f"source.url = {source.get('url')!r}")
+        revision = source.get("revision")
+        want(isinstance(revision, str) and len(revision) == 40
+             and all(ch in "0123456789abcdef" for ch in revision),
+             f"source.revision = {revision!r}, want 40-hex commit")
 
     return errors
 

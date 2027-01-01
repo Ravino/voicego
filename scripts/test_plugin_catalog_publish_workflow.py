@@ -294,7 +294,7 @@ def build_fixture(workspace: Path) -> dict:
             ("rhvoice", "1.0.2"),
             ("newfon", "0.6.0"),
             ("piper", "1.1.0"),
-            ("piper-streaming", "1.0.0"),
+            ("piper-streaming", "1.1.0"),
             ("granit", "1.0.0"),
             ("lumen", "1.0.1"),
             ("vesper", "1.0.1"),
@@ -522,31 +522,36 @@ def build_fixture(workspace: Path) -> dict:
         "ru_RU-irina-medium",
     )
     streaming_entries = []
+    streaming_external_sums: dict[str, str] = {}
     for voice in streaming_voices:
         asset_id = f"piper-streaming-{voice}"
         archive = f"{asset_id}-1.0.0.tar.gz"
-        info = write_bytes(
-            signed / archive, f"fixture streaming data {archive}\n".encode("ascii")
+        digest = sha256_bytes(
+            f"fixture streaming external {archive}\n".encode("ascii")
         )
-        write_bytes(
-            signed / (archive + ".sha256"),
-            f"{info['sha256']}  {archive}\n".encode("ascii"),
-        )
+        sidecar = f"{digest}  {archive}\n".encode("ascii")
+        streaming_external_sums[archive] = digest
+        streaming_external_sums[archive + ".sha256"] = sha256_bytes(sidecar)
         streaming_entries.append(
             {
                 "id": asset_id,
                 "asset_version": "1.0.0",
                 "archive": archive,
-                "sha256": info["sha256"],
-                "size": info["size"],
+                "sha256": digest,
+                "size": 1000 + len(archive),
+                "source_url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1",
+                "source_revision": "voicepacks-v1",
+                "build_recipe": "piper-streaming-voice-pack-release-v1",
             }
         )
-    (data_stage / "piper-streaming" / "piper-streaming-models-manifest.json").write_text(
+    (data_stage / "piper-streaming" / "piper-streaming-data-manifest.json").write_text(
         json.dumps(
             {
                 "schema_version": 1,
                 "engine": "piper-streaming",
-                "recipe": "split-streaming-bundle-v1",
+                "recipe": "piper-streaming-voice-pack-release-v1",
+                "source_url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1",
+                "source_revision": "voicepacks-v1",
                 "assets": streaming_entries,
             },
             indent=2,
@@ -615,7 +620,7 @@ def build_fixture(workspace: Path) -> dict:
         "largo": "largo-voice-data-manifest.json",
         "tremola": "tremola-voice-data-manifest.json",
         "piper": "piper-data-manifest.json",
-        "piper-streaming": "piper-streaming-models-manifest.json",
+        "piper-streaming": "piper-streaming-data-manifest.json",
     }
     versions_by_engine: dict[str, dict[str, list[dict]]] = {}
     for name in engine_bundles:
@@ -731,6 +736,8 @@ def build_fixture(workspace: Path) -> dict:
             continue
         lines.append(f"{sha256_bytes(path.read_bytes())}  {path.name}\n")
     for name, digest in sorted(piper_external_sums.items()):
+        lines.append(f"{digest}  {name}\n")
+    for name, digest in sorted(streaming_external_sums.items()):
         lines.append(f"{digest}  {name}\n")
     (signed / "SHA256SUMS").write_text("".join(lines), encoding="ascii")
 
@@ -918,7 +925,7 @@ def test_pinned_build_revisions(workflow: dict) -> None:
     ]
     if not any(
         "plugin_build_revisions.py check-lock" in run
-        and "for engine in granit lumen vesper zarya kadet largo tremola newfon" in run
+        and "for engine in piper-streaming granit lumen vesper zarya kadet largo tremola newfon" in run
         and '--engine "${engine}"' in run
         for run in verify_lock_runs
     ):
@@ -1273,42 +1280,25 @@ def test_smoke_arch_forwarding(workflow: dict) -> None:
 
 
 def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
-    evidence_rel = "contrib/build/piper-streaming/qualification/r5"
-    evidence_dir = REPO_ROOT / evidence_rel
-    if not (evidence_dir / "index.json").is_file():
-        raise AssertionError("committed r5 qualification evidence index is missing")
-    expected_reports = {
-        f"{voice}.qualification.json"
-        for voice in (
-            "de_DE-thorsten-medium",
-            "en_US-amy-low",
-            "en_US-lessac-medium",
-            "ru_RU-dmitri-medium",
-            "ru_RU-irina-medium",
-        )
-    }
     data_workflow = load_reusable("data-assets.yml")
     found = 0
     for job_name, job in data_workflow["jobs"].items():
         steps = job.get("steps", [])
-        for index, step in enumerate(steps):
+        for step in steps:
             run = step.get("run", "")
-            if not isinstance(run, str) or "build_piper_streaming_assets.sh" not in run:
+            if not isinstance(run, str) or "build_piper_streaming_voice_assets.py" not in run:
                 continue
             found += 1
-            if f"--qualification-evidence {evidence_rel}" not in run:
-                raise AssertionError(f"{job_name}/{step.get('name')} misses evidence")
-            if "--threads 4" not in run:
-                raise AssertionError(f"{job_name}/{step.get('name')} misses --threads 4")
-            setup = None
-            for previous in reversed(steps[:index]):
-                if str(previous.get("uses", "")).startswith("actions/setup-python@"):
-                    setup = previous
-                    break
-            if setup is None or setup.get("with", {}).get("python-version") != "3.13.5":
-                raise AssertionError(
-                    f"{job_name}/{step.get('name')} must run on Python 3.13.5"
-                )
+            for needle in (
+                "build-catalog",
+                "--lock plugins/upstreams.lock.json",
+                "--cache-dir build/pins/cache",
+                "--out build/data-assets/piper-streaming",
+            ):
+                if needle not in run:
+                    raise AssertionError(
+                        f"{job_name}/{step.get('name')} missing {needle!r}"
+                    )
     if found != 1:
         raise AssertionError(f"expected one reusable piper-streaming build, found {found}")
     if workflow["jobs"]["data-assets"].get("uses") != "./.github/workflows/data-assets.yml":
@@ -1317,13 +1307,9 @@ def test_piper_streaming_asset_build_steps(workflow: dict) -> None:
         raise AssertionError("reproduce-data does not reuse the same data workflow")
     if workflow["jobs"]["reproduce-data"].get("with", {}).get("artifact_prefix") != "repro-data":
         raise AssertionError("reproduce-data artifact prefix changed")
-    names = {entry.name for entry in evidence_dir.iterdir()}
-    missing = expected_reports - names
-    if missing:
-        raise AssertionError(f"committed r5 evidence is missing {sorted(missing)}")
     print(
-        "piper-streaming assets: reusable data workflow builds from pinned r5 "
-        "qualification evidence on Python 3.13.5; reproduce-data reuses it"
+        "piper-streaming assets: reusable data workflow stages the external "
+        "voice-pack data manifest; reproduce-data reuses it"
     )
 
 
@@ -1365,19 +1351,17 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     steps = piper_job.get("steps", [])
     names = [step.get("name") for step in steps]
     contract_name = "Run piper-streaming contract test"
-    stage_name = "Stage piper-streaming real-tag runtime libs"
     real_name = "Run piper-streaming real-tag test"
-    for name in (contract_name, stage_name, real_name):
+    for name in (contract_name, real_name):
         if names.count(name) != 1:
             raise AssertionError(f"expected exactly one {name!r} step, found {names.count(name)}")
     contract_idx = names.index(contract_name)
-    stage_idx = names.index(stage_name)
     real_idx = names.index(real_name)
     modules_idx = names.index("Download Go modules")
-    if not contract_idx < stage_idx < real_idx:
+    if not contract_idx < real_idx:
         raise AssertionError("piper-streaming CI test step ordering changed")
-    if stage_idx < modules_idx:
-        raise AssertionError("real-tag staging runs before Go modules are downloaded")
+    if contract_idx < modules_idx:
+        raise AssertionError("contract test runs before Go modules are downloaded")
     piper_python = next(
         (
             step
@@ -1392,8 +1376,18 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     ):
         raise AssertionError("piper-streaming-tests must run on Python 3.13.5")
     extract_run = find_step(workflow, "piper-streaming-tests", "Extract piper-streaming test inputs")["run"]
-    if "piper-test-inputs" not in extract_run or "plugin_catalog_base_release.py" not in extract_run:
-        raise AssertionError("piper tests do not use slim inputs with base fallback")
+    for needle in (
+        "publish-plan",
+        "native-piper-streaming-amd64",
+        "plugin_catalog_base_release.py",
+        "--entry piper-streaming-voice-packs",
+        "--only piper-streaming-en_US-amy-low-1.0.0.tar.gz",
+        "resolve_plugin_inputs.py engine",
+        "--engine piper-streaming",
+        "build/piper-streaming-engine-input/include/piper_streaming_tts.h",
+    ):
+        if needle not in extract_run:
+            raise AssertionError(f"piper test input extraction missing {needle!r}")
 
     assemble = workflow["jobs"]["assemble-catalog"]
     assemble_needs = assemble.get("needs", [])
@@ -1411,7 +1405,7 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
             raise AssertionError(f"assemble job must need {dep}")
 
     bundle = "build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
-    archive = "build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+    archive = "build/piper-streaming-model/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
     contract = steps[contract_idx]
     if "if" in contract or "continue-on-error" in contract:
         raise AssertionError("contract test step must be unconditional and fail-closed")
@@ -1428,30 +1422,15 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
             raise AssertionError(f"contract test step missing {needle!r}")
     if "PIPER_STREAMING_SKIP_CONTRACT" in contract_run:
         raise AssertionError("contract test step must not skip the contract check")
-    stage = steps[stage_idx]
-    stage_run = stage.get("run", "")
-    for needle in (
-        f'bundle="{bundle}"',
-        'source_root="build/data-inputs/espeak-ng/source"',
-        'patch_file="scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch"',
-        'stage="build/piper-streaming-real-stage"',
-        'for lib in libonnxruntime.so libespeak-ng.so.1; do',
-        'git -C "${stage}/patch-src" apply "${PWD}/${patch_file}"',
-        "espeak_TextToPhonemesWithTerminator",
-        'cp "${bundle}/lib/libespeak-ng.so.1" "${stage}/lib/libespeak-ng.so.1"',
-    ):
-        if needle not in stage_run:
-            raise AssertionError(f"real-tag staging step missing {needle!r}")
     real = steps[real_idx]
     real_run = real.get("run", "")
     for needle in (
         f'bundle="{bundle}"',
         f'archive="{archive}"',
-        'stage="build/piper-streaming-real-stage"',
+        'engine_dir="build/piper-streaming-engine-input"',
         "scripts/test_piper_streaming_real.sh",
+        'PIPER_STREAMING_ENGINE_DIR="${engine_dir}"',
         'PIPER_STREAMING_BUNDLE="${bundle}"',
-        'PIPER_STREAMING_ORT_LIB_DIR="${bundle}/lib"',
-        'PIPER_STREAMING_ESPEAK_STAGE="${stage}"',
         'PIPER_STREAMING_REAL_MODEL_ARCHIVE="${archive}"',
         "PIPER_STREAMING_REAL_STRICT=1",
         "PIPER_STREAMING_SKIP_CONTRACT=1",
@@ -1459,7 +1438,7 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
     ):
         if needle not in real_run:
             raise AssertionError(f"real-tag test step missing {needle!r}")
-    for run in (contract_run, stage_run, real_run):
+    for run in (contract_run, real_run):
         if "secrets." in run:
             raise AssertionError("piper-streaming CI test step must not reference secrets")
     print(
@@ -1999,8 +1978,8 @@ DATA_ASSET_MANIFEST_FIXTURES = (
     ),
     (
         "piper-streaming",
-        "piper-streaming-models-manifest.json",
-        "split-streaming-bundle-v1",
+        "piper-streaming-data-manifest.json",
+        "piper-streaming-voice-pack-release-v1",
         tuple(
             (f"piper-streaming-{voice}", "1.0.0")
             for voice in (
@@ -2011,7 +1990,7 @@ DATA_ASSET_MANIFEST_FIXTURES = (
                 "ru_RU-irina-medium",
             )
         ),
-        True,
+        False,
     ),
 )
 
@@ -2023,28 +2002,39 @@ def write_data_asset_fixture_tree(data_root: Path) -> None:
         entries = []
         for asset_id, version in assets:
             archive = f"{asset_id}-{version}.tar.gz"
-            if engine == "piper":
+            if engine in ("piper", "piper-streaming"):
+                if engine == "piper":
+                    source_url = (
+                        "https://github.com/Ravino/voicego-engine-piper/"
+                        "releases/tag/voicepacks-v1"
+                    )
+                else:
+                    source_url = (
+                        "https://github.com/Ravino/voicego-engine-piper-streaming/"
+                        "releases/tag/voicepacks-v1"
+                    )
                 info = {
                     "sha256": __import__("hashlib").sha256(
-                        f"fixture piper data {archive}\n".encode("ascii")
+                        f"fixture {engine} data {archive}\n".encode("ascii")
                     ).hexdigest(),
                     "size": 1000,
                 }
-                entries.append(
-                    {
-                        "id": asset_id,
-                        "asset_version": version,
-                        "archive": archive,
-                        "sha256": info["sha256"],
-                        "size": info["size"],
-                        "url": "https://github.com/Ravino/voicego-engine-piper/"
-                        f"releases/download/voicepacks-v1/{archive}",
-                        "source_url": "https://github.com/Ravino/voicego-engine-piper/"
-                        "releases/tag/voicepacks-v1",
-                        "source_revision": "voicepacks-v1",
-                        "build_recipe": recipe,
-                    }
-                )
+                entry = {
+                    "id": asset_id,
+                    "asset_version": version,
+                    "archive": archive,
+                    "sha256": info["sha256"],
+                    "size": info["size"],
+                    "source_url": source_url,
+                    "source_revision": "voicepacks-v1",
+                    "build_recipe": recipe,
+                }
+                if engine == "piper":
+                    entry["url"] = (
+                        "https://github.com/Ravino/voicego-engine-piper/"
+                        f"releases/download/voicepacks-v1/{archive}"
+                    )
+                entries.append(entry)
                 continue
             info = write_bytes(
                 engine_dir / archive, f"fixture {engine} data {archive}\n".encode("ascii")
@@ -2072,6 +2062,11 @@ def write_data_asset_fixture_tree(data_root: Path) -> None:
         if engine == "piper":
             manifest_doc["source_url"] = (
                 "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1"
+            )
+            manifest_doc["source_revision"] = "voicepacks-v1"
+        elif engine == "piper-streaming":
+            manifest_doc["source_url"] = (
+                "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
             )
             manifest_doc["source_revision"] = "voicepacks-v1"
         (engine_dir / manifest_name).write_text(
@@ -2190,14 +2185,14 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     expect_failure(proc, "built data assets with sidecars", "lock does not declare built")
 
     workspace = make_built_workspace("missing-sidecar")
-    piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
-    next(iter(sorted(piper_dir.glob("*.tar.gz.sha256")))).unlink()
+    sidecar_dir = workspace / "build" / "data-assets" / "rhvoice"
+    next(iter(sorted(sidecar_dir.glob("*.tar.gz.sha256")))).unlink()
     proc = run(workspace)
-    expect_failure(proc, "missing sidecar", "piper-streaming data sidecar")
+    expect_failure(proc, "missing sidecar", "rhvoice data sidecar")
 
     workspace = make_built_workspace("bad-sidecar")
-    piper_dir = workspace / "build" / "data-assets" / "piper-streaming"
-    sidecar = next(iter(sorted(piper_dir.glob("*.tar.gz.sha256"))))
+    sidecar_dir = workspace / "build" / "data-assets" / "rhvoice"
+    sidecar = next(iter(sorted(sidecar_dir.glob("*.tar.gz.sha256"))))
     archive = sidecar.with_name(sidecar.name[:-7])
     sidecar.write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
     proc = run(workspace)
@@ -2275,7 +2270,8 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
     expect_failure(proc, "artifact reproduction drift", "reproduced data artifact differs")
 
-    # verify_stage accepts the piper-streaming sidecar and rejects its absence.
+    # verify_stage accepts the external piper-streaming data manifest (no local
+    # archives) and rejects provenance drift.
     if str(REPO_ROOT / "contrib" / "build" / "smoke") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "contrib" / "build" / "smoke"))
     import verify_stage
@@ -2283,14 +2279,20 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     stage = tmp_root / "data-assets" / "verify-stage"
     write_data_asset_fixture_tree(stage / "data-assets")
     verify_stage.verify_data_assets(stage)
-    staged_piper = stage / "data-assets" / "piper-streaming"
-    next(iter(sorted(staged_piper.glob("*.tar.gz.sha256")))).unlink()
+    streaming_manifest = (
+        stage / "data-assets" / "piper-streaming" / "piper-streaming-data-manifest.json"
+    )
+    doc = json.loads(streaming_manifest.read_text(encoding="utf-8"))
+    doc["assets"][0]["build_recipe"] = "split-streaming-bundle-v1"
+    streaming_manifest.write_text(
+        json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     try:
         verify_stage.verify_data_assets(stage)
     except SystemExit:
         pass
     else:
-        raise AssertionError("verify_stage accepted a directory without piper sidecar")
+        raise AssertionError("verify_stage accepted drifted streaming provenance")
     print(
         "data asset sidecars: verified presence, digest match, strict dir listing, "
         "selected-engine filtering, reproduction comparison and verify_stage acceptance"
@@ -2315,8 +2317,13 @@ def test_fix_first_workflow_wiring(workflow: dict) -> None:
     piper_ids = base_release.SMOKE_DATA_ASSETS["piper"]
     if piper_ids != ("ru_RU-irina-medium",):
         raise AssertionError(f"unexpected piper smoke asset ids: {piper_ids!r}")
+    streaming_ids = base_release.SMOKE_DATA_ASSETS["piper-streaming"]
+    if streaming_ids != ("piper-streaming-ru_RU-irina-medium",):
+        raise AssertionError(
+            f"unexpected piper-streaming smoke asset ids: {streaming_ids!r}"
+        )
     fetch_run = find_step(
-        workflow, "assemble-catalog", "Fetch selected piper model for smoke"
+        workflow, "assemble-catalog", "Fetch selected external models for smoke"
     )["run"]
     if "fetch_piper_models.py" not in fetch_run:
         raise AssertionError("piper smoke fetch step missing fetch_piper_models.py")
@@ -2324,6 +2331,12 @@ def test_fix_first_workflow_wiring(workflow: dict) -> None:
         needle = f"--only {model_id}-1.1.0.tar.gz"
         if needle not in fetch_run:
             raise AssertionError(f"piper smoke fetch missing {needle!r}")
+    for model_id in streaming_ids:
+        needle = f"--only {model_id}-1.0.0.tar.gz"
+        if needle not in fetch_run:
+            raise AssertionError(f"piper-streaming smoke fetch missing {needle!r}")
+    if "--entry piper-streaming-voice-packs" not in fetch_run:
+        raise AssertionError("piper-streaming smoke fetch missing lock entry")
     smoke_build_run = find_step(
         workflow, "assemble-catalog", "Build ephemeral signed smoke catalog"
     )["run"]

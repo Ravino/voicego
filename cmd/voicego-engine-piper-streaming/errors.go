@@ -13,11 +13,12 @@ var (
 	// the scanned catalogue.
 	ErrModelNotFound = errors.New("piper-streaming: model not found")
 
-	// ErrModelLoad wraps an ONNX Runtime session or sidecar load failure when
-	// the voice is lazy-loaded on first SPEAK.
+	// ErrModelLoad wraps a wrapper model/sidecar load failure when the voice
+	// is lazy-loaded on first SPEAK.
 	ErrModelLoad = errors.New("piper-streaming: model load failed")
 
-	// ErrSynth wraps a synthesis failure (inference, phonemizer, or protocol).
+	// ErrSynth wraps a synthesis failure (wrapper inference, phonemization or
+	// protocol).
 	ErrSynth = errors.New("piper-streaming: synth failed")
 
 	// ErrClosed is returned by Synthesize after Shutdown has started.

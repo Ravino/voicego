@@ -357,20 +357,29 @@ manually (see [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 
 ## 4. `piper-streaming` — optional out-of-core streaming Piper VITS
 
-- **Plugin id / version:** `piper-streaming` 1.0.1 in-tree (the published
-  catalog still carries 1.0.0 until the next catalog publish), schema-2
-  manifest, `min_voicego: 2.8.0` (no core release; engine protocol minor 3).
+- **Plugin id / version:** `piper-streaming` 1.1.0 in-tree (ADR-0024 Phase 4;
+  the previously published catalog still carries 1.0.2 until the next
+  targeted publish), schema-2 manifest, `min_voicego: 2.8.0` (no core release;
+  engine protocol minor 3).
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper-streaming/<version>/voicego-engine-piper-streaming`
   with flat activation symlink `.../plugins/voicego-engine-piper-streaming`
   (managed catalog install; not in core release packages).
 - **Build tag:** `piper_streaming_real` (default build links a stub for CI).
-- **Links:** direct ONNX Runtime 1.24.4 C API (cgo) and a bundled eSpeak NG
-  1.52.0 phonemizer; private `libonnxruntime.so` and `libespeak-ng.so.1`
-  ship under the bundle's `lib/`. The plugin is a separate process; `voicegod`
-  still links no TTS library. License is `GPL-3.0-or-later AND MIT`
-  (`GPL-3.0-or-later` plugin/eSpeak NG, `MIT` ONNX Runtime), and the bundle
-  ships `LICENSE.txt`, third-party notices and an eSpeak NG source offer.
-- **Source:** `cmd/voicego-engine-piper-streaming/`, doc-comment `doc.go`
+- **Links:** pinned external static C ABI v1 wrapper from
+  `Ravino/voicego-engine-piper-streaming` `v0.1.0` (commit
+  `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`):
+  `include/piper_streaming_tts.h` and `libpiper_streaming_tts.a`, linked with
+  `-Wl,--no-as-needed -lm -lpthread -ldl`. The four declared runtime libraries
+  ship privately under the bundle's `lib/`: `libonnxruntime.so`,
+  `libespeak-ng.so.1`, `libstdc++.so.6` and `libgcc_s.so.1`. The plugin is a
+  separate process; `voicegod` still links no TTS library. License is
+  `GPL-3.0-or-later AND MIT` (`GPL-3.0` main/engine license, bundled eSpeak NG
+  and ONNX Runtime notices under `licenses/`), and the bundle ships
+  `LICENSE.txt`, `LICENSE-ENGINE.txt` and the engine license directory.
+- **Source:** `cmd/voicego-engine-piper-streaming/`, doc-comment `doc.go`;
+  the wrapper, C ABI, CLI, golden vectors, native build scripts and
+  qualification evidence live in
+  `https://github.com/Ravino/voicego-engine-piper-streaming`.
 - **Reference example config:**
   `cmd/voicego-engine-piper-streaming/piper-streaming.example.toml`
   (`models_path = ""` probes `~/.local/share/voicego/models-streaming`,
@@ -389,25 +398,26 @@ at the static mono `S16LE` format without spawning the engine.
 
 ### How it streams
 
-A streaming model is pre-split at the VITS latent `z` into `encoder.onnx`
-(phoneme ids to latent frames plus duration) and `decoder.onnx` (latent frames
-to PCM), with `tokens.txt`, `<voice>.onnx.json`, `espeak-ng-data/` and
-`split.json`. The engine encodes first and uses the predicted audio duration
-to choose a path: at most 1.0 s of predicted audio decodes the whole utterance
-in one decoder call; longer utterances decode in overlapping windows with 12
-frames of context on each side (`first = 32`, `min = 24`, `max = 256`,
-`share = 0.5`), emitting PCM as each window finishes. The 1.0 s threshold is
-an internal default clamped to [0.8, 1.5] s, derived from an analytical
-latency cost model over 0.5–2.5 s utterances at 16 and 22.05 kHz (minimises
-worst-case first-PCM; previously 2.5 s).
-Deterministic decode matches the single-graph output within the qualification
-tolerance, but default stochastic sampling means runs are not bit-identical.
+The external wrapper owns the streaming implementation. A streaming model is
+pre-split at the VITS latent `z` into `encoder.onnx` (phoneme ids to latent
+frames plus duration) and `decoder.onnx` (latent frames to PCM), with
+`tokens.txt`, `<voice>.onnx.json`, `espeak-ng-data/` and `split.json`. The
+engine encodes first and uses the predicted audio duration to choose a path:
+at most 1.0 s of predicted audio decodes the whole utterance in one decoder
+call; longer utterances decode in overlapping windows with 12 frames of
+context on each side (`first = 32`, `min = 24`, `max = 256`, `share = 0.5`),
+emitting PCM as each window finishes. The 1.0 s threshold is an internal
+default clamped to [0.8, 1.5] s, derived from an analytical latency cost
+model over 0.5–2.5 s utterances at 16 and 22.05 kHz. S16LE mono PCM is
+delivered to the SDK sink in ~20 ms slices so cancellation and backpressure
+stay responsive. Deterministic decode matches the single-graph output within
+the qualification tolerance, but default stochastic sampling means runs are
+not bit-identical.
 
 ### Voice catalog and qualification
 
-Streaming voices keep the Piper voice ids unchanged. The published v2 catalog
-(2026-12-24, publish run 51640619043) carries
-five qualified `piper_streaming_model` assets, each
+Streaming voices keep the Piper voice ids unchanged. The catalog carries five
+qualified `piper_streaming_model` assets, each
 `piper-streaming-<voice_id>-1.0.0.tar.gz` (`asset_version` 1.0.0,
 `requires_plugin ">=1.0.0 <2.0.0"`, `min_voicego: 2.8.0`, `generic_tree`
 layout over `encoder.onnx`, `decoder.onnx`, `tokens.txt`, `*.onnx.json`,
@@ -416,27 +426,28 @@ layout over `encoder.onnx`, `decoder.onnx`, `tokens.txt`, `*.onnx.json`,
 `de_DE-thorsten-medium` and `ru_RU-irina-medium`. Model weights inherit the
 source descriptor's `license_class: unknown` and upstream provenance.
 
-The r5 qualification run (whole-utterance vs windowed, p95 RTF gate; shared
-host; all five `pass`, all six checks true): long-phrase first-PCM p95 was
-reduced 62.0–72.9% versus the single-graph Piper baseline (medium phrases
-60.5–66.9%); the measured decoder receptive field was 10–11 frames against
-the 12-frame budget; deterministic round-trip max absolute difference was
-≤ 3.63e-6 with 0 sample drift; long-phrase total RTF ratio was 1.088–1.297×
-baseline at p50 (diagnostic) and 0.941–1.209× at the gating p95, all within
-the 1.25× ceiling; short-phrase p95 regressions were all negative (−5.0 to
-−27.4 ms, i.e. faster). Repackaging the same r5 splits produced a
-byte-identical manifest (packaging determinism); the earlier p50-gate run
-and failed attempts are retained under
-`build/piper-streaming-split/initial-p50-20261224/` and `r5-fail-load/`.
-A quiet-host rerun and arm64 timing measurement are still pending before
-these timings count as release evidence. Catalog CI does not re-run timing
-on shared runners: it splits fresh from the pinned upstreams and binds the
-committed r5 evidence under
-`contrib/build/piper-streaming/qualification/r5/` (`--qualification-evidence`
-on `build_piper_streaming_assets.sh`), verifying archive/source hashes,
-streaming probe, phrases and recomputed criteria before packaging. Live
-qualification remains the default for local builds and any re-qualification
-after pin or recipe changes; arm64 timing is still unmeasured.
+Since ADR-0024 Phase 4 the immutable archives are hosted on the engine
+repository's `voicepacks-v1` release and the catalog descriptors use recipe
+`piper-streaming-voice-pack-release-v1` with provenance
+`https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1`
+(Option B: data URLs point directly at
+`https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/`;
+no model archive is copied into the catalog output). The five archives are
+byte-identical to the prior r5 package-set pins; the external repository now
+owns the split/qualify tooling and qualification evidence. The r5
+qualification run (whole-utterance vs windowed, p95 RTF gate; shared host;
+all five `pass`, all six checks true) measured long-phrase first-PCM p95
+reductions of 62.0–72.9% versus the single-graph Piper baseline, a 10–11
+frame decoder receptive field against the 12-frame budget, deterministic
+round-trip max absolute difference <= 3.63e-6 with 0 sample drift, and
+long-phrase total RTF ratio p95 0.941–1.209x within the 1.25x ceiling.
+Catalog CI no longer re-runs timing: `scripts/build_piper_streaming_voice_assets.py`
+verifies each immutable archive against the lock digest/size, rebuilds the
+deterministic legacy archive byte-for-byte, and emits only
+`piper-streaming-data-manifest.json`. The legacy pre-1.1.0 split pipeline
+(`scripts/piper_streaming_models.py`,
+`contrib/build/smoke/build_piper_streaming_assets.sh`,
+`split-streaming-bundle-v1`) remains frozen for the deprecation window.
 
 ### Model provisioning and engine selection
 
@@ -453,52 +464,48 @@ absent. The asset artifacts are arch-neutral (`variant: "data"`,
 
 The existing `piper` plugin, its model catalog and its config are unchanged.
 Plain Piper voices stay on `piper`; streaming is an explicit engine selection:
-`voicego ctl set defaults.engine piper-streaming` (default) or SSIP `SET
+`voicego ctl set defaults.engine piper-streaming` or SSIP `SET
 OUTPUT_MODULE piper-streaming` (per session). Both plugins can be installed
 and run side by side in one daemon; neither falls back to the other
-automatically. The pinned source revision is recorded in
+automatically. The engine release pin is recorded in
+`plugins/upstreams.lock.json` (`piper-streaming-engine`) and
 `plugins/build-revisions.json`.
 
 ### Local contract and real-tag tests
 
 `make piper-streaming-real-test` runs `scripts/test_piper_streaming_real.sh`,
-which first executes `scripts/test_piper_streaming_contract.sh` (plugin bundle
-layout/manifest/runtime-requirement contract and voice-asset flat-root contract
-with negative symlink/extra-root/missing-requirement cases; `make
-piper-streaming-contract-test` runs it alone) and then
-`go test -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming`
-(decode-length scaling, windowed equivalence, cancel/backpressure, `..` state
-leak, native versions/backport). It is not part of `make gate`. Local inputs,
-all under `build/` and no network: the built plugin bundle
-(`PIPER_STREAMING_BUNDLE`, default `build/piper-streaming-bundle`), an ORT
-1.24.4 `libonnxruntime.so` (`PIPER_STREAMING_ORT_LIB_DIR`, default bundle
-`lib/` or `build/piper-bundle/lib`), the patched eSpeak NG stage
-(`PIPER_STREAMING_ESPEAK_STAGE`, default
-`build/piper-streaming-native-work/espeak-stage` from
-`scripts/build_piper_streaming_native.sh --keep-work`), and a qualified voice
-bundle or archive (`PIPER_STREAMING_REAL_BUNDLE` /
-`PIPER_STREAMING_REAL_MODEL_ARCHIVE`, otherwise the newest
-`build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz`).
-The catalog-build container stages the same ORT/eSpeak/model inputs. Missing
-inputs print a clear SKIP and exit 0 (`PIPER_STREAMING_REAL_STRICT=1` exits 3),
-so the target is safe on hosts without ORT libraries. The native builder has
-canonical pre-patchelf ORT 1.24.4 archive pins for both amd64 and arm64;
-optional `--ort-sha256`/`--ort-size` values must match the canonical pin for
-the chosen arch.
+which validates the normalized external engine input
+(`PIPER_STREAMING_ENGINE_DIR`, default
+`build/native-inputs/piper-streaming-amd64`: header, staticlib and four runtime
+libraries), optionally executes `scripts/test_piper_streaming_contract.sh`
+(plugin bundle layout/manifest/runtime-requirement contract and voice-asset
+flat-root contract with negative symlink/extra-root/missing-requirement
+cases; `make piper-streaming-contract-test` runs it alone), and then compiles
+and runs `go test -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming`
+(catalogue, synth, params, unknown voice, cancel by stream and utterance id,
+chunking/backpressure). It is not part of `make gate`. Local inputs are all
+under `build/` and need no network: the normalized engine input, the built
+plugin bundle (`PIPER_STREAMING_BUNDLE`, default
+`build/piper-streaming-bundle`) and a qualified voice bundle or archive
+(`PIPER_STREAMING_REAL_BUNDLE` / `PIPER_STREAMING_REAL_MODEL_ARCHIVE`).
+Missing inputs print a clear SKIP and exit 0 (`PIPER_STREAMING_REAL_STRICT=1`
+exits 3), so the target is safe on hosts without the engine input.
 
 ### Known limitations
 
 - Only the five listed voices are qualified and published; other Piper models
   are not split, qualified or accepted by `piper-streaming`.
-- Engine bundles are built in catalog CI: the amd64 bundle is built there
-  (double build deterministic), and the native arm64 container build runs on
-  `ubuntu-24.04-arm` and is published (`piper-streaming-1.0.0-linux-arm64.tar.gz`
-  in the signed schema-2 catalog). Both ORT 1.24.4 archive pins are canonical;
-  the arm64 container build is unverified locally, and arm64 timing
-  measurement is still pending (r5 evidence is x86_64 only).
-- The split/qualification tooling (`scripts/piper_streaming_models.py`) needs
-  Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is catalog-build
-  tooling and is never invoked by the engine at runtime.
+- Engine bundles are built in catalog CI in the digest-pinned Debian 11
+  container for `amd64` and `arm64` from the pinned external engine release
+  (double-build deterministic amd64); both release archives are pinned in the
+  lock and audited for ELF architecture, declared runtime libraries,
+  GLIBC/GLIBCXX floors and RUNPATH. Running the arm64 bundle on a real arm64
+  voice/model host is CI smoke coverage; arm64 timing is still unmeasured
+  (r5 evidence is x86_64 only).
+- The legacy split/qualification tooling (`scripts/piper_streaming_models.py`)
+  still needs Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is
+  frozen catalog-build-only tooling and never invoked by the engine at
+  runtime.
 - Live streaming smoke runs only in catalog CI, not in the local unit test
   suite.
 

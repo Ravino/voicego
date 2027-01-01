@@ -54,14 +54,16 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "piper-streaming": {
         "display_name": "Piper Streaming (split VITS, ONNX Runtime)",
         "description": (
-            "Optional streaming Piper VITS speech engine with pre-split ONNX "
-            "encoder/decoder models, direct ONNX Runtime 1.24.4 and a pinned "
-            "eSpeak NG phonemizer; bundle libraries are private and voice "
-            "models are supplied by the catalog or the user."
+            "Optional streaming Piper VITS speech engine linked against the "
+            "external piper-streaming C ABI wrapper (libpiper_streaming_tts.a "
+            "plus declared ONNX Runtime/eSpeak NG runtime libraries); "
+            "pre-split encoder/decoder voice models are supplied as catalog "
+            "data assets or by the user."
         ),
         "tags": ["piper-streaming", "piper", "piper_streaming_real"],
         "catalog_tags": ["piper", "piper-streaming"],
         "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-piper-streaming",
     },
     "newfon": {
         "display_name": "Newfon",
@@ -516,22 +518,36 @@ def _piper_asset_templates() -> list[dict[str, Any]]:
 # license status from the classic Piper entries above; archive hashes/sizes
 # come from the pinned split-bundle data build manifest.
 PIPER_STREAMING_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
+# Frozen legacy in-repo build/source metadata (pre-1.1.0); dual-accepted by
+# freeze/upgrade tests and retained for existing installs/ledgers.
 PIPER_STREAMING_BUILD_RECIPE = "split-streaming-bundle-v1"
 PIPER_STREAMING_SOURCE_URL = SOURCE_URL
 PIPER_STREAMING_SOURCE_REVISION = "d79a511d0639f14db1be335f91120f1d7111b5df"
 PIPER_STREAMING_NATIVE_BUILD_RECIPE = "piper-streaming-source-build-v1"
+PIPER_STREAMING_VOICE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
+)
+PIPER_STREAMING_VOICE_SOURCE_REVISION = "voicepacks-v1"
+PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE = "piper-streaming-voice-pack-release-v1"
+PIPER_STREAMING_VOICE_ASSET_VERSION = "1.0.0"
+PIPER_STREAMING_VOICE_LOCK_ENTRY = "piper-streaming-voice-packs"
+# Option B: model archives stay hosted on the immutable engine repository
+# voicepacks-v1 release; catalog data descriptors point directly at this base.
+PIPER_STREAMING_VOICE_DATA_URL_BASE = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/"
+)
 PIPER_STREAMING_MODEL_ASSETS: list[dict[str, Any]] = [
     {
         "id": f"piper-streaming-{entry['id']}",
         "kind": "piper_streaming_model",
-        "asset_version": "1.0.0",
+        "asset_version": PIPER_STREAMING_VOICE_ASSET_VERSION,
         "requires_plugin": PIPER_STREAMING_REQUIRES_PLUGIN,
         "min_voicego": MIN_VOICEGO,
         "display_name": entry["display_name"],
         "description": (
             entry["description"].rstrip()
             + " Split into encoder/decoder streaming bundles for the "
-            "piper-streaming engine."
+            "piper-streaming engine and hosted on the engine voicepacks-v1 release."
         ),
         "language": entry["language"],
         "voice": entry["voice"],
@@ -540,9 +556,9 @@ PIPER_STREAMING_MODEL_ASSETS: list[dict[str, Any]] = [
         "license": entry["license"],
         "license_url": entry["license_url"],
         "license_class": entry["license_class"],
-        "source_url": entry["source_url"],
-        "source_revision": entry["source_revision"],
-        "build_recipe": PIPER_STREAMING_BUILD_RECIPE,
+        "source_url": PIPER_STREAMING_VOICE_SOURCE_URL,
+        "source_revision": PIPER_STREAMING_VOICE_SOURCE_REVISION,
+        "build_recipe": PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE,
         "requires": [],
         "conflicts": [],
         "replaces": [],
@@ -644,6 +660,12 @@ PIPER_ENGINE_SOURCE_URL = (
 )
 PIPER_ENGINE_SOURCE_REVISION = "ada7419e8e946ffcb1ff3a29344009f52017d861"
 PIPER_ENGINE_BUILD_RECIPE = "piper-engine-release-v1"
+# External engine release consumed by cmd/voicego-engine-piper-streaming 1.1.0+.
+PIPER_STREAMING_ENGINE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/v0.1.0"
+)
+PIPER_STREAMING_ENGINE_SOURCE_REVISION = "8adf86c5dd7f75d0a996bac4d2c03aa025953a11"
+PIPER_STREAMING_ENGINE_BUILD_RECIPE = "piper-streaming-engine-release-v1"
 RHVOICE_SOURCE_PINNED_URL = (
     "https://github.com/RHVoice/RHVoice/archive/"
     "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
@@ -716,11 +738,11 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
     },
     "piper-streaming": {
         "license": "GPL-3.0-or-later AND MIT",
-        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "license_url": "https://github.com/Ravino/voicego-engine-piper-streaming/blob/v0.1.0/LICENSE",
         "license_class": "free",
-        "source_url": PIPER_STREAMING_SOURCE_URL,
-        "source_revision": PIPER_STREAMING_SOURCE_REVISION,
-        "build_recipe": PIPER_STREAMING_NATIVE_BUILD_RECIPE,
+        "source_url": PIPER_STREAMING_ENGINE_SOURCE_URL,
+        "source_revision": PIPER_STREAMING_ENGINE_SOURCE_REVISION,
+        "build_recipe": PIPER_STREAMING_ENGINE_BUILD_RECIPE,
     },
     "granit": {
         "license": "AGPL-3.0-or-later AND (MIT OR Apache-2.0)",
@@ -936,13 +958,6 @@ PIPER_MODEL_LOCK_ENTRY = "piper-voice-packs"
 PIPER_MODEL_DATA_URL_BASE = (
     "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
 )
-PIPER_STREAMING_VOICE_SOURCE_URL = (
-    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
-)
-PIPER_STREAMING_VOICE_SOURCE_REVISION = "voicepacks-v1"
-PIPER_STREAMING_VOICE_DATA_BUILD_RECIPE = "piper-streaming-voice-pack-release-v1"
-PIPER_STREAMING_VOICE_ASSET_VERSION = "1.0.0"
-PIPER_STREAMING_VOICE_LOCK_ENTRY = "piper-streaming-voice-packs"
 NEWFON_VOICES = [
     {"name": "newfon-male-1", "language": "ru", "gender": "male"},
     {"name": "newfon-female-1", "language": "ru", "gender": "female"},
@@ -2563,7 +2578,7 @@ REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
                 "split.json and espeak-ng-data/"
             ),
             "size_hint": "65 MB or more per voice bundle",
-            "hint_url": SOURCE_URL,
+            "hint_url": PIPER_STREAMING_VOICE_SOURCE_URL,
             "optional": False,
         }},
     ],
@@ -3561,6 +3576,7 @@ def _normalize_artifact_specs(engine: str, artifact_specs: Any) -> dict[str, dic
 # instead of the main repository plugin-catalog release.
 EXTERNAL_DATA_URL_BASES: dict[str, str] = {
     "piper": PIPER_MODEL_DATA_URL_BASE,
+    "piper-streaming": PIPER_STREAMING_VOICE_DATA_URL_BASE,
 }
 
 

@@ -796,7 +796,12 @@ required = {
         "libstdc++.so.6",
         "libgcc_s.so.1",
     ],
-    "piper-streaming": ["libespeak-ng.so.1", "libonnxruntime.so"],
+    "piper-streaming": [
+        "libespeak-ng.so.1",
+        "libonnxruntime.so",
+        "libstdc++.so.6",
+        "libgcc_s.so.1",
+    ],
 }.get(engine, [])
 found = {}
 violations = []

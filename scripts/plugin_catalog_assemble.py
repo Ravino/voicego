@@ -36,7 +36,7 @@ DATA_MANIFEST_FILES: dict[str, str] = {
     "kadet": "kadet-voice-data-manifest.json",
     "largo": "largo-voice-data-manifest.json",
     "tremola": "tremola-voice-data-manifest.json",
-    "piper-streaming": "piper-streaming-models-manifest.json",
+    "piper-streaming": "piper-streaming-data-manifest.json",
 }
 
 

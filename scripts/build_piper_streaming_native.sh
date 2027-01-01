@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# FROZEN LEGACY source builder for pre-1.1.0 piper-streaming bundles.
+# Retained for the ADR-0024 deprecation window; new bundles link the pinned
+# external C ABI staticlib from Ravino/voicego-engine-piper-streaming via
+# scripts/build_native_bundles_container.sh / build_bundle.py --engine-dir.
+#
 # Build the native piper-streaming release bundle from pinned eSpeak NG 1.52.0
 # source (with the espeak_TextToPhonemesWithTerminator backport), a local
 # ONNX Runtime 1.24.4 lib directory, and the voicego Go toolchain.

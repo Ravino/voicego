@@ -1,43 +1,31 @@
 #!/usr/bin/env bash
 # test_piper_streaming_real.sh — run the piper-streaming install-contract check
-# and the real-tag (CGO/ORT/eSpeak-NG) plugin tests without touching the live
-# daemon or audio stack.
+# and the real-tag plugin tests against the external piper-streaming C ABI
+# staticlib input, without touching the live daemon or audio stack.
 #
-# The runner first executes scripts/test_piper_streaming_contract.sh (plugin
-# bundle layout/manifest/requirement contract plus voice asset flat-root
-# contract, including negative cases), then compiles and runs
-#   go test -count=1 -v -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming
-# with CGO flags and library paths resolved from local artifacts:
-#   - patched eSpeak NG stage (default
-#     build/piper-streaming-native-work/espeak-stage, kept by
-#     scripts/build_piper_streaming_native.sh --keep-work);
-#   - ORT 1.24.4 libonnxruntime.so (default: bundle lib/ or
-#     build/piper-bundle/lib; override with PIPER_STREAMING_ORT_LIB_DIR);
-#   - a qualified flat-root voice bundle (PIPER_STREAMING_REAL_BUNDLE, or
-#     PIPER_STREAMING_REAL_MODEL_ARCHIVE, or a local
-#     build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz
-#     extracted into the project temp root). No network is used.
-#
-# Safe on hosts without ORT/eSpeak/model inputs: each missing prerequisite is
-# reported explicitly and the script exits 0 with SKIP (exit 3 with
-# PIPER_STREAMING_REAL_STRICT=1). It is not part of `make gate`; run it via
-# `make piper-streaming-real-test` after building the native artifacts.
-#
-# Usage:
-#   scripts/test_piper_streaming_real.sh
+# The runner validates the normalized engine input
+# (PIPER_STREAMING_ENGINE_DIR: include/piper_streaming_tts.h,
+# libpiper_streaming_tts.a and the four declared runtime libraries under lib/)
+# and a qualified split voice archive (PIPER_STREAMING_REAL_MODEL_ARCHIVE or
+# PIPER_STREAMING_REAL_BUNDLE), optionally runs the plugin bundle contract
+# check, then compiles and runs:
+#   go test -count=1 -v -tags piper_streaming_real \
+#       ./cmd/voicego-engine-piper-streaming
+# with CGO/LD paths derived from the normalized engine input. No host audio,
+# daemon, or production paths are touched; scratch stays under the project temp
+# root.
 #
 # Environment:
-#   GO                              go command (default: go)
-#   PIPER_STREAMING_ESPEAK_STAGE    patched eSpeak NG stage directory
-#   PIPER_STREAMING_ORT_LIB_DIR     directory containing libonnxruntime.so
-#   PIPER_STREAMING_REAL_BUNDLE     qualified voice bundle directory
-#   PIPER_STREAMING_REAL_MODEL_ARCHIVE
-#                                   qualified voice asset .tar.gz
-#   PIPER_STREAMING_BUNDLE          plugin bundle for the contract check
-#   PIPER_STREAMING_TEST_TMP        scratch parent (default <repo>/tmp/piper-streaming-test)
-#   PIPER_STREAMING_REAL_STRICT     1 -> missing prerequisites exit 3 (default 0)
-#   PIPER_STREAMING_SKIP_CONTRACT   1 -> skip the contract check (default 0)
-#   PIPER_STREAMING_TEST_TIMEOUT    go test timeout (default 600s)
+#   GO                                 go command (default: go)
+#   PIPER_STREAMING_ENGINE_DIR         normalized engine input directory
+#                                      (default build/native-inputs/piper-streaming-amd64)
+#   PIPER_STREAMING_REAL_MODEL_ARCHIVE qualified split voice asset .tar.gz
+#   PIPER_STREAMING_REAL_BUNDLE        extracted split voice bundle directory
+#   PIPER_STREAMING_BUNDLE             plugin bundle for the contract check
+#   PIPER_STREAMING_TEST_TMP           scratch parent (default <repo>/tmp/piper-streaming-test)
+#   PIPER_STREAMING_REAL_STRICT        1 -> missing prerequisites exit 3 (default 0)
+#   PIPER_STREAMING_SKIP_CONTRACT      1 -> skip the contract check (default 0)
+#   PIPER_STREAMING_TEST_TIMEOUT       go test timeout (default 600s)
 #
 # Exit codes:
 #   0 pass (or clear SKIP for missing local native/model inputs)
@@ -94,8 +82,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# Resolve the voice model source (bundle directory or archive) first so the
-# contract check can validate the archive's flat-root/qualification metadata.
+# Resolve the voice model source (bundle directory or archive).
 MODEL_DIR="${PIPER_STREAMING_REAL_BUNDLE:-}"
 MODEL_ARCHIVE="${PIPER_STREAMING_REAL_MODEL_ARCHIVE:-}"
 MODEL_ERROR=""
@@ -115,12 +102,6 @@ elif [[ -n "${MODEL_ARCHIVE}" ]]; then
         MODEL_ERROR="PIPER_STREAMING_REAL_MODEL_ARCHIVE is not a file: ${MODEL_ARCHIVE}"
         MODEL_ARCHIVE=""
     fi
-else
-    for cand in "${REPO_ROOT}"/build/piper-streaming-split/dist-*/piper-streaming-en_US-amy-low-*.tar.gz; do
-        if [[ -f "${cand}" ]]; then
-            MODEL_ARCHIVE="${cand}"
-        fi
-    done
 fi
 
 # Install-contract check, including plugin bundle and voice layout negatives.
@@ -147,57 +128,36 @@ if [[ -n "${MODEL_ERROR}" ]]; then
     exit 2
 fi
 
-# Resolve ORT shared library directory.
-ORT_DIR="${PIPER_STREAMING_ORT_LIB_DIR:-}"
-if [[ -n "${ORT_DIR}" ]]; then
-    case "${ORT_DIR}" in
-        /*) ;;
-        *) ORT_DIR="${REPO_ROOT}/${ORT_DIR}" ;;
-    esac
+# Resolve the normalized external engine input.
+ENGINE_DIR="${PIPER_STREAMING_ENGINE_DIR:-${REPO_ROOT}/build/native-inputs/piper-streaming-amd64}"
+if [[ "${ENGINE_DIR}" != /* ]]; then
+    ENGINE_DIR="${REPO_ROOT}/${ENGINE_DIR}"
 fi
-ORT_MISSING=""
-if [[ -n "${ORT_DIR}" ]]; then
-    if [[ ! -f "${ORT_DIR}/libonnxruntime.so" ]]; then
-        ORT_MISSING="PIPER_STREAMING_ORT_LIB_DIR has no libonnxruntime.so: ${ORT_DIR}"
-        ORT_DIR=""
-    fi
+ENGINE_MISSING=""
+if [[ ! -f "${ENGINE_DIR}/include/piper_streaming_tts.h" || ! -f "${ENGINE_DIR}/lib/libonnxruntime.so" ]]; then
+    ENGINE_MISSING="normalized piper-streaming engine input not found at ${ENGINE_DIR} (run scripts/resolve_plugin_inputs.py engine --engine piper-streaming --arch amd64 --out ${ENGINE_DIR}, or set PIPER_STREAMING_ENGINE_DIR)"
 else
-    for cand in \
-        "${REPO_ROOT}/build/piper-streaming-bundle/lib" \
-        "${REPO_ROOT}/build/piper-bundle/lib"; do
-        if [[ -f "${cand}/libonnxruntime.so" ]]; then
-            ORT_DIR="${cand}"
+    staticlib="${ENGINE_DIR}/libpiper_streaming_tts.a"
+    if [[ ! -f "${staticlib}" ]]; then
+        staticlib="${ENGINE_DIR}/lib/libpiper_streaming_tts.a"
+    fi
+    if [[ ! -f "${staticlib}" ]]; then
+        ENGINE_MISSING="normalized piper-streaming staticlib missing under ${ENGINE_DIR}"
+    fi
+    for lib in libonnxruntime.so libespeak-ng.so.1 libstdc++.so.6 libgcc_s.so.1; do
+        if [[ ! -f "${ENGINE_DIR}/lib/${lib}" ]]; then
+            ENGINE_MISSING="normalized piper-streaming runtime library missing: ${ENGINE_DIR}/lib/${lib}"
             break
         fi
     done
-    if [[ -z "${ORT_DIR}" ]]; then
-        ORT_MISSING="ORT 1.24.4 libonnxruntime.so not found (set PIPER_STREAMING_ORT_LIB_DIR; expected build/piper-streaming-bundle/lib or build/piper-bundle/lib)"
-    fi
 fi
 
-# Resolve the patched eSpeak NG stage.
-STAGE="${PIPER_STREAMING_ESPEAK_STAGE:-${REPO_ROOT}/build/piper-streaming-native-work/espeak-stage}"
-case "${STAGE}" in
-    /*) ;;
-    *) STAGE="${REPO_ROOT}/${STAGE}" ;;
-esac
-STAGE_MISSING=""
-if [[ ! -f "${STAGE}/include/espeak-ng/speak_lib.h" || ! -f "${STAGE}/lib/libespeak-ng.so.1" ]]; then
-    STAGE_MISSING="patched eSpeak NG stage not found at ${STAGE} (run scripts/build_piper_streaming_native.sh with --espeak-source <pinned tree> --keep-work, or set PIPER_STREAMING_ESPEAK_STAGE)"
-elif ! grep -q 'espeak_TextToPhonemesWithTerminator' "${STAGE}/include/espeak-ng/speak_lib.h"; then
-    STAGE_MISSING="eSpeak NG stage header lacks espeak_TextToPhonemesWithTerminator backport: ${STAGE}/include/espeak-ng/speak_lib.h"
-fi
-
-# Collect missing prerequisites; skip clearly rather than failing obscurely.
 MISSING=()
-if [[ -n "${ORT_MISSING}" ]]; then
-    MISSING+=("${ORT_MISSING}")
-fi
-if [[ -n "${STAGE_MISSING}" ]]; then
-    MISSING+=("${STAGE_MISSING}")
+if [[ -n "${ENGINE_MISSING}" ]]; then
+    MISSING+=("${ENGINE_MISSING}")
 fi
 if [[ -z "${MODEL_DIR}" && -z "${MODEL_ARCHIVE}" ]]; then
-    MISSING+=("qualified piper-streaming voice bundle not found (set PIPER_STREAMING_REAL_BUNDLE or PIPER_STREAMING_REAL_MODEL_ARCHIVE, or build a split voice archive under build/piper-streaming-split/dist-*/)")
+    MISSING+=("qualified piper-streaming voice bundle not found (set PIPER_STREAMING_REAL_BUNDLE or PIPER_STREAMING_REAL_MODEL_ARCHIVE)")
 fi
 
 if [[ "${#MISSING[@]}" -gt 0 ]]; then
@@ -248,8 +208,8 @@ PY
     MODEL_DIR="${MODEL_ROOT}/${top_name}"
 fi
 
-# Validate the selected voice bundle directory enough to avoid obscure test
-# failures (flat root, required files, sidecar, espeak-ng-data, qualification).
+# Validate the selected voice bundle directory (flat root, required files,
+# sidecar, espeak-ng-data, qualification).
 python3 -I - "${MODEL_DIR}" <<'PY'
 import json
 import os
@@ -321,24 +281,34 @@ if [[ "${model_rc}" -ne 0 ]]; then
     exit 2
 fi
 
-# Build a scratch link directory so -lespeak-ng/-lonnxruntime resolve to the
-# staged SONAME libraries without changing any host files.
-LINK_DIR="${SCRATCH}/link"
-mkdir -p -- "${LINK_DIR}" "${SCRATCH}/tmp"
-ln -sf "${ORT_DIR}/libonnxruntime.so" "${LINK_DIR}/libonnxruntime.so"
-ln -sf "${STAGE}/lib/libespeak-ng.so.1" "${LINK_DIR}/libespeak-ng.so"
+# Compute CGO flags using the same helper as build_bundle.py.
+CGO_LDFLAGS_TEXT="$(
+    PYTHONPATH="${HERE}" python3 -B - "${ENGINE_DIR}" <<'PY'
+import sys
+from pathlib import Path
+import native_bundle_common as native
 
+engine_dir = Path(sys.argv[1])
+staticlib = engine_dir / "libpiper_streaming_tts.a"
+if not staticlib.is_file():
+    staticlib = engine_dir / "lib" / "libpiper_streaming_tts.a"
+print(native.engine_cgo_ldflags("piper-streaming", engine_dir, staticlib))
+PY
+)" || {
+    echo "FATAL: piper-streaming real tests: failed to compute CGO_LDFLAGS" >&2
+    exit 2
+}
+
+mkdir -p -- "${SCRATCH}/tmp"
 echo "RUN:  piper-streaming real tests: go test -count=1 -v -timeout ${TIMEOUT} -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming"
-echo "      ORT=${ORT_DIR}"
-echo "      eSpeak stage=${STAGE}"
+echo "      engine input=${ENGINE_DIR}"
 echo "      voice bundle=${MODEL_DIR}"
 CGO_ENABLED=1 \
-CGO_CFLAGS="-I${STAGE}/include" \
-CGO_LDFLAGS="-L${LINK_DIR} -L${STAGE}/lib -L${ORT_DIR}" \
-LD_LIBRARY_PATH="${LINK_DIR}:${STAGE}/lib:${ORT_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+CGO_CFLAGS="-I${ENGINE_DIR}/include" \
+CGO_LDFLAGS="${CGO_LDFLAGS_TEXT}" \
+LD_LIBRARY_PATH="${ENGINE_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
 TMPDIR="${SCRATCH}/tmp" \
-PIPER_STREAMING_REAL_BUNDLE="${MODEL_DIR}" \
-PIPER_STREAMING_ESPEAK_DATA="${MODEL_DIR}/espeak-ng-data" \
+PIPER_STREAMING_TEST_MODELS_DIR="${MODEL_DIR}" \
 "${GO_BIN}" test -count=1 -v -timeout "${TIMEOUT}" \
     -tags piper_streaming_real ./cmd/voicego-engine-piper-streaming
 test_rc=$?

@@ -23,9 +23,13 @@ ENGINES = ("rhvoice", "espeak", "piper", "piper-streaming", "newfon", "espeak-ng
 NATIVE_ENGINES = ("rhvoice", "piper", "piper-streaming", "newfon", "espeak-ng", "espeak", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola")
 ELF_MACHINE = {"amd64": 62, "arm64": 183}
 STREAMING_MODEL_SOURCE_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
 )
-STREAMING_MODEL_SOURCE_REVISION = "tts-models"
+STREAMING_MODEL_SOURCE_REVISION = "voicepacks-v1"
+STREAMING_MODEL_DATA_BUILD_RECIPE = "piper-streaming-voice-pack-release-v1"
+STREAMING_MODEL_DATA_URL_BASE = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/"
+)
 PIPER_MODEL_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1"
 )
@@ -58,7 +62,7 @@ def _streaming_model_expectation(
         "tags": ["model", "piper", "piper-streaming", "streaming", "vits", language],
         "source_url": STREAMING_MODEL_SOURCE_URL,
         "source_revision": STREAMING_MODEL_SOURCE_REVISION,
-        "build_recipe": "split-streaming-bundle-v1",
+        "build_recipe": STREAMING_MODEL_DATA_BUILD_RECIPE,
     }
 
 
@@ -363,8 +367,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
         "tremola": ("tremola-voice-pack-release-v1", "tremola-voice-data-manifest.json"),
         "piper": (PIPER_MODEL_DATA_BUILD_RECIPE, "piper-data-manifest.json"),
         "piper-streaming": (
-            "split-streaming-bundle-v1",
-            "piper-streaming-models-manifest.json",
+            STREAMING_MODEL_DATA_BUILD_RECIPE,
+            "piper-streaming-data-manifest.json",
         ),
     }
     optional_recipes = {
@@ -387,6 +391,11 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
                 fail("piper data manifest source_url mismatch")
             if manifest.get("source_revision") != PIPER_MODEL_SOURCE_REVISION:
                 fail("piper data manifest source_revision mismatch")
+        if engine == "piper-streaming":
+            if manifest.get("source_url") != STREAMING_MODEL_SOURCE_URL:
+                fail("piper-streaming data manifest source_url mismatch")
+            if manifest.get("source_revision") != STREAMING_MODEL_SOURCE_REVISION:
+                fail("piper-streaming data manifest source_revision mismatch")
         if manifest.get("dry_run") is True:
             fail(f"{engine} data manifest is a dry-run preview")
         assets = manifest.get("assets")
@@ -434,13 +443,33 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
                     "source_revision"
                 ) != PIPER_MODEL_SOURCE_REVISION:
                     fail(f"piper data manifest asset {asset_id} source provenance mismatch")
+            elif engine == "piper-streaming":
+                expected_url = f"{STREAMING_MODEL_DATA_URL_BASE}{archive}"
+                asset_url = asset.get("url")
+                if asset_url is not None and asset_url != expected_url:
+                    fail(
+                        f"piper-streaming data manifest asset {asset_id} url "
+                        f"{asset_url!r} != {expected_url!r}"
+                    )
+                if asset.get("build_recipe") != STREAMING_MODEL_DATA_BUILD_RECIPE:
+                    fail(
+                        f"piper-streaming data manifest asset {asset_id} "
+                        "build_recipe mismatch"
+                    )
+                if asset.get("source_url") != STREAMING_MODEL_SOURCE_URL or asset.get(
+                    "source_revision"
+                ) != STREAMING_MODEL_SOURCE_REVISION:
+                    fail(
+                        f"piper-streaming data manifest asset {asset_id} "
+                        "source provenance mismatch"
+                    )
             else:
                 path = root / archive
                 st = check_regular(path, f"{engine} data archive {archive}")
                 if st.st_size != size or sha256_file(path) != sha:
                     fail(f"{engine} data archive mismatch: {archive}")
                 allowed.add(archive)
-                if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
+                if engine in ("granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
                     engine == "espeak" and actual_recipe == "espeak-voice-pack-release-v1"
                 ) or (
                     engine == "rhvoice" and actual_recipe == "rhvoice-voice-pack-release-v1"
@@ -601,6 +630,22 @@ def verify_streaming_model_assets(streaming_models: object) -> None:
             )
 
 
+def lock_entry_artifacts(lock: Path, entry_id: str) -> list[dict[str, Any]]:
+    doc = read_json(lock, "upstream lock")
+    entries = doc.get("entries")
+    if not isinstance(entries, list):
+        fail("upstream lock entries must be a list")
+    matches = [
+        e for e in entries if isinstance(e, dict) and e.get("id") == entry_id
+    ]
+    if len(matches) != 1:
+        fail(f"upstream lock must contain exactly one {entry_id} entry")
+    artifacts = matches[0].get("expected_artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        fail(f"{entry_id} lock entry has no expected_artifacts")
+    return artifacts
+
+
 def verify_catalog(
     stage: Path,
     catalog: Path,
@@ -611,6 +656,7 @@ def verify_catalog(
     *,
     signed: bool,
     allow_file_urls: bool,
+    streaming_artifacts: list[dict[str, Any]] | None = None,
 ) -> set[str]:
     if catalog.is_symlink() or not catalog.is_dir():
         fail(f"missing catalog directory: {catalog}")
@@ -827,6 +873,8 @@ def verify_catalog(
         raise AssertionError
 
     for engine, assets in data_assets.items():
+        if engine in ("piper", "piper-streaming"):
+            continue
         catalog_assets = plugins[engine].get("assets")
         if not isinstance(catalog_assets, list) or len(catalog_assets) != len(assets):
             fail(f"catalog {engine} data asset count differs from staged manifest")
@@ -949,6 +997,32 @@ def verify_catalog(
             external_digests[archive] = digest
             sidecar = f"{digest}  {archive}\n".encode("ascii")
             external_digests[archive + ".sha256"] = sha256_bytes(sidecar)
+    if streaming_artifacts is not None:
+        streaming_by_id = {
+            a.get("id"): a
+            for a in plugins["piper-streaming"].get("assets") or []
+            if isinstance(a, dict)
+        }
+        lock_streaming = {
+            a.get("id"): a for a in streaming_artifacts if isinstance(a, dict)
+        }
+        for model_id, item in streaming_by_id.items():
+            artifacts = item.get("artifacts")
+            if not isinstance(artifacts, list) or len(artifacts) != 1:
+                fail(f"catalog {model_id} must have one artifact")
+            art = artifacts[0]
+            pinned = lock_streaming.get(model_id)
+            if pinned is None:
+                fail(f"catalog {model_id} is not pinned in the lock")
+            archive = pinned.get("archive") or pinned["url"].rsplit("/", 1)[-1]
+            check_url(art.get("url"), archive)
+            if art.get("sha256") != pinned["sha256"] or art.get("size") != pinned["size"]:
+                fail(f"catalog {model_id} differs from lock pin")
+            digest = art.get("sha256")
+            if isinstance(digest, str):
+                external_digests[archive] = digest
+                sidecar = f"{digest}  {archive}\n".encode("ascii")
+                external_digests[archive + ".sha256"] = sha256_bytes(sidecar)
     # Model archives are hosted on the external engine release and are not
     # part of the catalog release file set; SHA256SUMS still covers them.
     for name in sorted(external_digests):
@@ -1136,6 +1210,9 @@ def main() -> int:
     verify_cli(stage, arches)
     data_assets = verify_data_assets(stage)
     piper_artifacts = verify_piper_models(stage, args.lock)
+    streaming_artifacts = lock_entry_artifacts(
+        args.lock, "piper-streaming-voice-packs"
+    )
     catalog = args.catalog_dir if args.catalog_dir is not None else stage / "catalog"
     verify_catalog(
         stage,
@@ -1146,6 +1223,7 @@ def main() -> int:
         piper_artifacts,
         signed=args.signed,
         allow_file_urls=args.allow_file_urls,
+        streaming_artifacts=streaming_artifacts,
     )
     if args.native_root is not None:
         verify_native_root(stage, args.native_root, arches, sidecars)

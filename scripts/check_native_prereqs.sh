@@ -26,6 +26,9 @@
 #   piper      (optional out-of-core plugin) normalized external engine
 #              input in PIPER_ENGINE_DIR: include/piper_tts.h +
 #              libpiper_tts.a + lib/ runtime libraries
+#   piper-streaming (optional out-of-core plugin) normalized external engine
+#              input in PIPER_STREAMING_ENGINE_DIR: include/piper_streaming_tts.h +
+#              libpiper_streaming_tts.a + lib/ runtime libraries
 #
 # Exit codes:
 #   0  all requested prerequisites are present
@@ -215,6 +218,27 @@ check_piper() {
     return 3
 }
 
+check_piper_streaming() {
+    local dir="${PIPER_STREAMING_ENGINE_DIR:-}"
+    if [ -z "${dir}" ]; then
+        echo "MISSING: piper_streaming_real: PIPER_STREAMING_ENGINE_DIR not set (normalized external engine release input)"
+        return 3
+    fi
+    local missing=()
+    [ -f "${dir}/include/piper_streaming_tts.h" ] || missing+=("header include/piper_streaming_tts.h")
+    [ -f "${dir}/libpiper_streaming_tts.a" ] || [ -f "${dir}/lib/libpiper_streaming_tts.a" ] || missing+=("staticlib libpiper_streaming_tts.a")
+    local lib
+    for lib in libonnxruntime.so libespeak-ng.so.1 libstdc++.so.6 libgcc_s.so.1; do
+        [ -f "${dir}/lib/${lib}" ] || missing+=("lib/${lib}")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        echo "ok:      piper_streaming_real: normalized external engine input present (${dir})"
+        return 0
+    fi
+    echo "MISSING: piper_streaming_real: $(join_semi "${missing[@]}") in ${dir} (run scripts/resolve_plugin_inputs.py engine --engine piper-streaming)"
+    return 3
+}
+
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
     # Core release prerequisites only. Classic espeak, RHVoice and piper are
@@ -238,8 +262,9 @@ for raw in "${targets[@]}"; do
         espeak-ng) check_espeak_ng ;;
         rhvoice) check_rhvoice ;;
         piper) check_piper ;;
+        piper-streaming) check_piper_streaming ;;
         *)
-            echo "usage: $0 [sinks|pipewire|voicegod|espeak-ng] [espeak|rhvoice|piper ...] (espeak/rhvoice/piper are optional out-of-core plugins)" >&2
+            echo "usage: $0 [sinks|pipewire|voicegod|espeak-ng] [espeak|rhvoice|piper|piper-streaming ...] (optional out-of-core plugins)" >&2
             exit 2
             ;;
     esac

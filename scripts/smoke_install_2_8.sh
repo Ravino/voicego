@@ -9,13 +9,14 @@ image_id="unknown"
 role="positive"
 glibc_expected=""
 piper_models_dir=""
+piper_streaming_models_dir=""
 engines_filter=""
 arch="amd64"
 url_prefix="https://github.com/Ravino/voicego/releases/download/plugin-catalog/"
 models_prefix="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
 
 usage() {
-  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR] [--engines all|ENGINE,ENGINE...]" >&2
+  echo "usage: $0 --stage DIR --bin DIR --scripts DIR --image-id ID --role positive|negative --glibc VERSION [--arch amd64|arm64] [--piper-models-dir DIR] [--piper-streaming-models-dir DIR] [--engines all|ENGINE,ENGINE...]" >&2
   exit 2
 }
 
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
     --role) role="${2:-}"; shift 2 ;;
     --glibc) glibc_expected="${2:-}"; shift 2 ;;
     --piper-models-dir) piper_models_dir="${2:-}"; shift 2 ;;
+    --piper-streaming-models-dir) piper_streaming_models_dir="${2:-}"; shift 2 ;;
     --engines) engines_filter="${2:-}"; shift 2 ;;
     --arch) arch="${2:-}"; shift 2 ;;
     --url-prefix) url_prefix="${2:-}"; shift 2 ;;
@@ -168,6 +170,10 @@ start_asset_server() {
   if [ -n "$piper_models_dir" ]; then
     [ -d "$piper_models_dir" ] || fail "missing piper models dir: $piper_models_dir"
     args+=(-dir "$piper_models_dir")
+  fi
+  if [ -n "$piper_streaming_models_dir" ]; then
+    [ -d "$piper_streaming_models_dir" ] || fail "missing piper-streaming models dir: $piper_streaming_models_dir"
+    args+=(-dir "$piper_streaming_models_dir")
   fi
   setsid env -i PATH="$PATH" LC_ALL=C "$bin/smoke-asset-server" "${args[@]}" >"$W/asset-server.stdout" 2>&1 &
   server_pid=$!

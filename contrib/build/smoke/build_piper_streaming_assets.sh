@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# FROZEN LEGACY data builder for the piper-streaming-models lock entry
+# (split-streaming-bundle-v1). Retained for the ADR-0024 deprecation window;
+# new catalog builds verify the immutable external voicepacks-v1 release with
+# scripts/build_piper_streaming_voice_assets.py.
+#
 # Build deterministic piper-streaming catalog data assets from the pinned
 # upstream Piper model archives.
 #

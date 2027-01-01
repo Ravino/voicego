@@ -576,7 +576,16 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(descriptor["asset_version"], "1.0.0")
             self.assertEqual(descriptor["requires_plugin"], ">=1.0.0 <2.0.0")
             self.assertEqual(descriptor["min_voicego"], "2.8.0")
-            self.assertEqual(descriptor["build_recipe"], "split-streaming-bundle-v1")
+            self.assertEqual(
+                descriptor["build_recipe"],
+                "piper-streaming-voice-pack-release-v1",
+            )
+            self.assertEqual(
+                descriptor["source_url"],
+                "https://github.com/Ravino/voicego-engine-piper-streaming/"
+                "releases/tag/voicepacks-v1",
+            )
+            self.assertEqual(descriptor["source_revision"], "voicepacks-v1")
             self.assertEqual(descriptor["install_path"], descriptor["id"])
             self.assertEqual(
                 descriptor["tags"],
@@ -594,7 +603,8 @@ class ManifestTest(unittest.TestCase):
             )
             self.assertEqual(
                 artifact["url"],
-                "https://example.com/catalog/"
+                "https://github.com/Ravino/voicego-engine-piper-streaming/"
+                "releases/download/voicepacks-v1/"
                 + f"{descriptor['id']}-1.0.0.tar.gz",
             )
             common.validate_asset_descriptor(descriptor, descriptor["id"])

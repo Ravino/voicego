@@ -1,35 +1,25 @@
 package main
 
-// Diagnostic-only first-chunk-latency trace for the piper plugin. Modelled on
-// cmd/voicego-engine-espeak-ng/trace_firstchunk.go so a journal grep for
-// "trace.firstchunk" pulls all engines onto the same timeline.
+// Diagnostic-only first-chunk-latency trace for the piper-streaming plugin.
+// Modelled on cmd/voicego-engine-espeak-ng/trace_firstchunk.go so a journal
+// grep for "trace.firstchunk" pulls all engines onto the same timeline.
 //
 // Gated by VOICEGO_TRACE_FIRSTCHUNK=1 in the plugin's env. When OFF, every
 // helper is a single atomic.Bool load + branch — zero allocations, no log
 // lines. The constructor returns nil so the calling code can do `if tr != nil`
 // or rely on the nil-receiver methods (both are zero-cost on the cold path).
 //
-// Stages — chronological order, all on the serializer goroutine except
-// synth_enter / cmd_enqueued which run on the Synthesize caller's goroutine:
+// Stages — chronological order:
 //
 //	synth_enter           Synthesize() entered (caller goroutine).
-//	cmd_enqueued          cmd handed to serializer (caller goroutine).
-//	serializer_dequeue    serveCmd() picked the cmd off cmdCh.
-//	sanitize_done         sanitizeForPiper returned.
-//	lru_hit / lru_miss    LRU lookup result; miss reports duration of load.
-//	model_load_done       Only on miss — sherpa NewOfflineTts returned.
-//	generate_start        About to call backend.generate (sherpa
-//	                      GenerateWithCallback). Equivalent to "ONNX inference
-//	                      starts now".
-//	first_pcm_callback    sherpa's per-segment callback fired for the first
-//	                      sentence (we hold normalised float32 samples).
-//	first_write_pcm       cmd.sink.WritePCM returned for the first segment
-//	                      (i.e. SDK chunker accepted the bytes).
+//	generate_start        About to call the backend stream synthesis (the
+//	                      wrapper owns sanitization, model LRU/load and
+//	                      decoder scheduling).
+//	first_pcm_callback    Wrapper PCM callback fired with the first samples.
+//	first_write_pcm       sink.WritePCM accepted the first chunk.
 //
-// The deltas between adjacent stages decompose SPEAK→first-PCM:
-//	cold path = sanitize + lru_miss(model_load) + generate + sink_write
-//	warm path = sanitize + lru_hit + generate + sink_write
-// The dominant term is consistently model_load on cold and generate on warm.
+// The deltas decompose SPEAK→first-PCM; cold-load/model-load time is reported
+// by the wrapper and is not split into separate plugin stages.
 
 import (
 	"log/slog"
@@ -63,9 +53,9 @@ func init() {
 	}
 }
 
-// traceCtx is per-synth state threaded through serveCmd → generate emit. Stage
-// helpers take a *traceCtx; nil means tracing is off and the helpers are
-// no-ops.
+// traceCtx is per-synth state threaded from Synthesize through the backend
+// callback path. Stage helpers take a *traceCtx; nil means tracing is off and
+// the helpers are no-ops.
 type traceCtx struct {
 	id    uint64
 	t0    time.Time
@@ -106,9 +96,9 @@ func (t *traceCtx) stage(log *slog.Logger, name string) {
 	)
 }
 
-// stageDur logs a milestone that carries an additional sub-duration (e.g.
-// the model load cost on an LRU miss). The "dt_us" field is still the delta
-// from t0; "phase_us" is the sub-duration the caller measured.
+// stageDur logs a milestone that carries an additional sub-duration. The
+// "dt_us" field is still the delta from t0; "phase_us" is the sub-duration
+// the caller measured.
 func (t *traceCtx) stageDur(log *slog.Logger, name string, phase time.Duration) {
 	if t == nil || log == nil {
 		return
@@ -141,8 +131,8 @@ func (t *traceCtx) stageBytes(log *slog.Logger, name string, nBytes int) {
 	)
 }
 
-// truncForLogTrace clips a string for log inclusion — distinct from
-// truncForLog in backend_real.go so the stub build links cleanly.
+// truncForLogTrace clips a string for log inclusion without depending on a
+// specific backend build tag.
 func truncForLogTrace(s string) string {
 	const max = 80
 	if len(s) <= max {

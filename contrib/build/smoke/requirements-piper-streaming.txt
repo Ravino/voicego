@@ -1,4 +1,6 @@
-# Pinned offline dependencies for scripts/piper_streaming_models.py split/qualify.
+# FROZEN LEGACY dependencies for scripts/piper_streaming_models.py split/qualify.
+# Retained for the ADR-0024 deprecation window; the new catalog data-asset
+# verifier (scripts/build_piper_streaming_voice_assets.py) is stdlib-only.
 #
 # Used by contrib/build/smoke/build_piper_streaming_assets.sh on Python 3.12+
 # (numpy 2.x requires Python >= 3.12).  The runtime plugin never imports these

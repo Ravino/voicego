@@ -29,6 +29,38 @@ import (
 // pins the literal value.
 const assetMarkerName = ".voicego-asset.json"
 
+// VITS frame geometry and phoneme symbols validated by the legacy catalog
+// scanner. The native wrapper owns the actual model validation at runtime; the
+// stub build keeps the on-disk scanner and these constants for local tests.
+const hopLength = 256
+
+// Scheduler budget constants mirrored from the wrapper (ADR-0020): context
+// frames must fit within 12. The stub scanner validates qualified bundles with
+// the same limits.
+const scheduleMaxActive = 12
+
+type scheduleError string
+
+func (e scheduleError) Error() string { return string(e) }
+
+const errScheduleContext = scheduleError("split.json context_frames exceeds piper-streaming scheduler budget (12)")
+
+func validateScheduleBudget(contextFrames int) error {
+	if contextFrames < 0 || contextFrames > scheduleMaxActive {
+		return errScheduleContext
+	}
+	return nil
+}
+
+// saneFloat rejects NaN/Inf from untrusted sidecars.
+func saneFloat(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+const (
+	phonemeIDPad = "_"
+	phonemeIDBOS = "^"
+	phonemeIDEOS = "$"
+)
+
 // catalog is the engine's cached, wire-code-keyed view of the streaming voice
 // catalogue. It is built once during init from the models_path scan and is
 // read-only afterwards, so Languages/Voices/hasLanguage/hasVoice are lock-free.
@@ -40,8 +72,9 @@ type catalog struct {
 }
 
 // voiceBundle is one validated split streaming bundle on disk. All paths are
-// absolute and all metadata is already validated; the real backend opens the
-// ORT sessions and eSpeak data dir from these fields.
+// absolute and all metadata is already validated. The default stub backend
+// uses this metadata; the real native backend delegates scanning and model
+// loading to the external wrapper, which returns the catalogue as JSON.
 type voiceBundle struct {
 	Name        string
 	BundleDir   string
@@ -58,8 +91,8 @@ type voiceBundle struct {
 	Split       *splitManifest
 }
 
-// modelSidecar is the validated subset of <voice>.onnx.json consumed by the
-// engine and phonemizer.
+// modelSidecar is the validated subset of <voice>.onnx.json used by the stub
+// catalogue scanner and wrapper JSON parsing.
 type modelSidecar struct {
 	Audio struct {
 		SampleRate int    `json:"sample_rate"`
@@ -674,6 +707,41 @@ func langFromVoiceName(name string) string {
 		return ""
 	}
 	return apitypes.NormalizeLanguageTag(prefix)
+}
+
+// wrapperVoice mirrors one entry of the wrapper's engine_voices_json array:
+// [{"name","language","region","sample_rate"}, ...] sorted by name.
+type wrapperVoice struct {
+	Name       string `json:"name"`
+	Language   string `json:"language"`
+	Region     string `json:"region"`
+	SampleRate uint32 `json:"sample_rate"`
+}
+
+// newCatalogFromWrapperJSON builds the catalogue from the native wrapper's
+// immutable engine_voices_json output. The wrapper already normalized the
+// language tags and validated every bundle; this constructor mirrors the stub
+// scan's wire-code layout.
+func newCatalogFromWrapperJSON(data []byte) (*catalog, error) {
+	var voices []wrapperVoice
+	if err := json.Unmarshal(data, &voices); err != nil {
+		return nil, fmt.Errorf("parse wrapper voices JSON: %w", err)
+	}
+	bundles := make([]voiceBundle, 0, len(voices))
+	for i, v := range voices {
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			return nil, fmt.Errorf("wrapper voices JSON entry %d has empty name", i)
+		}
+		bundles = append(bundles, voiceBundle{
+			Name:       name,
+			Language:   v.Language,
+			Country:    v.Region,
+			SampleRate: v.SampleRate,
+		})
+	}
+	sort.Slice(bundles, func(i, j int) bool { return bundles[i].Name < bundles[j].Name })
+	return newCatalog(bundles), nil
 }
 
 func newCatalog(bundles []voiceBundle) *catalog {

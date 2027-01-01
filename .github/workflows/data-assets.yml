@@ -95,36 +95,12 @@ jobs:
                   restore-keys: |
                       voicego-pins-${{ runner.os }}-
 
-            - name: Cache lock-pinned piper model archives
-              if: inputs.target == 'piper-streaming'
-              uses: actions/cache@v4
-              with:
-                  path: build/piper-streaming-work/upstream
-                  key: voicego-piper-models-${{ runner.os }}-${{ hashFiles('plugins/upstreams.lock.json') }}-v1
-                  restore-keys: |
-                      voicego-piper-models-${{ runner.os }}-
-
             - name: Validate pinned upstream lock
               run: |
                   set -euo pipefail
                   python3 scripts/plugin_upstreams.py validate \
                     --lock plugins/upstreams.lock.json \
                     --require-pinned
-
-            - uses: actions/setup-python@v5
-              if: inputs.target == 'piper-streaming'
-              with:
-                  python-version: "3.13.5"
-                  cache: 'pip'
-                  cache-dependency-path: contrib/build/smoke/requirements-piper-streaming.txt
-
-            - name: Install piper-streaming split prerequisites
-              if: inputs.target == 'piper-streaming'
-              run: |
-                  set -euo pipefail
-                  python3 --version
-                  python3 -m pip install --disable-pip-version-check --no-input \
-                    -r contrib/build/smoke/requirements-piper-streaming.txt
 
             - name: Build selected data assets
               env:
@@ -204,13 +180,10 @@ jobs:
                       ;;
                     piper-streaming)
                       mkdir -p build/data-assets/piper-streaming
-                      bash contrib/build/smoke/build_piper_streaming_assets.sh \
+                      python3 -B scripts/build_piper_streaming_voice_assets.py build-catalog \
                         --lock plugins/upstreams.lock.json \
-                        --qualification-evidence contrib/build/piper-streaming/qualification/r5 \
-                        --out build/data-assets/piper-streaming \
-                        --work-dir build/piper-streaming-work \
-                        --version 1.0.0 \
-                        --threads 4
+                        --cache-dir build/pins/cache \
+                        --out build/data-assets/piper-streaming
                       ;;
                     *)
                       echo "unsupported data target: ${TARGET}" >&2
@@ -248,28 +221,5 @@ jobs:
               with:
                   name: ${{ inputs.artifact_prefix }}-${{ inputs.target }}
                   path: build/artifact-tars/data-${{ inputs.target }}.tar
-                  retention-days: 14
-                  if-no-files-found: error
-
-            - name: Pack piper-streaming test input
-              if: inputs.target == 'piper-streaming' && inputs.artifact_prefix == 'data'
-              run: |
-                  set -euo pipefail
-                  rm -rf build/piper-test-stage build/piper-test-tar
-                  mkdir -p build/piper-test-stage/data-assets/piper-streaming build/piper-test-tar
-                  archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
-                  test -f "${archive}"
-                  cp -a "${archive}" "${archive}.sha256" \
-                    build/piper-test-stage/data-assets/piper-streaming/
-                  bash contrib/build/smoke/artifact_handoff.sh pack \
-                    build/piper-test-stage data-assets \
-                    build/piper-test-tar/piper-test-inputs.tar
-
-            - name: Upload piper-streaming test input
-              if: inputs.target == 'piper-streaming' && inputs.artifact_prefix == 'data' && inputs.upload
-              uses: actions/upload-artifact@v4
-              with:
-                  name: piper-test-inputs
-                  path: build/piper-test-tar/piper-test-inputs.tar
                   retention-days: 14
                   if-no-files-found: error

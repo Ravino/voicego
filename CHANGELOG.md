@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 4: external Piper Streaming engine 1.1.0.** Replaced the
+  in-tree cgo/ONNX Runtime/eSpeak backend in
+  `cmd/voicego-engine-piper-streaming` (plugin version 1.1.0) with a thin
+  plugin linking the pinned external static C ABI wrapper
+  (`include/piper_streaming_tts.h`, `libpiper_streaming_tts.a`, C ABI 1.0)
+  from `Ravino/voicego-engine-piper-streaming` `v0.1.0` (commit
+  `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`) plus the four declared runtime
+  libraries (`libonnxruntime.so`, `libespeak-ng.so.1`, `libstdc++.so.6`,
+  `libgcc_s.so.1`) under `lib/`; removed `ort.go`, `espeak_real.go`,
+  `phonemizer.go`, `espeak_cache.go`, `scheduler.go`, `sanitize.go`,
+  `rpath_real.go` and `third_party/onnxruntime/`, kept the stub backend,
+  config schema, voice catalogue, params/cancel/backtrace/conformance coverage
+  and native real-tag tests. Added `piper-streaming-engine` and
+  `piper-streaming-voice-packs` lock entries and the 1.1.0 build-revision pin,
+  the `piper-streaming-engine-release-v1` /
+  `piper-streaming-voice-pack-release-v1` recipes, and the stdlib-only
+  `scripts/build_piper_streaming_voice_assets.py` verifier for the immutable
+  five-archive `voicepacks-v1` release (asset version 1.0.0, exact legacy
+  bytes). Split streaming model archives stay hosted on the engine repository
+  release (Option B: catalog data URLs point directly at
+  `Ravino/voicego-engine-piper-streaming` `voicepacks-v1`; only
+  `piper-streaming-data-manifest.json` is staged). Updated planner/assemble/
+  verify/publish/smoke mappings (`plugin_catalog_metadata.py`,
+  `plugin_catalog_plan.py`, `plugin_catalog_assemble.py`,
+  `plugin_catalog_verify.py`, `plugin_catalog_base_release.py`,
+  `plugin_catalog_smoke_stage.py`, `verify_stage.py`,
+  `rewrite_smoke_catalog.py`, `fetch_piper_models.py`), removed
+  `piper-streaming-tests` source staging in favor of the pinned engine input +
+  selected voice archive contract/real-tag lane, and froze the legacy
+  pre-1.1.0 `piper-streaming-source`/`piper-streaming-models` entries, recipes
+  and scripts (`piper_streaming_models.py`,
+  `build_piper_streaming_assets.sh`, `build_piper_streaming_native.sh`,
+  `requirements-piper-streaming.txt`, `build_bundle_legacy.py`).
+  `voicegod` still links no TTS library.
 - **ADR-0024 Phase 3: external Piper engine 1.2.0.** Replaced the in-tree
   cgo Go-module sherpa-onnx backend in `cmd/voicego-engine-piper` (plugin
   version 1.2.0) with a thin plugin linking the pinned external static C ABI

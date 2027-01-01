@@ -49,6 +49,7 @@ EXPECTED_PINS = {
         "1.0.0": "d79a511d0639f14db1be335f91120f1d7111b5df",
         "1.0.1": "2a638ec3d159cfb2f395a4e34fe8de981765cf13",
         "1.0.2": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+        "1.1.0": "8adf86c5dd7f75d0a996bac4d2c03aa025953a11",
     },
     "rhvoice": {
         "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
@@ -95,7 +96,7 @@ EXPECTED_PINS = {
 EXPECTED_RESOLVED = {
     "espeak": "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15",
     "piper": "ada7419e8e946ffcb1ff3a29344009f52017d861",
-    "piper-streaming": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "piper-streaming": "8adf86c5dd7f75d0a996bac4d2c03aa025953a11",
     "rhvoice": "b216c73628e90ec2245b00ac7f595a9918db9796",
     "newfon": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
     "espeak-ng": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
@@ -107,7 +108,7 @@ EXPECTED_RESOLVED = {
     "largo": "285745170c286ed3b9139e0d6b5a76e2552a0161",
     "tremola": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
 }
-EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "piper", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
+EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "piper", "piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -266,7 +267,7 @@ class PinsFileTest(unittest.TestCase):
                 root, "piper", 'const pluginVersion = "1.2.0"\n'
             )
             write_engine_source(
-                root, "piper-streaming", 'const pluginVersion = "1.0.2"\n'
+                root, "piper-streaming", 'const pluginVersion = "1.1.0"\n'
             )
             write_engine_source(
                 root, "rhvoice", 'const pluginVersion = "1.1.0"\n'

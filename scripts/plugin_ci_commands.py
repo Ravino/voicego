@@ -74,7 +74,7 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "smoke": [],
     },
     "piper-streaming": {
-        "resolver": ("native", "piper-streaming"),
+        "resolver": ("engine", "piper-streaming"),
         "packages": [],
         "commands": [
             ["go", "test", "-count=1", "./cmd/voicego-engine-piper-streaming"],

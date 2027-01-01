@@ -463,12 +463,14 @@ largo and tremola are **optional out-of-core plugins** installed per user (no ro
 from native plugin bundles, and their binaries, configs and libraries are not
 in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
-installed alongside the engine. Classic espeak 1.1.0, RHVoice 1.1.0 and piper 1.2.0 ship as
-signed schema-2 plugin bundles (`<engine>-<version>-linux-<arch>.tar.gz`)
+installed alongside the engine. Classic espeak 1.1.0, RHVoice 1.1.0, piper 1.2.0 and piper-streaming 1.1.0
+ship as signed schema-2 plugin bundles (`<engine>-<version>-linux-<arch>.tar.gz`)
 linked against pinned external static C ABI wrappers (`libespeak_tts.a`,
-`libRHVoice_tts.a`, `libpiper_tts.a`; no bundled
-`libespeak.so.1`/`libRHVoice.so.5` for espeak/RHVoice, and piper stages its five
-declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`) and installed
+`libRHVoice_tts.a`, `libpiper_tts.a`, `libpiper_streaming_tts.a`; no bundled
+`libespeak.so.1`/`libRHVoice.so.5` for espeak/RHVoice, piper stages its five
+declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`, and
+piper-streaming stages `libonnxruntime.so`, `libespeak-ng.so.1`,
+`libstdc++.so.6` and `libgcc_s.so.1`) and installed
 with `voicego plugin install`, which writes a managed user drop-in under
 `$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the
 pre-1.1.0/pre-1.2.0 bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or

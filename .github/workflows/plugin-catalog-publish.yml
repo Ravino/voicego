@@ -104,7 +104,7 @@ jobs:
       - name: Cross-check external engine build revision pin
         run: |
           set -euo pipefail
-          for engine in granit lumen vesper zarya kadet largo tremola newfon; do
+          for engine in piper-streaming granit lumen vesper zarya kadet largo tremola newfon; do
             python3 scripts/plugin_build_revisions.py check-lock \
               --engine "${engine}" --repo .
           done
@@ -628,12 +628,6 @@ jobs:
           name: native-piper-streaming-amd64
           path: build/artifact-downloads/native-piper-streaming-amd64
 
-      - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.piper_data_built == 'true'
-        with:
-          name: piper-test-inputs
-          path: build/artifact-downloads/piper-test-inputs
-
       - name: Restore lock-pinned input cache
         uses: actions/cache/restore@v4
         with:
@@ -645,12 +639,13 @@ jobs:
       - name: Extract piper-streaming test inputs
         env:
           PIPER_NATIVE_BUILT: ${{ needs.plan.outputs.piper_native_built }}
-          PIPER_DATA_BUILT: ${{ needs.plan.outputs.piper_data_built }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rm -rf build/native-artifacts build/data-assets build/publish-plan build/piper-base-inputs
-          mkdir -p build/native-artifacts build/data-assets/piper-streaming build/piper-base-inputs
+          rm -rf build/native-artifacts build/publish-plan build/piper-base-inputs \
+            build/piper-streaming-model build/piper-streaming-engine-input
+          mkdir -p build/native-artifacts build/piper-base-inputs \
+            build/piper-streaming-model build/piper-streaming-engine-input
           bash contrib/build/smoke/artifact_handoff.sh unpack \
             build/artifact-downloads/publish-plan/publish-plan.tar \
             build publish-plan
@@ -670,23 +665,21 @@ jobs:
             tar -xzf "build/piper-base-inputs/${archive}" \
               -C build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
           fi
-          if [ "${PIPER_DATA_BUILT}" = "true" ]; then
-            bash contrib/build/smoke/artifact_handoff.sh unpack \
-              build/artifact-downloads/piper-test-inputs/piper-test-inputs.tar \
-              build data-assets
-          else
-            base_index="build/publish-plan/base-trio/plugin-index-v2.json"
-            data_archive="$(python3 -B scripts/plugin_catalog_base_release.py select-name \
-              --base-index "${base_index}" --engine piper-streaming --kind data \
-              --asset-id piper-streaming-en_US-amy-low)"
-            gh release download "${CATALOG_RELEASE_TAG}" \
-              --repo "${CATALOG_RELEASE_REPO}" \
-              --pattern "${data_archive}" \
-              --pattern "${data_archive}.sha256" \
-              --dir build/data-assets/piper-streaming
-          fi
+          python3 -B contrib/build/smoke/fetch_piper_models.py \
+            --lock plugins/upstreams.lock.json \
+            --entry piper-streaming-voice-packs \
+            --out build/piper-streaming-model \
+            --only piper-streaming-en_US-amy-low-1.0.0.tar.gz
+          python3 -B scripts/resolve_plugin_inputs.py engine \
+            --lock plugins/upstreams.lock.json \
+            --engine piper-streaming \
+            --arch amd64 \
+            --out build/piper-streaming-engine-input \
+            --cache-dir build/pins/cache
           test -d build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle
-          test -f build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz
+          test -f build/piper-streaming-model/piper-streaming-en_US-amy-low-1.0.0.tar.gz
+          test -f build/piper-streaming-engine-input/include/piper_streaming_tts.h
+          test -f build/piper-streaming-engine-input/libpiper_streaming_tts.a
 
       - name: Validate pinned upstream lock
         run: |
@@ -694,18 +687,6 @@ jobs:
           python3 scripts/plugin_upstreams.py validate \
             --lock plugins/upstreams.lock.json \
             --require-pinned
-
-      - name: Resolve pinned espeak-ng source for piper-streaming real-tag test
-        run: |
-          set -euo pipefail
-          rm -rf build/data-inputs/espeak-ng
-          mkdir -p build/data-inputs
-          python3 -B scripts/resolve_plugin_inputs.py data \
-            --lock plugins/upstreams.lock.json \
-            --engine espeak-ng \
-            --out build/data-inputs/espeak-ng \
-            --cache-dir build/pins/cache
-          test -d build/data-inputs/espeak-ng/source
 
       - name: Download Go modules
         run: |
@@ -718,13 +699,13 @@ jobs:
         run: |
           set -euo pipefail
           bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
-          archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+          archive="build/piper-streaming-model/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
           if [ ! -d "${bundle}" ]; then
             echo "missing built piper-streaming bundle: ${bundle}" >&2
             exit 1
           fi
           if [ ! -f "${archive}" ]; then
-            echo "missing qualified piper-streaming voice archive: ${archive}" >&2
+            echo "missing pinned piper-streaming voice archive: ${archive}" >&2
             exit 1
           fi
           rm -rf build/piper-streaming-contract-test
@@ -736,82 +717,32 @@ jobs:
             PIPER_STREAMING_TEST_TMP="build/piper-streaming-contract-test" \
             bash scripts/test_piper_streaming_contract.sh
 
-      - name: Stage piper-streaming real-tag runtime libs
-        run: |
-          set -euo pipefail
-          bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
-          source_root="build/data-inputs/espeak-ng/source"
-          patch_file="scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch"
-          stage="build/piper-streaming-real-stage"
-          for lib in libonnxruntime.so libespeak-ng.so.1; do
-            if [ ! -s "${bundle}/lib/${lib}" ]; then
-              echo "missing piper-streaming runtime lib: ${bundle}/lib/${lib}" >&2
-              exit 1
-            fi
-          done
-          for src in \
-            "${source_root}/src/include/espeak-ng/speak_lib.h" \
-            "${source_root}/src/libespeak-ng/speech.c" \
-            "${patch_file}"; do
-            if [ ! -f "${src}" ]; then
-              echo "missing pinned eSpeak NG real-tag input: ${src}" >&2
-              exit 1
-            fi
-          done
-          rm -rf "${stage}"
-          mkdir -p \
-            "${stage}/include/espeak-ng" \
-            "${stage}/lib" \
-            "${stage}/patch-src/src/include/espeak-ng" \
-            "${stage}/patch-src/src/libespeak-ng"
-          cp "${source_root}/src/include/espeak-ng/speak_lib.h" \
-            "${stage}/patch-src/src/include/espeak-ng/speak_lib.h"
-          cp "${source_root}/src/libespeak-ng/speech.c" \
-            "${stage}/patch-src/src/libespeak-ng/speech.c"
-          git -C "${stage}/patch-src" apply "${PWD}/${patch_file}"
-          cp "${stage}/patch-src/src/include/espeak-ng/speak_lib.h" \
-            "${stage}/include/espeak-ng/speak_lib.h"
-          cp "${bundle}/lib/libespeak-ng.so.1" "${stage}/lib/libespeak-ng.so.1"
-          grep -q 'espeak_TextToPhonemesWithTerminator' \
-            "${stage}/include/espeak-ng/speak_lib.h"
-          echo "staged piper-streaming real-tag runtime libs: ${stage}"
-
       - name: Run piper-streaming real-tag test
         timeout-minutes: 10
         run: |
           set -euo pipefail
           bundle="build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
-          archive="build/data-assets/piper-streaming/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
-          stage="build/piper-streaming-real-stage"
-          if [ ! -s "${stage}/include/espeak-ng/speak_lib.h" ]; then
-            echo "missing staged patched eSpeak NG header: ${stage}/include/espeak-ng/speak_lib.h" >&2
-            exit 1
-          fi
-          if [ ! -s "${stage}/lib/libespeak-ng.so.1" ]; then
-            echo "missing staged eSpeak NG runtime lib: ${stage}/lib/libespeak-ng.so.1" >&2
-            exit 1
-          fi
-          if [ ! -s "${bundle}/lib/libonnxruntime.so" ]; then
-            echo "missing piper-streaming runtime lib: ${bundle}/lib/libonnxruntime.so" >&2
+          archive="build/piper-streaming-model/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+          engine_dir="build/piper-streaming-engine-input"
+          if [ ! -f "${engine_dir}/include/piper_streaming_tts.h" ]; then
+            echo "missing normalized piper-streaming engine input: ${engine_dir}" >&2
             exit 1
           fi
           if [ ! -f "${archive}" ]; then
-            echo "missing qualified piper-streaming voice archive: ${archive}" >&2
+            echo "missing pinned piper-streaming voice archive: ${archive}" >&2
             exit 1
           fi
           rm -rf build/piper-streaming-real-test
           echo "piper-streaming real-tag test: bundle=${bundle} archive=${archive}"
           env \
+            PIPER_STREAMING_ENGINE_DIR="${engine_dir}" \
             PIPER_STREAMING_BUNDLE="${bundle}" \
-            PIPER_STREAMING_ORT_LIB_DIR="${bundle}/lib" \
-            PIPER_STREAMING_ESPEAK_STAGE="${stage}" \
             PIPER_STREAMING_REAL_MODEL_ARCHIVE="${archive}" \
             PIPER_STREAMING_REAL_STRICT=1 \
             PIPER_STREAMING_SKIP_CONTRACT=1 \
             PIPER_STREAMING_TEST_TMP="build/piper-streaming-real-test" \
             PIPER_STREAMING_TEST_TIMEOUT="180s" \
             bash scripts/test_piper_streaming_real.sh
-
 
   assemble-catalog:
     name: assemble merged catalog contract
@@ -1108,20 +1039,27 @@ jobs:
             shred -u "${key}" 2>/dev/null || rm -f "${key}"
           fi
 
-      - name: Fetch selected piper model for smoke
+      - name: Fetch selected external models for smoke
         env:
           SMOKE_CATALOG_ENGINES: ${{ needs.plan.outputs.smoke_catalog_engines }}
         run: |
           set -euo pipefail
           stage="build/plugin-catalog-build"
-          rm -rf "${stage}/smoke-assets/piper"
-          mkdir -p "${stage}/smoke-assets/piper"
+          rm -rf "${stage}/smoke-assets/piper" "${stage}/smoke-assets/piper-streaming"
+          mkdir -p "${stage}/smoke-assets/piper" "${stage}/smoke-assets/piper-streaming"
           if printf '%s\n' "${SMOKE_CATALOG_ENGINES}" | tr ',' '\n' | grep -qx piper; then
             python3 -B contrib/build/smoke/fetch_piper_models.py \
               --lock plugins/upstreams.lock.json \
               --entry piper-voice-packs \
               --out "${stage}/smoke-assets/piper" \
               --only ru_RU-irina-medium-1.1.0.tar.gz
+          fi
+          if printf '%s\n' "${SMOKE_CATALOG_ENGINES}" | tr ',' '\n' | grep -qx piper-streaming; then
+            python3 -B contrib/build/smoke/fetch_piper_models.py \
+              --lock plugins/upstreams.lock.json \
+              --entry piper-streaming-voice-packs \
+              --out "${stage}/smoke-assets/piper-streaming" \
+              --only piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz
           fi
 
       - name: Prepare slim smoke staging tree
@@ -1137,6 +1075,7 @@ jobs:
           test -d build/smoke-pack/plugin-catalog-build/smoke-catalog
           test -d build/smoke-pack/plugin-catalog-build/catalog
           test -d build/smoke-pack/plugin-catalog-build/smoke-assets/piper
+          test -d build/smoke-pack/plugin-catalog-build/smoke-assets/piper-streaming
 
       - name: Pack catalog contract, smoke assets and tools
         run: |
@@ -1512,6 +1451,7 @@ jobs:
           extra=()
           if [ "${SMOKE_ROLE}" = "positive" ]; then
             extra+=(--piper-models-dir /smoke/stage/smoke-assets/piper)
+            extra+=(--piper-streaming-models-dir /smoke/stage/smoke-assets/piper-streaming)
           fi
           engines="${SMOKE_ENGINES}"
           if [ "${SMOKE_ROLE}" = "negative" ]; then
@@ -1922,6 +1862,9 @@ jobs:
           PIPER_DATA_URL_BASE = (
               "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
           )
+          STREAMING_DATA_URL_BASE = (
+              "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/"
+          )
           manifest_engines = None
           plan_path = Path("build/catalog-contract/plan.json")
           if plan_path.is_file():
@@ -1941,7 +1884,7 @@ jobs:
               ("largo", "largo-voice-data-manifest.json", ("largo-voice-pack-release-v1",)),
               ("tremola", "tremola-voice-data-manifest.json", ("tremola-voice-pack-release-v1",)),
               ("piper", "piper-data-manifest.json", ("piper-model-release-v1",)),
-              ("piper-streaming", "piper-streaming-models-manifest.json", ("split-streaming-bundle-v1",)),
+              ("piper-streaming", "piper-streaming-data-manifest.json", ("piper-streaming-voice-pack-release-v1",)),
           ):
               if manifest_engines is not None and engine not in manifest_engines:
                   continue
@@ -2025,20 +1968,26 @@ jobs:
                   manifest_assets[archive] = (sha, size)
                   allowed_data.add(archive)
                   allowed_data.add(archive + ".sha256")
-                  if engine == "piper":
-                      expected_url = f"{PIPER_DATA_URL_BASE}{archive}"
+                  if engine in ("piper", "piper-streaming"):
+                      if engine == "piper":
+                          base = PIPER_DATA_URL_BASE
+                          recipe = "piper-model-release-v1"
+                      else:
+                          base = STREAMING_DATA_URL_BASE
+                          recipe = "piper-streaming-voice-pack-release-v1"
+                      expected_url = f"{base}{archive}"
                       asset_url = asset.get("url")
                       if asset_url is not None and asset_url != expected_url:
                           fail(
-                              f"piper data manifest asset {asset_id} url "
+                              f"{engine} data manifest asset {asset_id} url "
                               f"{asset_url!r} != {expected_url!r}"
                           )
                       if doc.get("source_revision") != "voicepacks-v1":
-                          fail("piper data manifest source_revision mismatch")
+                          fail(f"{engine} data manifest source_revision mismatch")
                       if asset.get("source_revision") != "voicepacks-v1":
-                          fail(f"piper data manifest asset {asset_id} source_revision mismatch")
-                      if asset.get("build_recipe") != "piper-model-release-v1":
-                          fail(f"piper data manifest asset {asset_id} build_recipe mismatch")
+                          fail(f"{engine} data manifest asset {asset_id} source_revision mismatch")
+                      if asset.get("build_recipe") != recipe:
+                          fail(f"{engine} data manifest asset {asset_id} build_recipe mismatch")
                       external_data[archive] = sha
                       sidecar_bytes = f"{sha}  {archive}\n".encode("ascii")
                       external_data[archive + ".sha256"] = hashlib.sha256(

@@ -185,14 +185,14 @@ jobs:
                   rm -rf "build/native-inputs/${ENGINE}-${ARCH}"
                   mkdir -p "build/native-inputs/${ENGINE}-${ARCH}"
                   case "${ENGINE}" in
-                    espeak-ng|piper-streaming)
+                    espeak-ng)
                       python3 -B scripts/resolve_plugin_inputs.py native \
                         --lock plugins/upstreams.lock.json \
                         --engine "${ENGINE}" \
                         --out "build/native-inputs/${ENGINE}-${ARCH}" \
                         --cache-dir build/pins/cache
                       ;;
-                    espeak|rhvoice|piper|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+                    espeak|rhvoice|piper|piper-streaming|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
                       python3 -B scripts/resolve_plugin_inputs.py engine \
                         --lock plugins/upstreams.lock.json \
                         --engine "${ENGINE}" \

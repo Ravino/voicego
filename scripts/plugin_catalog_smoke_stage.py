@@ -2,9 +2,9 @@
 """Prepare the slim, targeted smoke staging tree from a merged smoke catalog.
 
 The tree contains only the ephemeral signed smoke catalog, the data archives
-referenced by that catalog (and their sidecars), and the one piper model when
-the classic piper flow is selected.  CLI binaries and smoke tools are shipped
-in a separate catalog-tools artifact.
+referenced by that catalog (and their sidecars), and the one external model per
+selected piper / piper-streaming flow.  CLI binaries and smoke tools are
+shipped in a separate catalog-tools artifact.
 """
 from __future__ import annotations
 
@@ -55,25 +55,29 @@ def _link_or_copy(src: Path, dest: Path) -> None:
     os.chmod(dest, 0o644)
 
 
-def _piper_model_names(index: dict) -> set[str]:
-    """Return classic piper data-asset archive names referenced by the index."""
+EXTERNAL_MODEL_ENGINES = ("piper", "piper-streaming")
+
+
+def _external_model_names(index: dict) -> dict[str, str]:
+    """Return external-model archive names mapped to their engine."""
     plugins = index.get("plugins")
     if not isinstance(plugins, dict):
-        return set()
-    plugin = plugins.get("piper")
-    if not isinstance(plugin, dict):
-        return set()
-    names: set[str] = set()
-    for desc in plugin.get("assets") or []:
-        if not isinstance(desc, dict):
+        return {}
+    owners: dict[str, str] = {}
+    for engine in EXTERNAL_MODEL_ENGINES:
+        plugin = plugins.get(engine)
+        if not isinstance(plugin, dict):
             continue
-        for art in desc.get("artifacts") or []:
-            if not isinstance(art, dict):
+        for desc in plugin.get("assets") or []:
+            if not isinstance(desc, dict):
                 continue
-            url = art.get("url")
-            if isinstance(url, str) and "/" in url:
-                names.add(url.rsplit("/", 1)[-1])
-    return names
+            for art in desc.get("artifacts") or []:
+                if not isinstance(art, dict):
+                    continue
+                url = art.get("url")
+                if isinstance(url, str) and "/" in url:
+                    owners[url.rsplit("/", 1)[-1]] = engine
+    return owners
 
 
 def _catalog_urls(index: dict) -> list[str]:
@@ -127,7 +131,8 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
             raise StageError(f"stale non-directory staging output: {out}")
         shutil.rmtree(out)
     (out / "catalog").mkdir(parents=True, exist_ok=True)
-    (out / "smoke-assets" / "piper").mkdir(parents=True, exist_ok=True)
+    for engine in EXTERNAL_MODEL_ENGINES:
+        (out / "smoke-assets" / engine).mkdir(parents=True, exist_ok=True)
 
     # Copy the signed smoke catalog (small index + selected engine archives).
     dest_catalog = out / "smoke-catalog"
@@ -137,16 +142,19 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
         child.chmod(0o644)
 
     copied_data = 0
-    copied_models = 0
-    piper_model_names = _piper_model_names(index)
+    copied_models: dict[str, int] = {engine: 0 for engine in EXTERNAL_MODEL_ENGINES}
+    external_names = _external_model_names(index)
     for url in _catalog_urls(index):
         name = url.rsplit("/", 1)[-1]
         if not name or "/" in name:
             raise StageError(f"invalid smoke catalog URL: {url}")
-        if name.startswith("vits-piper-") or name in piper_model_names:
+        owner = external_names.get(name)
+        if owner is None and name.startswith("vits-piper-"):
+            owner = "piper"
+        if owner is not None:
             source = None
             for candidate in (
-                stage / "smoke-assets" / "piper" / name,
+                stage / "smoke-assets" / owner / name,
                 stage / "catalog" / name,
                 smoke_catalog / name,
             ):
@@ -154,10 +162,10 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
                     source = candidate
                     break
             if source is None:
-                raise StageError(f"missing piper model archive for smoke: {name}")
-            _check_regular(source, f"piper model {name}")
-            _link_or_copy(source, out / "smoke-assets" / "piper" / name)
-            copied_models += 1
+                raise StageError(f"missing {owner} model archive for smoke: {name}")
+            _check_regular(source, f"{owner} model {name}")
+            _link_or_copy(source, out / "smoke-assets" / owner / name)
+            copied_models[owner] += 1
             continue
         if ENGINE_ASSET_RE.fullmatch(name):
             # Engine archives are copied inside smoke-catalog by the rewriter.
@@ -188,7 +196,8 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
 
     return {
         "data_archives": copied_data,
-        "piper_models": copied_models,
+        "piper_models": copied_models["piper"],
+        "piper_streaming_models": copied_models["piper-streaming"],
         "catalog_entries": len(list(dest_catalog.iterdir())),
     }
 

@@ -170,10 +170,14 @@ PIPER_FLAGS      ?=
 # piper-streaming local test inputs (optional out-of-core targets, NOT in gate).
 # Missing inputs make the scripts print a clear SKIP; set
 # PIPER_STREAMING_REAL_STRICT=1 to turn a skip into exit 3.
-PIPER_STREAMING_BUNDLE             ?= $(CURDIR)/build/piper-streaming-bundle
+PIPER_STREAMING_ENGINE_DIR         ?= $(CURDIR)/build/native-inputs/piper-streaming-amd64
+PIPER_STREAMING_INPUTS             ?= $(PIPER_STREAMING_ENGINE_DIR)
+PIPER_STREAMING_OUT                ?= $(CURDIR)/build/piper-streaming-bundle
+PIPER_STREAMING_FLAGS              ?=
+PIPER_STREAMING_VERSION            ?=
+PIPER_STREAMING_SMOKE_DATA         ?=
+PIPER_STREAMING_BUNDLE             ?= $(PIPER_STREAMING_OUT)
 PIPER_STREAMING_TEST_TMP           ?= $(TEST_TMP_ROOT)/piper-streaming-test
-PIPER_STREAMING_ORT_LIB_DIR        ?=
-PIPER_STREAMING_ESPEAK_STAGE       ?=
 PIPER_STREAMING_REAL_BUNDLE        ?=
 PIPER_STREAMING_REAL_MODEL_ARCHIVE ?=
 PIPER_STREAMING_REAL_STRICT        ?= 0
@@ -190,9 +194,11 @@ PIPER_STREAMING_REAL_STRICT        ?= 0
 #   PIPER_INPUTS    normalized external piper engine release directory
 #                   (include/piper_tts.h + libpiper_tts.a + lib/ runtime libs)
 #   NEWFON_INPUTS   Newfon/Rulex checkout (defaults to NEWFON_SRC if set)
+#   PIPER_STREAMING_INPUTS normalized external piper-streaming engine input
 # Optional *_SMOKE_DATA directories enable the unpacked-bundle handshake
 # smoke inside the container (espeak: parent of espeak-data; rhvoice: data
-# root; piper: models root). NATIVE_BUNDLE_FORCE=1 replaces existing outputs.
+# root; piper/piper-streaming: models root). NATIVE_BUNDLE_FORCE=1 replaces
+# existing outputs.
 NATIVE_BUNDLE_MODE       ?= container
 NATIVE_BUNDLE_RUNNER     ?= $(CURDIR)/scripts/build_native_bundles_container.sh
 NATIVE_BUNDLE_ARCH       ?= amd64
@@ -315,7 +321,7 @@ endif
         espeak-bundle espeak-plugin-bundle espeak-install-test \
         rhvoice-bundle rhvoice-install-test \
         piper-bundle piper-install-test plugin-coexistence-test \
-        piper-streaming-contract-test piper-streaming-real-test
+        piper-streaming-bundle piper-streaming-contract-test piper-streaming-real-test
 
 # Shared validation for the native bundle targets (container and local modes).
 define require_native_mode
@@ -367,7 +373,7 @@ real-prereqs:
 ## real-prereq-tests: opt-in host-prerequisite compile/run checks for the
 ## optional out-of-core classic espeak, rhvoice and piper backends
 ## (ESPEAK_ENGINE_DIR / RHVOICE_ENGINE_DIR / PIPER_ENGINE_DIR normalized
-## engine inputs; cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go,
+## engine inputs; cmd/voicego-engine-{espeak,rhvoice,piper,piper-streaming}/native_prereq_test.go,
 ## gated behind the voicego_real_prereq build tag; the core espeak-ng backend
 ## is covered by ctest and the real-backend stage). Never part of default
 ## `make test`/`make race` or `make gate`; each test skips clearly when
@@ -375,7 +381,8 @@ real-prereqs:
 ## model is absent.
 real-prereq-tests:
 	$(HERMETIC_RUN) $(GO) test -count=1 -v -tags voicego_real_prereq -run '^TestRealPrereq_' \
-		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper
+		./cmd/voicego-engine-espeak ./cmd/voicego-engine-rhvoice ./cmd/voicego-engine-piper \
+		./cmd/voicego-engine-piper-streaming
 
 ## ctest: run the C callback/ringbuffer tests in the core engine
 ## cmd/voicego-engine-espeak-ng (`espeak_ng_real,voicego_ctest`) and the
@@ -1075,6 +1082,35 @@ piper-bundle:
 		python3 "$$builder" --out "$(PIPER_OUT)" $(PIPER_FLAGS); \
 	fi
 
+## piper-streaming-bundle: optional out-of-core piper-streaming plugin bundle
+## (NOT in gate). Builds against the normalized external piper-streaming engine
+## input (PIPER_STREAMING_INPUTS: include/piper_streaming_tts.h +
+## libpiper_streaming_tts.a + declared lib/ runtime libraries) inside the
+## digest-pinned Debian 11 image by default, or on the host with
+## NATIVE_BUNDLE_MODE=local.
+piper-streaming-bundle:
+	$(call require_native_mode)
+	$(call require_container_input,$(PIPER_STREAMING_INPUTS),PIPER_STREAMING_INPUTS)
+	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
+		bash "$(NATIVE_BUNDLE_RUNNER)" \
+			--engine piper-streaming \
+			--arch "$(NATIVE_BUNDLE_ARCH)" \
+			--distro "$(NATIVE_BUNDLE_DISTRO)" \
+			--inputs "$(PIPER_STREAMING_INPUTS)" \
+			--out "$(PIPER_STREAMING_OUT)" \
+			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
+			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
+			--jobs "$(NATIVE_BUNDLE_JOBS)" \
+			$(if $(PIPER_STREAMING_SMOKE_DATA),--smoke-data "$(PIPER_STREAMING_SMOKE_DATA)") \
+			$(if $(PIPER_STREAMING_VERSION),--version "$(PIPER_STREAMING_VERSION)") \
+			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
+			$(if $(filter 1 true yes,$(NATIVE_BUNDLE_FORCE)),--force); \
+	else \
+		python3 "$(CURDIR)/cmd/voicego-engine-piper-streaming/build_bundle.py" \
+			--engine-dir "$(PIPER_STREAMING_INPUTS)" \
+			--out "$(PIPER_STREAMING_OUT)" $(PIPER_STREAMING_FLAGS); \
+	fi
+
 ## piper-install-test: optional piper per-user installer tests (scratch
 ## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
 ## Prefers install_contract_test.sh when present, otherwise exercises
@@ -1117,19 +1153,16 @@ piper-streaming-contract-test:
 	bash "$(CURDIR)/scripts/test_piper_streaming_contract.sh"
 
 ## piper-streaming-real-test: optional install-contract check + real-tag
-## piper-streaming tests (decode-length scaling, windowed equivalence, cancel,
-## `..` state leak, native versions/backport). NOT in gate. Needs local ORT
-## 1.24.4 libonnxruntime.so, patched eSpeak NG stage and a qualified voice
-## bundle/archive (override with PIPER_STREAMING_* variables; scripts and
-## build artifacts in the catalog container provide the same inputs). Missing
+## piper-streaming tests (catalogue, synth, params, cancel). NOT in gate. Needs
+## the normalized external piper-streaming engine input and a qualified split
+## voice archive/bundle (override with PIPER_STREAMING_* variables). Missing
 ## inputs print a clear SKIP (exit 0; PIPER_STREAMING_REAL_STRICT=1 exits 3).
 ## Scratch stays under build/; no network and no live daemon/audio access.
 piper-streaming-real-test:
+	PIPER_STREAMING_ENGINE_DIR="$(PIPER_STREAMING_ENGINE_DIR)" \
 	PIPER_STREAMING_BUNDLE="$(PIPER_STREAMING_BUNDLE)" \
 	PIPER_STREAMING_TEST_TMP="$(PIPER_STREAMING_TEST_TMP)" \
 	PIPER_STREAMING_REAL_STRICT="$(PIPER_STREAMING_REAL_STRICT)" \
-	PIPER_STREAMING_ORT_LIB_DIR="$(PIPER_STREAMING_ORT_LIB_DIR)" \
-	PIPER_STREAMING_ESPEAK_STAGE="$(PIPER_STREAMING_ESPEAK_STAGE)" \
 	PIPER_STREAMING_REAL_BUNDLE="$(PIPER_STREAMING_REAL_BUNDLE)" \
 	PIPER_STREAMING_REAL_MODEL_ARCHIVE="$(PIPER_STREAMING_REAL_MODEL_ARCHIVE)" \
 	bash "$(CURDIR)/scripts/test_piper_streaming_real.sh"

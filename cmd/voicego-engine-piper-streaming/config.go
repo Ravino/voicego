@@ -12,8 +12,8 @@ import (
 // Config is the piper-streaming plugin's OWN config schema (schema 1). It is
 // read from the path in VOICEGO_PLUGIN_CONFIG as TOML. The schema deliberately
 // exposes only the documented knobs from ADR-0020; everything else (LRU cap,
-// streaming schedule, hybrid threshold 1.0 s guard-railed to [0.8, 1.5] s in
-// scheduler.go) is an internal constant.
+// streaming schedule and hybrid threshold guard rails) is owned by the
+// external piper-streaming C ABI wrapper.
 type Config struct {
 	// ModelsPath is the directory scanned for split streaming voice bundles at
 	// init. Each bundle is a subdirectory (or the root itself) containing
@@ -30,8 +30,8 @@ type Config struct {
 	// voice and language.
 	DefaultLanguage string `toml:"default_language"`
 
-	// NumThreads is the ONNX Runtime intra-op thread count. <=0 selects the
-	// documented default (4).
+	// NumThreads is the wrapper's inference thread count (ONNX Runtime
+	// intra-op). <=0 selects the documented default (4).
 	NumThreads int `toml:"num_threads"`
 
 	// PreloadVoices explicitly warms the listed voices at init. Omitted means
@@ -41,8 +41,9 @@ type Config struct {
 	PreloadVoices []string `toml:"preload_voices"`
 
 	// Load is "eager" (default) or "lazy". Eager warms the configured default
-	// voice (or the first catalogue voice) at init; lazy opens no ONNX sessions
-	// before the first SPEAK. Preload failures are non-fatal in both modes.
+	// voice (or the first catalogue voice) at init; lazy opens no model
+	// sessions before the first SPEAK. Preload failures are non-fatal in both
+	// modes.
 	Load string `toml:"load"`
 }
 

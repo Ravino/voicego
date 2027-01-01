@@ -41,6 +41,12 @@ DEFAULT_MODELS_PREFIX = (
 PIPER_RELEASE_PREFIX = (
     "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/"
 )
+# Streaming voice packs are hosted by the external piper-streaming repository's
+# immutable voicepacks-v1 release (ADR-0024 Phase 4, Option B).
+STREAMING_RELEASE_PREFIX = (
+    "https://github.com/Ravino/voicego-engine-piper-streaming/"
+    "releases/download/voicepacks-v1/"
+)
 ENGINE_ASSET_RE = re.compile(
     r"^(rhvoice|piper-streaming|piper|newfon|espeak-ng|espeak|granit|lumen|vesper|zarya|kadet|largo|tremola)-[A-Za-z0-9][A-Za-z0-9._+-]*-linux-(amd64|arm64)\.tar\.gz(?:\.sha256)?$"
 )
@@ -112,6 +118,7 @@ def _model_prefixes(
     ordered: list[str] = []
     for prefix in ((models_prefix,) if models_prefix else ()) + tuple(extra_prefixes) + (
         PIPER_RELEASE_PREFIX,
+        STREAMING_RELEASE_PREFIX,
     ):
         if prefix and prefix not in ordered:
             ordered.append(prefix)
@@ -166,7 +173,7 @@ def _rewrite_walk(
                     if value.startswith(models_prefix):
                         rest = value[len(models_prefix) :]
                         if not rest or "/" in rest:
-                            fail(f"unexpected piper model URL: {value}")
+                            fail(f"unexpected external model URL: {value}")
                         obj[key] = url_base.rstrip("/") + "/" + rest
                         changed += 1
                         matched_model = True
@@ -289,8 +296,9 @@ def prune_missing_data_assets(
     The slim smoke stage intentionally carries only a representative subset of
     large voice packs (for example one Lumen pack); production catalog
     verification runs against the full staged tree before this rewrite.
-    External-model assets (classic piper voicepacks on the engine release) are
-    fetched separately into smoke-assets/piper and never staged under catalog/.
+    External-model assets (piper and piper-streaming voicepacks on their engine
+    releases) are fetched separately into smoke-assets/<engine> and never
+    staged under catalog/.
     """
     pruned = 0
     external = external_names or set()

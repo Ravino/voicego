@@ -3,65 +3,42 @@ package main
 import (
 	"context"
 	"log/slog"
+
+	enginev1 "voicego/pkg/api/engine/v1"
+	enginesdk "voicego/pkg/sdk/engine"
 )
 
-// backend is the narrow native seam between the engine's serializer/LRU and
-// the ONNX Runtime + eSpeak NG implementation.
-//
-// The real backend (backend_real.go, build tag piper_streaming_real) drives
-// the bundled libonnxruntime.so and libespeak-ng.so.1 through cgo. The default
-// backend (backend_stub.go) is a pure-Go deterministic fake so the binary,
-// unit tests and enginetest.CheckBinary run on hosts without native libs.
-//
-// THREADING — generate runs synchronously on the engine's LockOSThread
-// serializer goroutine. It calls emit with each decoded window (normalised
-// float32 samples) before decoding the next window; the engine's emit closure
-// slices, checks cancellation, applies gain and writes S16LE PCM synchronously
-// to the sink. Backpressure therefore naturally throttles decode.
+// backend is the narrow seam between the engine lifecycle and the synthesis
+// implementation. The real backend (native.go, build tag piper_streaming_real)
+// links the external C ABI v1 static library libpiper_streaming_tts.a and lets
+// the wrapper own model discovery, the catalogue, LRU/preload, sanitizer,
+// wire-parameter mapping, cold-load grace and cancellation. The default backend
+// (backend_stub.go) is a pure-Go deterministic fake so the binary, unit tests
+// and enginetest.CheckBinary run on hosts without native libraries.
 type backend interface {
-	// open creates sessions/data state for one validated split bundle.
-	open(spec openSpec) (handle, error)
+	// init opens the underlying engine and builds the catalogue. It must be
+	// called once before any other method.
+	init() error
 
-	// version returns the wrapped native library versions for EngineInfo.
+	// version returns the wrapped library version string for EngineInfo.
 	version() string
+
+	// modelsDir returns the resolved models_path actually scanned.
+	modelsDir() string
+
+	// catalog returns the immutable voice/language catalogue built by init.
+	catalog() *catalog
+
+	// synthesize runs one utterance, writing S16LE mono PCM to sink. The
+	// wrapper maps wire parameters, resolves the voice, applies cold-load
+	// grace/supersession and cancellation.
+	synthesize(ctx context.Context, req *enginev1.SynthRequest, sink enginesdk.Sink, tr *traceCtx) error
+
+	// shutdown releases the native engine / stub state. Idempotent.
+	shutdown(ctx context.Context) error
 }
 
-// openSpec is the per-voice payload passed to backend.open.
-type openSpec struct {
-	VoiceName   string
-	EncoderPath string
-	DecoderPath string
-	TokensPath  string
-	SidecarPath string
-	SplitPath   string
-	DataDir     string
-	NumThreads  int
-	Sidecar     *modelSidecar
-	Split       *splitManifest
-}
-
-// handle is one loaded split model. A handle is driven by one goroutine at a
-// time (the engine serializer) and closed when evicted from the LRU.
-type handle interface {
-	// sampleRate is the PCM rate from the model sidecar. The engine stamps
-	// this on every WritePCM call.
-	sampleRate() uint32
-
-	// voiceName returns the bundle name this handle was opened for.
-	voiceName() string
-
-	// generate phonemizes text and runs the hybrid whole/windowed decoder.
-	// Each call to emit receives normalised float32 samples in [-1, 1], valid
-	// only for the duration of the call. emit returns false to abort; generate
-	// must then stop promptly and return an error (or ctx.Err()); it must not
-	// emit again. speed is the mapped wire speed (0.5..2.0) and scales the VITS
-	// length_scale as base/speed. Cancellation is checked before the encoder,
-	// between decoder windows and before each emitted slice by the engine.
-	generate(ctx context.Context, text string, speed float32, emit func(samples []float32) bool) error
-
-	// close frees sessions and native state. Idempotent.
-	close()
-}
-
-// defaultBackendCtor is registered by backend_stub.go or backend_real.go.
-var defaultBackendCtor func(logger *slog.Logger) backend
+// defaultBackendCtor is registered by backend_stub.go (default build) or
+// native.go (piper_streaming_real build). Tests may replace it to inject a
+// fake backend.
+var defaultBackendCtor func(cfg *parsedConfig, logger *slog.Logger) backend

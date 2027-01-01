@@ -722,6 +722,54 @@
       "watched": "releases"
     },
     {
+      "artifact_source": "upstream",
+      "asset_watch": "all",
+      "build_recipe_id": "piper-streaming-engine-release-v1",
+      "commit": "8adf86c5dd7f75d0a996bac4d2c03aa025953a11",
+      "engine": {
+        "c_abi": {
+          "major": 1,
+          "minor": 0
+        },
+        "header_sha256": "501a4dcc5d0920a343f11f559ba2db49d05baf5a3157df4be827c96fc122daca",
+        "min_glibc": "2.31",
+        "name": "piper-streaming",
+        "supported_arches": [
+          "amd64",
+          "arm64"
+        ],
+        "version": "0.1.0"
+      },
+      "expected_artifacts": [
+        {
+          "arch": "amd64",
+          "archive": "piper-streaming-tts-0.1.0-linux-amd64.tar.gz",
+          "id": "piper-streaming-engine-amd64",
+          "sha256": "0ad67698ddfb360ac4b4a2da59c4a7c4e4ed706f9c9bc1ef8cadd3a0be9de2cc",
+          "size": 27165987,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/v0.1.0/piper-streaming-tts-0.1.0-linux-amd64.tar.gz"
+        },
+        {
+          "arch": "arm64",
+          "archive": "piper-streaming-tts-0.1.0-linux-arm64.tar.gz",
+          "id": "piper-streaming-engine-arm64",
+          "sha256": "537fc08d0ca2f4a9de3b2aee21a8f319baa658cf2fbb4f7b58714b084431d48f",
+          "size": 29848810,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/v0.1.0/piper-streaming-tts-0.1.0-linux-arm64.tar.gz"
+        }
+      ],
+      "id": "piper-streaming-engine",
+      "kind": "engine",
+      "license": "GPL-3.0-or-later AND MIT (clean-room piper-streaming wrapper; embedded eSpeak NG and ONNX Runtime notices in engine release licenses)",
+      "notes": "Pinned Piper Streaming external engine release v0.1.0 consumed by cmd/voicego-engine-piper-streaming 1.1.0; artifacts are upstream GitHub release tarballs (amd64/arm64). The resolver stages only include/piper_streaming_tts.h, libpiper_streaming_tts.a, the declared runtime libraries under lib/ (libonnxruntime.so, libespeak-ng.so.1, libstdc++.so.6, libgcc_s.so.1), licenses and top-level LICENSE; libpiper_streaming_tts.so, the CLI executable, docs, configs and upstream sources are never extracted or linked. Split streaming VITS models are delivered separately as the piper-streaming-voice-packs data asset.",
+      "ref": "v0.1.0",
+      "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "repo": "Ravino/voicego-engine-piper-streaming",
+      "source_url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/v0.1.0",
+      "track_latest": true,
+      "watched": "releases"
+    },
+    {
       "artifact_source": "built",
       "build_recipe_id": "split-streaming-bundle-v1",
       "expected_artifacts": [
@@ -798,6 +846,58 @@
       "repo": "Ravino/voicego",
       "source_url": "https://github.com/Ravino/voicego/commit/d79a511d0639f14db1be335f91120f1d7111b5df",
       "track_latest": false,
+      "watched": "releases"
+    },
+    {
+      "artifact_source": "upstream",
+      "asset_watch": "pinned-only",
+      "build_recipe_id": "piper-streaming-voice-pack-release-v1",
+      "expected_artifacts": [
+        {
+          "archive": "piper-streaming-de_DE-thorsten-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-de_DE-thorsten-medium",
+          "sha256": "ce6257bf37ce1916ddaa599ded44761f5fdd23c61f490eb7bc042fe85c271711",
+          "size": 67370073,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-de_DE-thorsten-medium-1.0.0.tar.gz"
+        },
+        {
+          "archive": "piper-streaming-en_US-amy-low-1.0.0.tar.gz",
+          "id": "piper-streaming-en_US-amy-low",
+          "sha256": "2d3f539c8c79d468cbc2e62cb4d87adad760e2e69460dc9fca6e9c1cc789e314",
+          "size": 67250377,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
+        },
+        {
+          "archive": "piper-streaming-en_US-lessac-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-en_US-lessac-medium",
+          "sha256": "cc0e420afa28c7c315d71dca48d2fa33ede6fd27f4211dcc971a0a7cd59e53ec",
+          "size": 67357314,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-en_US-lessac-medium-1.0.0.tar.gz"
+        },
+        {
+          "archive": "piper-streaming-ru_RU-dmitri-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-ru_RU-dmitri-medium",
+          "sha256": "ac6bb7472d2d73ecb478d68de4e5c1bf42302ed677e00e96a9c8ab60cb4f5b39",
+          "size": 67345058,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-ru_RU-dmitri-medium-1.0.0.tar.gz"
+        },
+        {
+          "archive": "piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz",
+          "id": "piper-streaming-ru_RU-irina-medium",
+          "sha256": "63c177ebd47aeb1a9c89d4e07e10f0423588da9a3a0d796a5197068854323e47",
+          "size": 67329355,
+          "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz"
+        }
+      ],
+      "id": "piper-streaming-voice-packs",
+      "kind": "data",
+      "license": "Per-model upstream MODEL_CARD metadata (rhasspy piper-voices; license_class unknown; metadata only, no gate)",
+      "notes": "Pinned split streaming VITS models (encoder/decoder split bundles) published by Ravino/voicego-engine-piper-streaming as immutable voicepacks-vN snapshot releases; consumed as schema-2 piper_streaming_model data assets with unchanged IDs, install paths and licenses.",
+      "ref": "voicepacks-v1",
+      "release_tag_pattern": "^voicepacks-v[0-9]+$",
+      "repo": "Ravino/voicego-engine-piper-streaming",
+      "source_url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1",
+      "track_latest": true,
       "watched": "releases"
     },
     {

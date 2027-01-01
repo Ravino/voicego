@@ -118,8 +118,8 @@ other output still fails the check. Wired into `make systemd-units` and
 must also acquire NO hard `libpipewire` DT_NEEDED. The core `espeak-ng` plugin
 links `libespeak-ng` and never classic `libespeak.so*`; the optional classic
 `espeak` plugin links `libespeak.so*` and never `libespeak-ng`, while optional
-out-of-core classic espeak, RHVoice and piper plugins are not part of this
-core check; their own bundle builders and tests cover them. The pure-Go
+out-of-core classic espeak, RHVoice, piper and piper-streaming plugins are not
+part of this core check; their own bundle builders and tests cover them. The pure-Go
 `voicego` control/plugin CLI is checked for no TTS/audio/pipewire libraries
 both in build mode (`voicego-ldd`) and release-stage mode (`usr/bin/voicego`);
 in release-stage mode a staged `usr/bin/voicego-plugin` is also checked for no
@@ -152,9 +152,9 @@ when all prerequisite packages are present it also runs the whole-tree
 `REAL_TAGS` build. Missing prerequisites on Debian 13: `pkg-config`,
 `libespeak-ng-dev`, `libasound2-dev`, `libjack-jackd2-dev`,
 `libsamplerate0-dev`, `libpipewire-0.3-dev` (headers only; dlopened at
-runtime). Optional out-of-core classic espeak, RHVoice and piper prerequisites
-are probed by `check_native_prereqs.sh` for their own bundle builds, not by
-`make verify-ldd`.
+runtime). Optional out-of-core classic espeak, RHVoice, piper and piper-streaming
+prerequisites are probed by `check_native_prereqs.sh` for their own bundle
+builds, not by `make verify-ldd`.
 
 ## `check_native_prereqs.sh`
 
@@ -165,24 +165,24 @@ without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for the
 `libpipewire-0.3.so.0` is dlopened at runtime, so no `-lpipewire` link library
 is required at build); the combined `voicegod` target (`sinks` + `pipewire`);
 header + link probe for core `espeak-ng` (`espeak-ng/speak_lib.h`,
-`-lespeak-ng`); optional out-of-core classic `espeak`, `rhvoice` and `piper` check the
-normalized external engine inputs (`ESPEAK_ENGINE_DIR`,
-`RHVOICE_ENGINE_DIR`, `PIPER_ENGINE_DIR`: `include/<engine>_tts.h`,
-`lib<engine>_tts.a` and, for piper, the five declared runtime libraries under
-`lib/`).
+`-lespeak-ng`); optional out-of-core classic `espeak`, `rhvoice`, `piper` and
+`piper-streaming` check the normalized external engine inputs
+(`ESPEAK_ENGINE_DIR`, `RHVOICE_ENGINE_DIR`, `PIPER_ENGINE_DIR`,
+`PIPER_STREAMING_ENGINE_DIR`: `include/<engine>_tts.h`, `lib<engine>_tts.a`
+and, for piper/piper-streaming, their declared runtime libraries under `lib/`).
 
 ```bash
 scripts/check_native_prereqs.sh              # core release targets only
 scripts/check_native_prereqs.sh pipewire     # one target
 scripts/check_native_prereqs.sh espeak-ng    # one target
 scripts/check_native_prereqs.sh voicegod espeak-ng  # full core release set
-scripts/check_native_prereqs.sh espeak rhvoice piper  # optional out-of-core probes
+scripts/check_native_prereqs.sh espeak rhvoice piper piper-streaming  # optional out-of-core probes
 make real-prereqs                            # same via Make (core targets)
 ```
 
 The default set is the core release targets (`sinks`, `pipewire`,
 `espeak-ng`) and matches `make real-prereqs`; the optional out-of-core classic
-espeak, RHVoice and piper probes run only when named explicitly, so a host
+espeak, RHVoice, piper and piper-streaming probes run only when named explicitly, so a host
 without those optional prerequisites does not exit `3` for a core-only check. Exit `0` all
 requested prerequisites present, `3` one or more missing (prerequisite-limited
 host, not a build/linkage failure), `2` usage/tool error. Respects `GO`, `CC`
@@ -250,11 +250,12 @@ linkage via `build_verify_ldd.sh`.
 ### Native prerequisite tests (`make real-prereq-tests`)
 
 The host-dependent `TestRealPrereq_*` checks in
-`cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go` are gated
+`cmd/voicego-engine-{espeak,rhvoice,piper,piper-streaming}/native_prereq_test.go` are gated
 behind the explicit `voicego_real_prereq` build tag. They cover the optional
-out-of-core classic espeak, RHVoice and piper normalized engine inputs
-(`ESPEAK_ENGINE_DIR` / `RHVOICE_ENGINE_DIR` / `PIPER_ENGINE_DIR`; piper also
-checks its five declared runtime libraries); the tests skip when their inputs,
+out-of-core classic espeak, RHVoice, piper and piper-streaming normalized
+engine inputs (`ESPEAK_ENGINE_DIR` / `RHVOICE_ENGINE_DIR` / `PIPER_ENGINE_DIR` /
+`PIPER_STREAMING_ENGINE_DIR`; piper and piper-streaming also check their
+declared runtime libraries); the tests skip when their inputs,
 compiler or voice data are absent. Default `make test` and `make race` never compile them, so the
 stub-only lane stays portable on `CGO_ENABLED=0` or compiler-less hosts. Run
 them explicitly:
@@ -829,20 +830,25 @@ These scripts are for core release packaging (not the `/live-test` test
 daemon); they never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`,
 the running systemd user unit or the audio stack). All temporary output lives
 under `build/`. Core releases ship only espeak-ng. Classic espeak 1.1.0,
-RHVoice 1.1.0 and piper 1.2.0 are optional out-of-core plugins built from
-pinned external static C ABI wrappers (`resolve_plugin_inputs.py engine
---engine espeak|rhvoice|piper` + `cmd/voicego-engine-<engine>/build_bundle.py`/
-`build_native.sh`, or `build_native_bundles_container.sh --engine <engine>`,
-Make targets `espeak-bundle`/`rhvoice-bundle`/`piper-bundle`); their release
-path is the signed schema-2 catalog bundles and separate data assets verified
-by `build_espeak_voice_assets.py`/`build_rhvoice_voice_assets.py`/
-`build_piper_voice_assets.py` (piper model archives stay hosted on the engine
-repository `voicepacks-v1` release, Option B). The pre-1.1.0/pre-1.2.0 helpers
+RHVoice 1.1.0, piper 1.2.0 and piper-streaming 1.1.0 are optional out-of-core
+plugins built from pinned external static C ABI wrappers
+(`resolve_plugin_inputs.py engine --engine espeak|rhvoice|piper|piper-streaming`
++ `cmd/voicego-engine-<engine>/build_bundle.py`/`build_native.sh`, or
+`build_native_bundles_container.sh --engine <engine>`, Make targets
+`espeak-bundle`/`rhvoice-bundle`/`piper-bundle`/`piper-streaming-bundle`);
+their release path is the signed schema-2 catalog bundles and separate data
+assets verified by `build_espeak_voice_assets.py`/
+`build_rhvoice_voice_assets.py`/`build_piper_voice_assets.py`/
+`build_piper_streaming_voice_assets.py` (piper and piper-streaming model
+archives stay hosted on the engine repositories' `voicepacks-v1` releases,
+Option B). The pre-1.1.0/pre-1.2.0/pre-1.1.0 helpers
 (`build_bundle_legacy.py`, `install-linux.sh`,
 `scripts/build_espeak_plugin_bundle.py`, `scripts/build_rhvoice_native.sh`,
-`scripts/build_rhvoice_data_assets.py`, Make targets `espeak-plugin-bundle`,
-`espeak-install-test`, `rhvoice-install-test`, `piper-install-test`) remain
-frozen for older bundled-library versions.
+`scripts/build_rhvoice_data_assets.py`, `scripts/build_piper_streaming_native.sh`,
+`scripts/piper_streaming_models.py`, `contrib/build/smoke/build_piper_streaming_assets.sh`,
+Make targets `espeak-plugin-bundle`, `espeak-install-test`,
+`rhvoice-install-test`, `piper-install-test`) remain frozen for older
+bundled-library versions.
 
 ### `install_release.sh`
 
@@ -1254,7 +1260,7 @@ supplied.
   `voicego-plugin check` when qemu-user is available.
 
 
-## External engine releases (piper, espeak, rhvoice, granit, lumen, vesper, zarya, kadet, largo, tremola, newfon)
+## External engine releases (piper, piper-streaming, espeak, rhvoice, granit, lumen, vesper, zarya, kadet, largo, tremola, newfon)
 
 - **`pin_engine_release.py`** — maintainer-only pinning tool for a
   `kind: "engine"` lock entry. Reads a GitHub release (online) or a directory
@@ -1272,7 +1278,7 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine piper|espeak|rhvoice|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine piper|piper-streaming|espeak|rhvoice|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, dictionaries,
   top-level licenses, declared `runtime_libs` under `lib/` and (for Newfon)
@@ -1302,6 +1308,18 @@ supplied.
   repository release (Option B); archives are not copied into the output
   directory. The legacy `piper-models` tts-models recipe remains frozen for
   pre-1.2.0 versions.
+- **`build_piper_streaming_voice_assets.py build-catalog`** — thin stdlib
+  verifier for the pinned external piper-streaming `voicepacks-vN` release
+  (five split streaming model archives `piper-streaming-<voice>-1.0.0.tar.gz`):
+  validates the immutable legacy archive layout against the lock digests/sizes,
+  rebuilds the exact deterministic tar.gz byte-for-byte, and writes
+  `piper-streaming-data-manifest.json` (recipe
+  `piper-streaming-voice-pack-release-v1`) with archive URLs on the engine
+  repository `voicepacks-v1` release (Option B); no local archives are staged.
+  The legacy `piper-streaming-models`/`split-streaming-bundle-v1` pipeline
+  (`scripts/piper_streaming_models.py`,
+  `contrib/build/smoke/build_piper_streaming_assets.sh`) remains frozen for
+  pre-1.1.0 versions.
 - **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py` / `build_tremola_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
   VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`),
@@ -1320,9 +1338,9 @@ supplied.
   `voicepacks-manifest.json` still describes an older asset version, it uses a
   versioned `voicepacks-manifest-<version>.json` or the per-asset
   `<asset_id>-<version>.manifest.json` sidecars without modifying the release.
-- **`build_native_bundles_container.sh --engine granit|lumen|vesper|zarya|kadet|largo|tremola|newfon`** — links the
+- **`build_native_bundles_container.sh --engine piper-streaming|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon`** — links the
   normalized staticlib into the Go plugin with `-tags <engine>_real` inside the
-  Debian 11 builder container, stages the bundled dictionaries/configs/docs and licenses,
+  Debian 11 builder container, stages the bundled runtime libraries/dictionaries/configs/docs and licenses,
   emits a schema-2 `plugin.json`, ELF audit/host-requirements sidecars, smoke
   log and deterministic archive. Local equivalents:
   `cmd/voicego-engine-<engine>/build_native.sh` and `make <engine>-*`.

@@ -422,23 +422,27 @@ For the complete operator and publisher reference see
   (`scripts/build_plugin_catalog.py`) emits schema-2 manifests for `piper`,
   `rhvoice`, classic `espeak`, `espeak-ng` and `newfon` 0.6.0 (with catalog
   data assets supplied by `--data-manifest`; classic `espeak` 1.1.0,
-  RHVoice 1.1.0 and piper 1.2.0 use the external
+  RHVoice 1.1.0, piper 1.2.0 and piper-streaming 1.1.0 use the external
   `espeak-voice-pack-release-v1` / `rhvoice-voice-pack-release-v1` /
-  `piper-model-release-v1` manifests produced by
-  `scripts/build_espeak_voice_assets.py` /
+  `piper-model-release-v1` / `piper-streaming-voice-pack-release-v1` manifests
+  produced by `scripts/build_espeak_voice_assets.py` /
   `scripts/build_rhvoice_voice_assets.py` /
-  `scripts/build_piper_voice_assets.py`, alongside the legacy
-  `espeak-classic-data-build-v1` / `rhvoice-data-build-v1` dual-accept; the
-  piper manifest points data URLs at the engine repository `voicepacks-v1`
-  release and stages no local archives); the external
+  `scripts/build_piper_voice_assets.py` /
+  `scripts/build_piper_streaming_voice_assets.py`, alongside the legacy
+  `espeak-classic-data-build-v1` / `rhvoice-data-build-v1` /
+  `split-streaming-bundle-v1` dual-accept; the piper and piper-streaming
+  manifests point data URLs at their engine repository `voicepacks-v1`
+  releases and stage no local archives); the external
   `cmd/voicego-engine-espeak/build_bundle.py`,
-  `cmd/voicego-engine-rhvoice/build_bundle.py` and
-  `cmd/voicego-engine-piper/build_bundle.py` emit schema-2 bundles (espeak and
-  RHVoice static wrappers without bundled shared libraries; piper with its
-  declared runtime libraries), while the frozen
-  `scripts/build_espeak_plugin_bundle.py`, `scripts/build_rhvoice_native.sh`,
-  `build_bundle_legacy.py` and `install-linux.sh` remain for older
-  bundled-library versions. The legacy per-engine `build_bundle.py` and
+  `cmd/voicego-engine-rhvoice/build_bundle.py`,
+  `cmd/voicego-engine-piper/build_bundle.py` and
+  `cmd/voicego-engine-piper-streaming/build_bundle.py` emit schema-2 bundles
+  (espeak and RHVoice static wrappers without bundled shared libraries; piper
+  with its five and piper-streaming with its four declared runtime libraries),
+  while the frozen `scripts/build_espeak_plugin_bundle.py`,
+  `scripts/build_rhvoice_native.sh`, `build_bundle_legacy.py`,
+  `scripts/build_piper_streaming_native.sh` and `install-linux.sh` remain for
+  older bundled-library versions. The legacy per-engine `build_bundle.py` and
   `install-linux.sh` scripts for espeak-ng use schema-2 `plugin.json` (Newfon
   and the other external engines use the `build_native.sh`/`build_bundle.py`
   flow). Their installers stage each engine into its own

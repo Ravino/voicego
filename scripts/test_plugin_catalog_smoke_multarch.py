@@ -529,10 +529,11 @@ class VerifyStageStreamingModelTest(unittest.TestCase):
                     value,
                     f"{model_id} {key} drifted from catalog metadata",
                 )
-            self.assertEqual(actual["source_revision"], "tts-models")
+            self.assertEqual(actual["source_revision"], "voicepacks-v1")
             self.assertEqual(
                 actual["source_url"],
-                "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+                "https://github.com/Ravino/voicego-engine-piper-streaming/"
+                "releases/tag/voicepacks-v1",
             )
         recommended = sorted(
             model_id
@@ -556,13 +557,16 @@ class VerifyStageStreamingModelTest(unittest.TestCase):
                 verify_stage.STREAMING_MODEL_SOURCE_URL,
                 "https://github.com/Ravino/voicego",
             ),
-            "source_revision": ("tts-models", "d79a511d0639f14db1be335f91120f1d7111b5df"),
+            "source_revision": ("voicepacks-v1", "d79a511d0639f14db1be335f91120f1d7111b5df"),
             "recommended": (False, True),
             "tags": (
                 "model",
                 ["model", "piper", "piper-streaming", "streaming", "vits"],
             ),
-            "build_recipe": ("split-streaming-bundle-v1", "download-upstream-archive-v1"),
+            "build_recipe": (
+                "piper-streaming-voice-pack-release-v1",
+                "download-upstream-archive-v1",
+            ),
             "requires_plugin": (">=1.0.0 <2.0.0", ">=1.1.0 <2.0.0"),
             "min_voicego": ("2.8.0", "2.8.1"),
             "asset_version": ("1.0.0", "1.1.0"),

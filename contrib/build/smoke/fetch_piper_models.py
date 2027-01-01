@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download lock-pinned piper model archives for offline smoke containers."""
+"""Download lock-pinned external piper/piper-streaming model archives for smoke."""
 from __future__ import annotations
 
 import argparse
@@ -70,7 +70,7 @@ def main() -> int:
         }
         unknown = sorted(only - known)
         if unknown:
-            fail(f"unknown --only piper model(s): {', '.join(unknown)}")
+            fail(f"unknown --only model(s): {', '.join(unknown)}")
     args.out.mkdir(parents=True, exist_ok=True)
     for art in expected:
         art_id = art.get("id")
@@ -87,6 +87,14 @@ def main() -> int:
             fail(f"artifact archive {archive!r} does not match URL basename {name!r}")
         if entry_id == "piper-models":
             valid_name = name.startswith("vits-piper-") and name.endswith(".tar.bz2")
+        elif entry_id == "piper-streaming-voice-packs":
+            valid_name = bool(
+                re.fullmatch(
+                    r"piper-streaming-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*"
+                    r"-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz",
+                    name,
+                )
+            )
         else:
             valid_name = (
                 bool(
