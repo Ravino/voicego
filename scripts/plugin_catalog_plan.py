@@ -509,9 +509,6 @@ def _data_target_state(
             rebuild = True
             reasons.append(f"published catalog lacks data asset {asset_id}")
             continue
-        art = _descriptor_data_artifact(desc)
-        if art is None:
-            raise PlanError(f"published {engine} asset {asset_id} has no data artifact")
         if desc.get("asset_version") != template.get("asset_version"):
             rebuild = True
             reasons.append(
@@ -519,6 +516,9 @@ def _data_target_state(
                 f"template {template.get('asset_version')!r}"
             )
             continue
+        art = _descriptor_data_artifact(desc)
+        if art is None:
+            raise PlanError(f"published {engine} asset {asset_id} has no data artifact")
         expected_identity = _template_archive_identity(engine, template, url_base)
         expected_archive = expected_identity["archive"]
         if art.get("url") != expected_identity["url"] or desc.get("id") != asset_id:

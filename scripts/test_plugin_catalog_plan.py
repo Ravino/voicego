@@ -499,6 +499,55 @@ class PlannerTest(unittest.TestCase):
         self.assertFalse(plan["has_native"])
         self.assertEqual({row["arch"] for row in plan["smoke_matrix"]}, {"amd64"})
 
+    def test_legacy_piper_published_assets_trigger_rebuild(self):
+        lock = json.loads(
+            (self.repo / "plugins" / "upstreams.lock.json").read_text(encoding="utf-8")
+        )
+        legacy_assets = []
+        for template in metadata.asset_templates("piper"):
+            asset_id = str(template["id"])
+            legacy_assets.append(
+                {
+                    "id": asset_id,
+                    "kind": "model",
+                    "asset_version": "1.0.0",
+                    "artifacts": [
+                        {
+                            "variant": "linux-amd64",
+                            "arch": "amd64",
+                            "url": (
+                                "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                                f"tts-models/vits-piper-{asset_id}.tar.bz2"
+                            ),
+                            "sha256": "a" * 64,
+                            "size": 1,
+                            "format": "tar.bz2",
+                        }
+                    ],
+                }
+            )
+        base_catalog = {"plugins": {"piper": {"assets": legacy_assets}}}
+        state = planner._data_target_state(
+            engine="piper",
+            base_catalog=base_catalog,
+            lock=lock,
+            url_base=common.DEFAULT_URL_BASE,
+        )
+        self.assertEqual(state["status"], "rebuild")
+        self.assertTrue(any("asset_version" in reason for reason in state["reasons"]))
+        # A same-version descriptor without the data artifact remains a hard error.
+        first_version = str(metadata.asset_templates("piper")[0]["asset_version"])
+        for asset in legacy_assets:
+            asset["asset_version"] = first_version
+        with self.assertRaises(planner.PlanError) as ctx:
+            planner._data_target_state(
+                engine="piper",
+                base_catalog=base_catalog,
+                lock=lock,
+                url_base=common.DEFAULT_URL_BASE,
+            )
+        self.assertIn("has no data artifact", str(ctx.exception))
+
     def test_models_piper_refresh_is_live(self):
         self.assertEqual(
             planner.parse_requested_targets("models:piper"), ["models:piper"]
