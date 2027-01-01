@@ -175,7 +175,6 @@ jobs:
                         --out build/data-assets/rhvoice
                       ;;
                     piper)
-                      mkdir -p build/data-assets/piper
                       python3 -B scripts/build_piper_voice_assets.py build-catalog \
                         --lock plugins/upstreams.lock.json \
                         --cache-dir build/pins/cache \
