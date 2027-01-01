@@ -1260,11 +1260,14 @@ def test_smoke_arch_forwarding(workflow: dict) -> None:
         raise AssertionError("smoke container step does not forward matrix.arch via SMOKE_ARCH")
     if env.get("SMOKE_ENGINES") != "${{ matrix.canonical != '' && matrix.canonical || matrix.engines }}":
         raise AssertionError("smoke container step does not select canonical engine rows")
+    if env.get("SMOKE_CATALOG_ENGINES") != "${{ needs.plan.outputs.smoke_catalog_engines }}":
+        raise AssertionError("smoke container step does not forward smoke catalog engines")
     run = step.get("run", "")
     for needle in (
         "smoke_install_2_8.sh",
         '--arch "${SMOKE_ARCH}"',
-        '--engines "${SMOKE_ENGINES}"',
+        'engines="${SMOKE_CATALOG_ENGINES}"',
+        '--engines "${engines}"',
     ):
         if needle not in run:
             raise AssertionError(f"smoke container step missing {needle!r}")

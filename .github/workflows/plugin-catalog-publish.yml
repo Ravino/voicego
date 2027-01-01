@@ -1504,6 +1504,7 @@ jobs:
           SMOKE_ROLE: ${{ matrix.role }}
           SMOKE_GLIBC: ${{ matrix.glibc }}
           SMOKE_ENGINES: ${{ matrix.canonical != '' && matrix.canonical || matrix.engines }}
+          SMOKE_CATALOG_ENGINES: ${{ needs.plan.outputs.smoke_catalog_engines }}
         run: |
           set -euo pipefail
           uid="$(id -u)"
@@ -1511,6 +1512,13 @@ jobs:
           extra=()
           if [ "${SMOKE_ROLE}" = "positive" ]; then
             extra+=(--piper-models-dir /smoke/stage/smoke-assets/piper)
+          fi
+          engines="${SMOKE_ENGINES}"
+          if [ "${SMOKE_ROLE}" = "negative" ]; then
+            # Pick any staged catalog engine whose artifact requires newer
+            # glibc; classic piper's measured baseline is glibc 2.18 and is
+            # deliberately compatible with the Debian 10 negative image.
+            engines="${SMOKE_CATALOG_ENGINES}"
           fi
           docker run --rm \
             --network none \
@@ -1536,7 +1544,7 @@ jobs:
               --image-id "${SMOKE_ID}" \
               --role "${SMOKE_ROLE}" \
               --glibc "${SMOKE_GLIBC}" \
-              --engines "${SMOKE_ENGINES}" \
+              --engines "${engines}" \
               "${extra[@]}"
 
 
