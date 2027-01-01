@@ -44,8 +44,8 @@
 //	# real backend from a normalized engine release input:
 //	ESPEAK_ENGINE_DIR=/path/to/engine cmd/voicego-engine-espeak/build_native.sh
 //	python3 cmd/voicego-engine-espeak/build_bundle.py --engine-dir DIR
-//	# frozen legacy pre-1.1 bundle helpers remain in build_bundle_legacy.py and
-//	# scripts/build_espeak_plugin_bundle.py for older published versions.
+//	# The pre-1.1 legacy helpers were removed in ADR-0024 Phase 5; older
+//	# published bundles remain installable from the immutable catalog.
 //
 // CGO justification: classic eSpeak is a C TTS implementation with no pure-Go
 // equivalent. Its native API is process-global, which is why the impl imposes

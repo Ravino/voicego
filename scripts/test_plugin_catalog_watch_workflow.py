@@ -650,7 +650,7 @@ def test_watch_parser_fail_closed(tmp_root: Path) -> None:
             "schema_version": 1,
             "changed": True,
             "errors": 1,
-            "error_entries": ["rhvoice-source"],
+            "error_entries": ["rhvoice-voice-packs"],
             "pending_pin": {
                 "pending_entries": [],
                 "pending_artifacts": [],
@@ -742,27 +742,37 @@ def test_partial_report_other_entries_and_error_issue(tmp_root: Path) -> None:
     )
     amy = {
         "id": "en_US-amy-low",
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low.tar.bz2",
+        "archive": "en_US-amy-low-1.1.0.tar.gz",
+        "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/en_US-amy-low-1.1.0.tar.gz",
         "sha256": SHA_A,
         "size": 100,
     }
     irina = {
         "id": "ru_RU-irina-medium",
-        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2",
+        "archive": "ru_RU-irina-medium-1.1.0.tar.gz",
+        "url": "https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/ru_RU-irina-medium-1.1.0.tar.gz",
         "sha256": SHA_B,
         "size": 200,
     }
     piper = base_entry(
-        "piper-models",
-        kind="models",
-        repo="k2-fsa/sherpa-onnx",
-        ref="tts-models",
-        source_url="https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+        "piper-voice-packs",
+        kind="data",
+        repo="Ravino/voicego-engine-piper",
+        ref="voicepacks-v1",
+        source_url="https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
+        build_recipe_id="piper-model-release-v1",
         expected_artifacts=[amy, irina],
         track_latest=False,
         asset_watch="pinned-only",
     )
-    rhvoice = base_entry("rhvoice-source")
+    rhvoice = base_entry(
+        "rhvoice-voice-packs",
+        kind="data",
+        repo="Ravino/voicego-engine-rhvoice",
+        ref="voicepacks-v1",
+        source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+        build_recipe_id="rhvoice-voice-pack-release-v1",
+    )
     tags_url = (
         "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
         "?per_page=100&page=1"
@@ -771,25 +781,27 @@ def test_partial_report_other_entries_and_error_issue(tmp_root: Path) -> None:
         "https://api.github.com/repos/espeak-ng/espeak-ng/git/ref/tags/1.52.0"
     )
     piper_url = (
-        "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models"
+        "https://api.github.com/repos/Ravino/voicego-engine-piper/releases/tags/voicepacks-v1"
     )
-    rhvoice_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+    rhvoice_url = (
+        "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
+    )
     observed_assets = [
         {
-            "name": "vits-piper-en_US-amy-low.tar.bz2",
+            "name": amy["archive"],
             "browser_download_url": amy["url"],
             "size": amy["size"],
             "digest": "sha256:" + SHA_A,
         },
         {
-            "name": "vits-piper-ru_RU-irina-medium.tar.bz2",
+            "name": irina["archive"],
             "browser_download_url": irina["url"],
             "size": irina["size"],
             "digest": "sha256:" + SHA_B,
         },
         {
-            "name": "vits-piper-uncurated-extra.tar.bz2",
-            "browser_download_url": "https://github.com/x/extra.tar.bz2",
+            "name": "uncurated-extra-1.1.0.tar.gz",
+            "browser_download_url": "https://github.com/x/extra.tar.gz",
             "size": 5,
             "digest": "sha256:" + "e" * 64,
         },
@@ -803,19 +815,19 @@ def test_partial_report_other_entries_and_error_issue(tmp_root: Path) -> None:
                 {"name": "1.52.0", "commit": {"sha": COMMIT_A}},
             ],
             ref_url: tag_ref_payload(COMMIT_A),
-            piper_url: release_payload("tts-models", observed_assets),
+            piper_url: release_payload("voicepacks-v1", observed_assets),
             rhvoice_url: pu.UpstreamError("GitHub API HTTP 500 for x"),
         }
     )
     report = pu.watch_lock(make_lock(espeak, piper, rhvoice), fetcher=fetcher)
     if not report["changed"] or report["errors"] != 1:
         raise AssertionError(f"unexpected synthetic report: {report!r}")
-    if report["error_entries"] != ["rhvoice-source"]:
+    if report["error_entries"] != ["rhvoice-voice-packs"]:
         raise AssertionError(f"unexpected error entries: {report['error_entries']!r}")
     by_id = {entry["id"]: entry for entry in report["entries"]}
     if by_id["espeak-ng-data"]["observed_ref"] != "1.53.0":
         raise AssertionError("out-of-order tag selection did not pick 1.53.0")
-    if by_id["piper-models"]["changed"] or by_id["piper-models"]["assets_added"]:
+    if by_id["piper-voice-packs"]["changed"] or by_id["piper-voice-packs"]["assets_added"]:
         raise AssertionError("pinned-only piper watch must ignore extra release assets")
 
     paths = write_watch_report(fixture, report)
@@ -842,10 +854,10 @@ def test_partial_report_other_entries_and_error_issue(tmp_root: Path) -> None:
     for needle in (
         "Summary: watch_result=success changed=true errors=true pending_pin=false lock_validate=success",
         "## Errors",
-        "rhvoice-source",
+        "rhvoice-voice-packs",
         "`GitHub API HTTP 500 for x`",
         "### espeak-ng-data",
-        "### piper-models",
+        "### piper-voice-packs",
         "1.53.0",
         "plugin-catalog-watch",
         "plugins/build-revisions.json",
@@ -985,11 +997,20 @@ def test_clean_run_skips_report_and_closes_stale_issue(tmp_root: Path) -> None:
     fixture = make_fixture(tmp_root, "clean", issues=[])
     workflow = load_workflow()
     fixture["workflow"] = workflow
-    entry = base_entry("rhvoice-source")
-    rhvoice_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+    entry = base_entry(
+        "rhvoice-voice-packs",
+        kind="data",
+        repo="Ravino/voicego-engine-rhvoice",
+        ref="voicepacks-v1",
+        source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+        build_recipe_id="rhvoice-voice-pack-release-v1",
+    )
+    rhvoice_url = (
+        "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
+    )
     report = pu.watch_lock(
         make_lock(entry),
-        fetcher=FakeFetcher({rhvoice_url: release_payload("1.18.5")}),
+        fetcher=FakeFetcher({rhvoice_url: release_payload("voicepacks-v1")}),
     )
     if report["changed"] or report["errors"] or report["pending_pin"]["total"]:
         raise AssertionError(f"expected clean report: {report!r}")
@@ -1041,30 +1062,37 @@ def test_clean_run_skips_report_and_closes_stale_issue(tmp_root: Path) -> None:
     print("clean: unchanged run skips create/update, closes stale issue once, and stays idempotent")
 
 
-def test_current_lock_source_commit_entry_is_clean() -> None:
+def test_current_lock_tag_entry_is_clean() -> None:
     lock = json.loads(
         (REPO_ROOT / "plugins" / "upstreams.lock.json").read_text(encoding="utf-8")
     )
     entry = next(
-        item for item in lock["entries"] if item["id"] == "piper-streaming-source"
+        item for item in lock["entries"] if item["id"] == "espeak-ng-data"
     )
-    if entry.get("kind") != "source" or entry.get("repo") != "Ravino/voicego":
-        raise AssertionError(f"unexpected source lock entry: {entry!r}")
     commit = entry["commit"]
-    url = f"https://api.github.com/repos/{entry['repo']}/commits/{entry['ref']}"
-    fetcher = FakeFetcher({url: {"sha": commit}})
+    tags_url = (
+        "https://api.github.com/repos/espeak-ng/espeak-ng/tags"
+        "?per_page=100&page=1"
+    )
+    ref_url = "https://api.github.com/repos/espeak-ng/espeak-ng/git/ref/tags/1.52.0"
+    fetcher = FakeFetcher(
+        {
+            tags_url: [{"name": "1.52.0", "commit": {"sha": commit}}],
+            ref_url: tag_ref_payload(commit),
+        }
+    )
     report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
     if report["changed"] or report["errors"] or report["pending_pin"]["total"]:
-        raise AssertionError(f"source commit watch not clean: {report!r}")
+        raise AssertionError(f"tag watch not clean: {report!r}")
     result = report["entries"][0]
     if (
         result["status"] != "ok"
         or result["observed_ref"] != entry["ref"]
         or result["observed_commit"] != commit
-        or fetcher.calls != [url]
+        or fetcher.calls != [tags_url, ref_url]
     ):
-        raise AssertionError(f"unexpected source commit result: {result!r}")
-    print("source commit entry: current lock resolves by commit without release tag")
+        raise AssertionError(f"unexpected tag watch result: {result!r}")
+    print("tag entry: current lock resolves by tag and commit without changes")
 
 
 def test_pending_pin_fails_closed(tmp_root: Path) -> None:
@@ -1193,7 +1221,7 @@ def main() -> int:
         test_partial_report_other_entries_and_error_issue(tmp_root)
         test_engine_watch_issue_checklist(tmp_root)
         test_clean_run_skips_report_and_closes_stale_issue(tmp_root)
-        test_current_lock_source_commit_entry_is_clean()
+        test_current_lock_tag_entry_is_clean()
         test_pending_pin_fails_closed(tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

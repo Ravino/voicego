@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 5: legacy migrated-engine cleanup.** Owner decision:
+  keep `espeak-ng` in the main repo as the default engine, and remove the
+  frozen in-repo legacy entries, recipes, scripts and dual-accept fixtures for
+  the migrated `espeak`, `rhvoice`, `piper` and `piper-streaming` engines now.
+  Removed the seven legacy lock entries (`rhvoice-source`, `rhvoice-data`,
+  `espeak-native-source`, `espeak-data`, `piper-models`,
+  `piper-streaming-source`, `piper-streaming-models`), legacy data/native
+  build scripts (`build_espeak_data_asset.py`, `build_espeak_native.sh`,
+  `build_espeak_plugin_bundle.py`, `build_rhvoice_data_assets.py`,
+  `build_rhvoice_native.sh`, `build_piper_streaming_native.sh`,
+  `piper_streaming_models.py`, the piper-streaming smoke/qualification
+  fixtures), all four `cmd/voicego-engine-*/build_bundle_legacy.py` helpers,
+  the classic espeak/RHVoice/piper `install-linux.sh` and
+  `install_contract_test.sh` scripts, `scripts/plugin_coexistence_test.sh`,
+  legacy builder flags (`build_plugin_catalog.py` `--espeak-bundle`/
+  `--espeak-legacy-dir`/`--espeak-wrapper`, legacy recipes), the
+  `installer-contracts` CI job and legacy Make/install targets, and the
+  corresponding dual-accept tests/fixtures. Kept the external engine entries
+  (`espeak` 1.1.0, `rhvoice` 1.1.0, `piper` 1.2.0, `piper-streaming` 1.1.0),
+  all data asset contracts, the frozen schema-1 catalog inventory and
+  `espeak-ng` unchanged; published older versions remain installable from
+  immutable catalog assets. The lock now has 25 entries, 5 inputs and 72
+  expected outputs, `validate --require-pinned` passes, and the planner
+  reports `has_changes=false` against the current published catalog (no
+  catalog publish). Added Phase 5/absence assertions in the Python suites and
+  recorded targeted publish measurements alongside baseline run 52931146459
+  (73.2 min / 197.6 job-min): `espeak` run 53051025754 11.1 min wall / 26.2
+  job-min, `rhvoice` run 53118183137 12.1 min / 27.9 job-min, `piper` run
+  53127173337 14.3 min / 36.7 job-min, `piper-streaming` run 53135328684
+  11.6 min / 35.1 job-min.
 - **ADR-0024 Phase 4: external Piper Streaming engine 1.1.0.** Replaced the
   in-tree cgo/ONNX Runtime/eSpeak backend in
   `cmd/voicego-engine-piper-streaming` (plugin version 1.1.0) with a thin

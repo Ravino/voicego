@@ -169,11 +169,11 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   ```
 
 - `plugins/upstreams.lock.json` must be committed on the default branch and
-  valid. The current lock is fully pinned: 32 entries (including the external
-  `piper-streaming`, `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`,
-  `tremola` and `newfon` engine entries and their voice-pack data entries;
-  legacy entries remain frozen), 33 inputs, 103 expected outputs, 0 `needs_pin`;
-  validation with `--require-pinned` passes:
+  valid. The current lock is fully pinned: 25 entries (external engine entries
+  and their voice-pack data entries plus `espeak-ng-data` and
+  `newfon-rulex-data`; the legacy entries removed in ADR-0024 Phase 5 are
+  absent), 5 inputs, 72 expected outputs, 0 `needs_pin`; validation with
+  `--require-pinned` passes:
 
   ```sh
   python3 -I scripts/plugin_upstreams.py validate \
@@ -193,18 +193,18 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
 - The lock pins the upstream inputs and expected outputs used to build all
   catalog artifacts, including external RHVoice engine releases
   (`rhvoice-engine`, recipe `rhvoice-engine-release-v1`) and voice-pack data
-  (`rhvoice-voice-packs`, recipe `rhvoice-voice-pack-release-v1`; the frozen
-  legacy `rhvoice-data` entry with recipe `rhvoice-data-build-v1` stays
-  dual-accepted during the deprecation window), external classic eSpeak
-  engine releases (`espeak-engine`, recipe `espeak-engine-release-v1`) and
-  voice-pack data (`espeak-voice-packs`, recipe
-  `espeak-voice-pack-release-v1`; the frozen legacy `espeak-data` entry with
-  recipe `espeak-classic-data-build-v1` stays dual-accepted during the
-  deprecation window), external Piper engine releases (`piper-engine`, recipe
-  `piper-engine-release-v1`) and model data (`piper-voice-packs`, recipe
-  `piper-model-release-v1`; the archives stay hosted on the engine repository
-  `voicepacks-v1` release, Option B, and the frozen legacy `piper-models`
-  entry stays dual-accepted), `espeak-ng-data` (recipe
+  (`rhvoice-voice-packs`, recipe `rhvoice-voice-pack-release-v1`), external
+  classic eSpeak engine releases (`espeak-engine`, recipe
+  `espeak-engine-release-v1`) and voice-pack data (`espeak-voice-packs`,
+  recipe `espeak-voice-pack-release-v1`), external Piper engine releases
+  (`piper-engine`, recipe `piper-engine-release-v1`) and model data
+  (`piper-voice-packs`, recipe `piper-model-release-v1`; the archives stay
+  hosted on the engine repository `voicepacks-v1` release, Option B), and
+  external `piper-streaming-engine`/`piper-streaming-voice-packs` entries.
+  The obsolete legacy entries (`rhvoice-source`, `rhvoice-data`,
+  `espeak-native-source`, `espeak-data`, `piper-models`,
+  `piper-streaming-source`, `piper-streaming-models`) and their recipes were
+  removed in ADR-0024 Phase 5. The lock also pins `espeak-ng-data` (recipe
   `espeak-ng-data-build-v1`), `newfon-rulex-data` (recipe
   `newfon-rulex-data-build-v1`), the Granit, Lumen, Vesper, Zarya, Kadet, Largo
   and Tremola voice-pack release assets pinned from each repository's
@@ -310,16 +310,13 @@ checkout in the main repository:
   `build_native_bundles_container.sh` reads these fields from the shared
   contract CLI and routes an engine to the generic external-engine branch when
   its lock engine entry exists and its `build_bundle.py` accepts
-  `--engine-dir`. ADR-0024 Phase 0 defines contracts for `rhvoice`, `espeak`,
-  `piper` and `piper-streaming` while their existing in-repo lock entries and
-  recipes stay frozen and dual-accepted; the new `*-engine`/`*-voice-packs`
-  entries are added per engine in the migration phases. Phase 1 migrated
-  `espeak`; Phase 2 migrated `rhvoice`; Phase 3 migrates `piper`:
-  `piper-engine` + `piper-voice-packs` are live, the thin plugin 1.2.0 links
-  the static `libpiper_tts.a` C ABI wrapper plus its five declared runtime
-  libraries under `lib/`, and the legacy `piper-models`/in-repo
-  Go-module-sherpa source recipes and build scripts remain frozen and
-  dual-accepted. `piper` model archives stay hosted on
+  `--engine-dir`. ADR-0024 defines contracts for `rhvoice`, `espeak`, `piper`
+  and `piper-streaming`; Phases 1-4 migrated each engine to its external
+  `*-engine`/`*-voice-packs` entries, and Phase 5 removed the legacy in-repo
+  lock entries, recipes and helpers. `piper-engine` + `piper-voice-packs` are
+  live; the thin plugin 1.2.0 links the static `libpiper_tts.a` C ABI wrapper
+  plus its five declared runtime libraries under `lib/`. `piper` model
+  archives stay hosted on
   `Ravino/voicego-engine-piper` `voicepacks-v1` (Option B), so the catalog
   stages only `piper-data-manifest.json` and points data URLs at that release.
 - **Pinning procedure.** On a reviewed bump run:
@@ -528,13 +525,14 @@ commits, builds, signs or publishes catalog assets.
 - `asset_watch` (optional, `watched: "releases"`, upstream artifacts):
   `"all"` (default) reports added, removed and mutated release assets;
   `"pinned-only"` reports only removed or mutated pinned artifacts and ignores
-  unrelated extra assets. `piper-models` uses `pinned-only` because its
-  `tts-models` release is a large superset used by several products. When the
-  entry has `commit`, the locked release tag ref commit is also verified.
+  unrelated extra assets. `piper-voice-packs` and the other external
+  voice-pack entries use `pinned-only` so unrelated release assets do not
+  trigger churn. When the entry has `commit`, the locked release tag ref
+  commit is also verified.
 - Commit-pinned source entries (`kind: "source"` whose `ref` is a 40-hex
-  commit, such as main-repo `piper-streaming-source`) resolve `ref` through
-  the GitHub commits API and compare it with the locked `commit`; they do not
-  request a release/tag endpoint.
+  commit, when any are present) resolve `ref` through the GitHub commits API
+  and compare it with the locked `commit`; they do not request a release/tag
+  endpoint.
 
 ### Data auto-bump allowlist
 
@@ -621,8 +619,8 @@ The legacy full-run description below remains the reference checklist for
 
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
-   `scripts/plugin_upstreams.py validate --require-pinned` (32 entries, 33
-   inputs, 103 expected outputs, 0 `needs_pin`) plus the `piper-streaming`,
+   `scripts/plugin_upstreams.py validate --require-pinned` (25 entries, 5
+   inputs, 72 expected outputs, 0 `needs_pin`) plus the `piper-streaming`,
    `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`, `tremola` and
    `newfon` build-revision lock cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
@@ -681,8 +679,7 @@ The legacy full-run description below remains the reference checklist for
    rhvoice,piper,newfon,espeak,espeak-ng,piper-streaming,granit,lumen,vesper,zarya,kadet,largo,tremola`
    and the per-engine data-manifest inputs (`--data-manifest <engine>=...`),
    passing per-arch `--bundle ENGINE:ARCH=...` and `--host-requirements`
-   inputs (the frozen `--espeak-bundle` legacy archive input remains
-   dual-accepted for older pre-1.1.0 builds), `--require-pinned-revisions`
+   inputs, `--require-pinned-revisions`
    (pins resolved from
    `plugins/build-revisions.json` by each engine's bundle version; no
    `--revision "${GITHUB_SHA}"`), and verifying the stage with
@@ -921,8 +918,8 @@ Default policy for this phase:
 As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
-deterministic archives, real fully pinned upstream lock entries (now 32
-entries, 33 inputs, 103 expected outputs, 0 `needs_pin`),
+deterministic archives, real fully pinned upstream lock entries (now 25
+entries, 5 inputs, 72 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the
@@ -1001,6 +998,22 @@ Verified on GitHub-hosted runners (2026-12-24):
   unrelated engine entries and frozen legacy assets, new `piper-streaming`
   1.1.0 amd64/arm64 bundles, external `voicepacks-v1` data provenance/URLs,
   and a clean post-publish plan.
+
+- **ADR-0024 Phase 5 cleanup (2027-01-01):** the frozen legacy lock
+  entries (`rhvoice-source`, `rhvoice-data`, `espeak-native-source`,
+  `espeak-data`, `piper-models`, `piper-streaming-source`,
+  `piper-streaming-models`), legacy recipes/builders/installers and
+  dual-accept fixtures were removed; `plugins/upstreams.lock.json` now has 25
+  entries, 5 inputs, 72 expected outputs, 0 `needs_pin`. `espeak-ng` stays
+  in-repo as the default engine. The cleanup does not change the desired
+  published catalog state (`plugin_catalog_plan.py` reports
+  `has_changes=false` against the current catalog) and no publish was
+  triggered for it. New CI baseline measurements alongside the original full
+  baseline run 52931146459 (73.2 min / 197.6 job-min): targeted publish runs
+  on GitHub-hosted runners (GitHub Actions run API timestamps): `espeak` run
+  53051025754 11.1 min wall / 26.2 job-min; `rhvoice` run 53118183137
+  12.1 min / 27.9 job-min; `piper` run 53127173337 14.3 min / 36.7 job-min;
+  `piper-streaming` run 53135328684 11.6 min / 35.1 job-min.
 
 Operational notes for future publishes:
 

@@ -4,8 +4,8 @@
 Python 3.10-compatible stdlib (plus optional ``cryptography`` for Ed25519
 signing/verification; ``openssl`` is used as a fallback).  Manifest schema 1
 (asset-less bundles) and schema 2 (``runtime_config`` + ``assets``), schema-2
-catalog format and signature envelopes match ``internal/pluginmgr`` and
-``scripts/build_espeak_plugin_bundle.py``.
+catalog format and signature envelopes match ``internal/pluginmgr`` and the
+``scripts/plugin_catalog_metadata.py`` schema definitions.
 """
 from __future__ import annotations
 

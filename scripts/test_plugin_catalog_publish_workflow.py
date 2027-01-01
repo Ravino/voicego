@@ -341,7 +341,7 @@ def build_fixture(workspace: Path) -> dict:
             {
                 "schema_version": 1,
                 "engine": "rhvoice",
-                "recipe": "rhvoice-data-build-v1",
+                "recipe": "rhvoice-voice-pack-release-v1",
                 "assets": rhvoice_entries,
             },
             indent=2,
@@ -355,7 +355,7 @@ def build_fixture(workspace: Path) -> dict:
             {
                 "schema_version": 1,
                 "engine": "espeak",
-                "recipe": "espeak-classic-data-build-v1",
+                "recipe": "espeak-voice-pack-release-v1",
                 "assets": [
                     {
                         "id": "espeak-data",
@@ -1927,9 +1927,9 @@ DATA_ASSET_MANIFEST_FIXTURES = (
     (
         "espeak",
         "espeak-data-manifest.json",
-        "espeak-classic-data-build-v1",
+        "espeak-voice-pack-release-v1",
         (("espeak-data", "1.0.0"),),
-        False,
+        True,
     ),
     (
         "espeak-ng",
@@ -2239,16 +2239,11 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
     proc = run(workspace)
     expect_failure(proc, "mismatched sidecar", "does not match archive")
 
-    workspace = make_built_workspace("unexpected-sidecar")
+    workspace = make_built_workspace("unexpected-file")
     espeak_dir = workspace / "build" / "data-assets" / "espeak"
-    archive = espeak_dir / "espeak-data-1.0.0.tar.gz"
-    digest = sha256_bytes(archive.read_bytes())
-    write_bytes(
-        espeak_dir / (archive.name + ".sha256"),
-        f"{digest}  {archive.name}\n".encode("ascii"),
-    )
+    write_bytes(espeak_dir / "unexpected-extra.txt", b"stray\n")
     proc = run(workspace)
-    expect_failure(proc, "unexpected espeak sidecar", "data dir contents")
+    expect_failure(proc, "unexpected espeak file", "data dir contents")
 
     # Selected-engine mode ignores unselected lock output declarations.
     workspace = make_built_workspace("selected-engine")
@@ -2324,7 +2319,7 @@ def test_data_asset_sidecar_verification(workflow: dict, tmp_root: Path) -> None
         stage / "data-assets" / "piper-streaming" / "piper-streaming-data-manifest.json"
     )
     doc = json.loads(streaming_manifest.read_text(encoding="utf-8"))
-    doc["assets"][0]["build_recipe"] = "split-streaming-bundle-v1"
+    doc["assets"][0]["build_recipe"] = "wrong-streaming-recipe-v1"
     streaming_manifest.write_text(
         json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

@@ -34,7 +34,7 @@ COMMIT_B = "2" * 40
 def artifact(art_id: str, filename: str, sha256: str = SHA_A, size: int = 100) -> dict:
     return {
         "id": art_id,
-        "url": f"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{filename}",
+        "url": f"https://github.com/Ravino/voicego-engine-piper/releases/download/voicepacks-v1/{filename}",
         "sha256": sha256,
         "size": size,
     }
@@ -43,10 +43,10 @@ def artifact(art_id: str, filename: str, sha256: str = SHA_A, size: int = 100) -
 def make_input(
     input_id: str,
     *,
-    target: str = "languages/Russian",
-    repo: str = "RHVoice/Russian",
+    target: str = "source",
+    repo: str = "espeak-ng/espeak-ng",
     commit: str = COMMIT_A,
-    url: str = "https://github.com/RHVoice/Russian/archive/1111111111111111111111111111111111111111.tar.gz",
+    url: str = "https://github.com/espeak-ng/espeak-ng/archive/1111111111111111111111111111111111111111.tar.gz",
     sha256: object = SHA_A,
     size: object = 321,
     **overrides: object,
@@ -66,15 +66,15 @@ def make_input(
 
 def make_entry(**overrides: object) -> dict:
     entry = {
-        "id": "piper-models",
-        "kind": "models",
-        "repo": "k2-fsa/sherpa-onnx",
-        "ref": "tts-models",
-        "source_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
+        "id": "piper-voice-packs",
+        "kind": "data",
+        "repo": "Ravino/voicego-engine-piper",
+        "ref": "voicepacks-v1",
+        "source_url": "https://github.com/Ravino/voicego-engine-piper/releases/tag/voicepacks-v1",
         "license": "metadata only",
         "watched": "releases",
         "expected_artifacts": [],
-        "build_recipe_id": "download-upstream-archive-v1",
+        "build_recipe_id": "piper-model-release-v1",
         "notes": "test entry",
     }
     entry.update(overrides)
@@ -306,9 +306,7 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(
             ids,
             [
-                "espeak-data",
                 "espeak-engine",
-                "espeak-native-source",
                 "espeak-ng-data",
                 "espeak-voice-packs",
                 "granit-engine",
@@ -322,15 +320,10 @@ class ValidateTests(unittest.TestCase):
                 "newfon-engine",
                 "newfon-rulex-data",
                 "piper-engine",
-                "piper-models",
                 "piper-streaming-engine",
-                "piper-streaming-models",
-                "piper-streaming-source",
                 "piper-streaming-voice-packs",
                 "piper-voice-packs",
-                "rhvoice-data",
                 "rhvoice-engine",
-                "rhvoice-source",
                 "rhvoice-voice-packs",
                 "tremola-engine",
                 "tremola-voice-packs",
@@ -340,6 +333,16 @@ class ValidateTests(unittest.TestCase):
                 "zarya-voice-packs",
             ],
         )
+        legacy_ids = {
+            "espeak-data",
+            "espeak-native-source",
+            "piper-models",
+            "piper-streaming-models",
+            "piper-streaming-source",
+            "rhvoice-data",
+            "rhvoice-source",
+        }
+        self.assertEqual(set(ids) & legacy_ids, set())
         by_id = {entry["id"]: entry for entry in data["entries"]}
         for entry in data["entries"]:
             self.assertFalse(entry.get("needs_pin", False), entry["id"])
@@ -351,11 +354,14 @@ class ValidateTests(unittest.TestCase):
                 self.assertFalse(inp.get("needs_pin", False), (entry["id"], inp))
                 self.assertRegex(inp["sha256"], pu.SHA256_RE)
                 self.assertGreater(inp["size"], 0)
-        self.assertEqual(by_id["rhvoice-source"]["repo"], "RHVoice/RHVoice")
-        self.assertEqual(by_id["rhvoice-source"]["ref"], "1.18.5")
-        self.assertEqual(by_id["piper-models"]["repo"], "k2-fsa/sherpa-onnx")
-        self.assertEqual(by_id["piper-models"]["ref"], "tts-models")
-        self.assertEqual(by_id["piper-models"]["asset_watch"], "pinned-only")
+        self.assertEqual(by_id["rhvoice-engine"]["repo"], "Ravino/voicego-engine-rhvoice")
+        self.assertEqual(by_id["rhvoice-engine"]["ref"], "v0.1.0")
+        self.assertEqual(by_id["rhvoice-engine"]["commit"], "b216c73628e90ec2245b00ac7f595a9918db9796")
+        self.assertEqual(by_id["espeak-engine"]["repo"], "Ravino/voicego-engine-espeak")
+        self.assertEqual(by_id["espeak-engine"]["ref"], "v0.1.0")
+        self.assertEqual(by_id["piper-voice-packs"]["repo"], "Ravino/voicego-engine-piper")
+        self.assertEqual(by_id["piper-voice-packs"]["ref"], "voicepacks-v1")
+        self.assertEqual(by_id["piper-voice-packs"]["asset_watch"], "pinned-only")
         piper_engine = by_id["piper-engine"]
         self.assertEqual(piper_engine["repo"], "Ravino/voicego-engine-piper")
         self.assertEqual(piper_engine["ref"], "v0.1.0")
@@ -588,7 +594,7 @@ class ValidateTests(unittest.TestCase):
                 }
             ],
         )
-        piper_arts = by_id["piper-models"]["expected_artifacts"]
+        piper_arts = by_id["piper-voice-packs"]["expected_artifacts"]
         self.assertEqual(
             [art["id"] for art in piper_arts],
             [
@@ -602,18 +608,22 @@ class ValidateTests(unittest.TestCase):
         piper_by_id = {art["id"]: art for art in piper_arts}
         self.assertEqual(
             piper_by_id["en_US-lessac-medium"]["sha256"],
-            "9e3febfacf0abf4270172d2958bcec246032b7e88efc2720840cc80c93de334e",
+            "657c0b9a370773e0d8b28d49cb6a803214a8ebe0c44e615fb2e6b59854fb5e3c",
         )
-        self.assertEqual(piper_by_id["ru_RU-dmitri-medium"]["size"], 67188551)
-        self.assertEqual(piper_by_id["de_DE-thorsten-medium"]["size"], 67214254)
-        streaming_models = by_id["piper-streaming-models"]
+        self.assertEqual(piper_by_id["ru_RU-dmitri-medium"]["size"], 67342141)
+        self.assertEqual(piper_by_id["de_DE-thorsten-medium"]["size"], 67368818)
+        streaming_models = by_id["piper-streaming-voice-packs"]
         self.assertEqual(streaming_models["kind"], "data")
-        self.assertEqual(streaming_models["artifact_source"], "built")
-        self.assertEqual(streaming_models["build_recipe_id"], "split-streaming-bundle-v1")
-        self.assertEqual(streaming_models["repo"], "k2-fsa/sherpa-onnx")
-        self.assertEqual(streaming_models["ref"], "tts-models")
-        self.assertEqual(streaming_models["track_latest"], False)
-        self.assertEqual(streaming_models["license"], by_id["piper-models"]["license"])
+        self.assertEqual(streaming_models["artifact_source"], "upstream")
+        self.assertEqual(
+            streaming_models["build_recipe_id"],
+            "piper-streaming-voice-pack-release-v1",
+        )
+        self.assertEqual(
+            streaming_models["repo"], "Ravino/voicego-engine-piper-streaming"
+        )
+        self.assertEqual(streaming_models["ref"], "voicepacks-v1")
+        self.assertEqual(streaming_models["track_latest"], True)
         self.assertNotIn("inputs", streaming_models)
         streaming_arts = streaming_models["expected_artifacts"]
         self.assertEqual(
@@ -634,40 +644,30 @@ class ValidateTests(unittest.TestCase):
                 "id": "piper-streaming-ru_RU-irina-medium",
                 "sha256": "63c177ebd47aeb1a9c89d4e07e10f0423588da9a3a0d796a5197068854323e47",
                 "size": 67329355,
+                "url": "https://github.com/Ravino/voicego-engine-piper-streaming/releases/download/voicepacks-v1/piper-streaming-ru_RU-irina-medium-1.0.0.tar.gz",
             },
         )
         for art in streaming_arts:
             self.assertEqual(art["archive"], f"{art['id']}-1.0.0.tar.gz")
-            self.assertNotIn("url", art)
-        streaming_source = by_id["piper-streaming-source"]
-        self.assertEqual(streaming_source["kind"], "source")
-        self.assertEqual(streaming_source["repo"], "Ravino/voicego")
-        self.assertEqual(streaming_source["build_recipe_id"], "piper-streaming-source-build-v1")
+            self.assertTrue(art["url"].endswith("/" + art["archive"]))
+        espeak_voicepacks = by_id["espeak-voice-packs"]
+        self.assertEqual(espeak_voicepacks["kind"], "data")
+        self.assertEqual(espeak_voicepacks["repo"], "Ravino/voicego-engine-espeak")
+        self.assertEqual(espeak_voicepacks["ref"], "voicepacks-v1")
         self.assertEqual(
-            streaming_source["commit"], "d79a511d0639f14db1be335f91120f1d7111b5df"
+            espeak_voicepacks["build_recipe_id"], "espeak-voice-pack-release-v1"
         )
         self.assertEqual(
-            streaming_source["ref"], "d79a511d0639f14db1be335f91120f1d7111b5df"
-        )
-        self.assertEqual(
-            streaming_source["source_url"],
-            "https://github.com/Ravino/voicego/commit/d79a511d0639f14db1be335f91120f1d7111b5df",
-        )
-        self.assertEqual(streaming_source["expected_artifacts"], [])
-        self.assertEqual(
-            [inp["id"] for inp in streaming_source["inputs"]],
-            ["espeak-ng-source", "sherpa-onnx-go-linux"],
-        )
-        self.assertEqual(
-            [inp["target"] for inp in streaming_source["inputs"]],
-            ["source", "sherpa-onnx-go-linux"],
-        )
-        ort_input = streaming_source["inputs"][1]
-        self.assertEqual(ort_input["commit"], "b8fe2b0a5eacb71198da811b1f4139350759c9f5")
-        self.assertEqual(ort_input["size"], 31609573)
-        self.assertEqual(
-            ort_input["sha256"],
-            "186852b16092ccac918600477960c7e2cd73101d27ff5a42995197ad70c53ebc",
+            espeak_voicepacks["expected_artifacts"],
+            [
+                {
+                    "archive": "espeak-data-1.0.1.tar.gz",
+                    "id": "espeak-data",
+                    "sha256": "08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb",
+                    "size": 1158638,
+                    "url": "https://github.com/Ravino/voicego-engine-espeak/releases/download/voicepacks-v1/espeak-data-1.0.1.tar.gz",
+                }
+            ],
         )
         newfon_engine = by_id["newfon-engine"]
         self.assertEqual(newfon_engine["kind"], "engine")
@@ -776,80 +776,59 @@ class ValidateTests(unittest.TestCase):
                 }
             ],
         )
-        classic = by_id["espeak-data"]
-        self.assertEqual(classic["build_recipe_id"], "espeak-classic-data-build-v1")
-        self.assertEqual(classic["watched"], "debian")
-        self.assertEqual(classic["repo"], "debian/espeak")
-        self.assertEqual(classic["ref"], "1.48.15")
-        self.assertEqual(classic["artifact_source"], "built")
-        self.assertEqual(len(classic["expected_artifacts"]), 1)
-        classic_art = classic["expected_artifacts"][0]
-        self.assertEqual(classic_art["id"], "espeak-data")
-        self.assertEqual(classic_art["archive"], "espeak-data-1.0.1.tar.gz")
+        rhvoice_engine = by_id["rhvoice-engine"]
+        self.assertEqual(rhvoice_engine["kind"], "engine")
+        self.assertEqual(rhvoice_engine["repo"], "Ravino/voicego-engine-rhvoice")
+        self.assertEqual(rhvoice_engine["ref"], "v0.1.0")
         self.assertEqual(
-            classic_art["sha256"],
-            "08b56656b6ea1b39baca3ce74a32c2cc6e3a690a7349a6f62aa1524e2498c2bb",
-        )
-        self.assertEqual(classic_art["size"], 1158638)
-        self.assertNotIn("needs_pin", classic_art)
-        self.assertEqual(
-            [inp["id"] for inp in classic["inputs"]],
-            ["espeak-debian", "espeak-orig"],
+            rhvoice_engine["build_recipe_id"], "rhvoice-engine-release-v1"
         )
         self.assertEqual(
-            [inp["target"] for inp in classic["inputs"]],
-            ["source/debian", "source"],
+            [art["arch"] for art in rhvoice_engine["expected_artifacts"]],
+            ["amd64", "arm64"],
         )
-        native = by_id["espeak-native-source"]
-        self.assertEqual(native["kind"], "source")
-        self.assertEqual(native["ref"], "1.48.15")
-        self.assertEqual(native["watched"], "debian")
-        self.assertEqual(
-            [inp["id"] for inp in native["inputs"]],
-            ["espeak-debian", "espeak-orig"],
-        )
-        self.assertEqual(native["expected_artifacts"], [])
-        rhvoice = by_id["rhvoice-data"]
-        self.assertEqual(rhvoice["repo"], "RHVoice/RHVoice")
-        self.assertEqual(rhvoice["ref"], "1.18.5")
-        self.assertEqual(rhvoice["build_recipe_id"], "rhvoice-data-build-v1")
-        self.assertEqual(rhvoice["artifact_source"], "built")
+        rhvoice = by_id["rhvoice-voice-packs"]
+        self.assertEqual(rhvoice["repo"], "Ravino/voicego-engine-rhvoice")
+        self.assertEqual(rhvoice["ref"], "voicepacks-v1")
+        self.assertEqual(rhvoice["build_recipe_id"], "rhvoice-voice-pack-release-v1")
+        self.assertEqual(rhvoice["artifact_source"], "upstream")
         self.assertEqual(len(rhvoice["expected_artifacts"]), 19)
-        self.assertEqual(len(rhvoice["inputs"]), 19)
+        self.assertNotIn("inputs", rhvoice)
         self.assertEqual(
             [art["id"] for art in rhvoice["expected_artifacts"]],
             sorted(art["id"] for art in rhvoice["expected_artifacts"]),
         )
-        self.assertIn("rhvoice-lang-ru", [art["id"] for art in rhvoice["expected_artifacts"]])
-        self.assertIn("rhvoice-voice-irina", [art["id"] for art in rhvoice["expected_artifacts"]])
+        rhvoice_by_id = {art["id"]: art for art in rhvoice["expected_artifacts"]}
+        self.assertEqual(
+            rhvoice_by_id["rhvoice-voice-irina"],
+            {
+                "archive": "rhvoice-voice-irina-1.0.0.tar.gz",
+                "id": "rhvoice-voice-irina",
+                "sha256": "02389c8136dff396ae25e243d0effbef71a8aaa02e042dcc4baece0577c3be1f",
+                "size": 12252547,
+                "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-irina-1.0.0.tar.gz",
+            },
+        )
+        self.assertIn("rhvoice-lang-ru", rhvoice_by_id)
         for art in rhvoice["expected_artifacts"]:
             self.assertNotIn("needs_pin", art)
             self.assertTrue(art["archive"].endswith("-1.0.0.tar.gz"))
-        for art in classic["expected_artifacts"]:
-            self.assertNotIn("needs_pin", art)
-            self.assertTrue(art["archive"].endswith("-1.0.1.tar.gz"))
-        source_art = by_id["rhvoice-source"]["expected_artifacts"][0]
-        self.assertEqual(source_art["size"], 40)
-        self.assertEqual(len(source_art["sha256"]), 64)
-        self.assertEqual(
-            [inp["id"] for inp in by_id["rhvoice-source"]["inputs"]],
-            ["ccache-cmake", "rhvoice-source", "sanitizers-cmake"],
-        )
+
 
     def test_built_artifacts_and_debian_watch_validation(self) -> None:
         built = make_entry(
-            id="espeak-data",
+            id="sample-debian-data",
             kind="data",
-            repo="debian/espeak",
-            ref="1.48.04",
-            source_url="https://tracker.debian.org/pkg/espeak",
+            repo="debian/sample",
+            ref="1.0.0",
+            source_url="https://tracker.debian.org/pkg/sample",
             watched="debian",
             artifact_source="built",
-            build_recipe_id="espeak-classic-data-build-v1",
+            build_recipe_id="sample-debian-build-v1",
             expected_artifacts=[
                 {
-                    "id": "espeak-data",
-                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "id": "sample-debian-data",
+                    "archive": "sample-debian-data-1.0.0.tar.gz",
                     "sha256": None,
                     "size": None,
                     "needs_pin": True,
@@ -860,7 +839,7 @@ class ValidateTests(unittest.TestCase):
         cases = [
             (
                 "debian repo",
-                make_lock({**built, "repo": "espeak/espeak"}),
+                make_lock({**built, "repo": "sample/sample"}),
                 "debian/<source-package>",
             ),
             (
@@ -879,7 +858,7 @@ class ValidateTests(unittest.TestCase):
                     {
                         **built,
                         "expected_artifacts": [
-                            {"id": "espeak-data", "needs_pin": True}
+                            {"id": "sample-debian-data", "needs_pin": True}
                         ],
                     }
                 ),
@@ -892,7 +871,7 @@ class ValidateTests(unittest.TestCase):
                         **built,
                         "expected_artifacts": [
                             {
-                                "id": "espeak-data",
+                                "id": "sample-debian-data",
                                 "archive": "a.tar.gz",
                                 "sha256": SHA_A,
                                 "size": 1,
@@ -920,7 +899,7 @@ class ValidateTests(unittest.TestCase):
                     {
                         **built,
                         "expected_artifacts": [
-                            {"id": "espeak-data", "archive": "a.tar.gz", "size": 1}
+                            {"id": "sample-debian-data", "archive": "a.tar.gz", "size": 1}
                         ],
                     }
                 ),
@@ -1137,7 +1116,7 @@ class ValidateTests(unittest.TestCase):
             with contextlib.redirect_stderr(stderr):
                 code = pu.main(["validate", "--lock", str(path), "--require-pinned"])
             self.assertEqual(code, 1)
-            self.assertIn("input needs pin: piper-models:aleksandr", stderr.getvalue())
+            self.assertIn("input needs pin: piper-voice-packs:aleksandr", stderr.getvalue())
 
     def test_validate_cli_require_pinned(self) -> None:
         pending_doc = make_lock(
@@ -1454,10 +1433,10 @@ class ValidateTests(unittest.TestCase):
 
 class WatchTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.amy = artifact("en_US-amy-low", "vits-piper-en_US-amy-low.tar.bz2", SHA_A, 67095344)
+        self.amy = artifact("en_US-amy-low", "en_US-amy-low-1.1.0.tar.gz", SHA_A, 67095344)
         self.irina = artifact(
             "ru_RU-irina-medium",
-            "vits-piper-ru_RU-irina-medium.tar.bz2",
+            "ru_RU-irina-medium-1.1.0.tar.gz",
             SHA_B,
             67153308,
         )
@@ -1465,23 +1444,23 @@ class WatchTests(unittest.TestCase):
             expected_artifacts=[self.amy, self.irina], track_latest=False
         )
         self.piper_url = (
-            "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/tts-models"
+            "https://api.github.com/repos/Ravino/voicego-engine-piper/releases/tags/voicepacks-v1"
         )
 
     def test_pinned_release_assets_unchanged_and_headers(self) -> None:
         observed = [
-            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("en_US-amy-low-1.1.0.tar.gz", self.amy),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
         ]
-        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        fetcher = FakeFetcher({self.piper_url: release_payload("voicepacks-v1", observed)})
         report = pu.watch_lock(
             make_lock(self.piper), token="secret-token", fetcher=fetcher
         )
         self.assertFalse(report["changed"])
         entry = report["entries"][0]
-        self.assertEqual(entry["id"], "piper-models")
-        self.assertEqual(entry["locked_ref"], "tts-models")
-        self.assertEqual(entry["observed_ref"], "tts-models")
+        self.assertEqual(entry["id"], "piper-voice-packs")
+        self.assertEqual(entry["locked_ref"], "voicepacks-v1")
+        self.assertEqual(entry["observed_ref"], "voicepacks-v1")
         self.assertFalse(entry["changed"])
         self.assertEqual(entry["assets_added"], [])
         self.assertEqual(entry["assets_removed"], [])
@@ -1495,18 +1474,18 @@ class WatchTests(unittest.TestCase):
 
     def test_auth_headers_not_sent_to_non_github_hosts(self) -> None:
         debian = make_entry(
-            id="espeak-data",
+            id="sample-debian-data",
             kind="data",
-            repo="debian/espeak",
-            ref="1.48.04",
-            source_url="https://tracker.debian.org/pkg/espeak",
+            repo="debian/sample",
+            ref="1.0.0",
+            source_url="https://tracker.debian.org/pkg/sample",
             watched="debian",
             artifact_source="built",
-            build_recipe_id="espeak-classic-data-build-v1",
+            build_recipe_id="sample-debian-build-v1",
             expected_artifacts=[
                 {
-                    "id": "espeak-data",
-                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "id": "sample-debian-data",
+                    "archive": "sample-debian-data-1.0.0.tar.gz",
                     "sha256": None,
                     "size": None,
                     "needs_pin": True,
@@ -1514,21 +1493,22 @@ class WatchTests(unittest.TestCase):
             ],
         )
         rhvoice = make_entry(
-            id="rhvoice-source",
-            kind="source",
-            repo="RHVoice/RHVoice",
-            ref="1.18.5",
-            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            id="rhvoice-voice-packs",
+            kind="data",
+            repo="Ravino/voicego-engine-rhvoice",
+            ref="voicepacks-v1",
+            source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+            build_recipe_id="rhvoice-voice-pack-release-v1",
         )
-        debian_url = "https://sources.debian.org/api/src/espeak/"
-        github_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        debian_url = "https://sources.debian.org/api/src/sample/"
+        github_url = "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
         fetcher = FakeFetcher(
             {
                 debian_url: {
-                    "package": "espeak",
-                    "versions": [{"version": "1.48.04+dfsg-5"}],
+                    "package": "sample",
+                    "versions": [{"version": "1.0.0+dfsg-5"}],
                 },
-                github_url: release_payload("1.18.5"),
+                github_url: release_payload("voicepacks-v1"),
             }
         )
         report = pu.watch_lock(
@@ -1618,17 +1598,18 @@ class WatchTests(unittest.TestCase):
 
     def test_release_latest_change_detection(self) -> None:
         rhvoice = make_entry(
-            id="rhvoice-source",
-            kind="source",
-            repo="RHVoice/RHVoice",
-            ref="1.18.5",
-            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            id="rhvoice-voice-packs",
+            kind="data",
+            repo="Ravino/voicego-engine-rhvoice",
+            ref="voicepacks-v1",
+            source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+            build_recipe_id="rhvoice-voice-pack-release-v1",
         )
-        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        url = "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
         fetcher = FakeFetcher(
             {
                 url: release_payload(
-                    "1.19.0",
+                    "voicepacks-v2",
                     [
                         {
                             "name": "fdroid.txt",
@@ -1642,53 +1623,53 @@ class WatchTests(unittest.TestCase):
         report = pu.watch_lock(make_lock(rhvoice), fetcher=fetcher)
         self.assertTrue(report["changed"])
         entry = report["entries"][0]
-        self.assertEqual(entry["observed_ref"], "1.19.0")
+        self.assertEqual(entry["observed_ref"], "voicepacks-v2")
         self.assertTrue(entry["changed"])
         self.assertEqual(entry["assets_added"], [])
         self.assertEqual(fetcher.calls[0][0], url)
 
-        same = FakeFetcher({url: release_payload("1.18.5")})
+        same = FakeFetcher({url: release_payload("voicepacks-v1")})
         report = pu.watch_lock(make_lock(rhvoice), fetcher=same)
         self.assertFalse(report["changed"])
-        self.assertEqual(report["entries"][0]["observed_ref"], "1.18.5")
+        self.assertEqual(report["entries"][0]["observed_ref"], "voicepacks-v1")
 
     def test_pinned_release_asset_added_removed_changed(self) -> None:
         observed = [
             observed_asset(
-                "vits-piper-ru_RU-irina-medium.tar.bz2",
+                "ru_RU-irina-medium-1.1.0.tar.gz",
                 self.irina,
                 digest="sha256:" + "f" * 64,
             ),
             {
-                "name": "vits-piper-extra.tar.bz2",
-                "browser_download_url": "https://github.com/x/vits-piper-extra.tar.bz2",
+                "name": "uncurated-extra-1.1.0.tar.gz",
+                "browser_download_url": "https://github.com/x/uncurated-extra-1.1.0.tar.gz",
                 "size": 5,
                 "digest": "sha256:" + "e" * 64,
             },
         ]
-        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        fetcher = FakeFetcher({self.piper_url: release_payload("voicepacks-v1", observed)})
         report = pu.watch_lock(make_lock(self.piper), fetcher=fetcher)
         entry = report["entries"][0]
         self.assertTrue(report["changed"])
         self.assertTrue(entry["changed"])
-        self.assertEqual(entry["assets_added"], ["vits-piper-extra.tar.bz2"])
-        self.assertEqual(entry["assets_removed"], ["vits-piper-en_US-amy-low.tar.bz2"])
+        self.assertEqual(entry["assets_added"], ["uncurated-extra-1.1.0.tar.gz"])
+        self.assertEqual(entry["assets_removed"], ["en_US-amy-low-1.1.0.tar.gz"])
         self.assertEqual(
-            entry["assets_changed"], ["vits-piper-ru_RU-irina-medium.tar.bz2"]
+            entry["assets_changed"], ["ru_RU-irina-medium-1.1.0.tar.gz"]
         )
 
         # Size and URL mutations are detected independently of the digest.
         size_changed = [
             observed_asset(
-                "vits-piper-en_US-amy-low.tar.bz2", self.amy, size=self.amy["size"] + 1
+                "en_US-amy-low-1.1.0.tar.gz", self.amy, size=self.amy["size"] + 1
             ),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
         ]
         entry = pu.watch_lock(
             make_lock(self.piper),
-            fetcher=FakeFetcher({self.piper_url: release_payload("tts-models", size_changed)}),
+            fetcher=FakeFetcher({self.piper_url: release_payload("voicepacks-v1", size_changed)}),
         )["entries"][0]
-        self.assertEqual(entry["assets_changed"], ["vits-piper-en_US-amy-low.tar.bz2"])
+        self.assertEqual(entry["assets_changed"], ["en_US-amy-low-1.1.0.tar.gz"])
 
     def test_pinned_only_asset_watch_ignores_extra_release_assets(self) -> None:
         entry = make_entry(
@@ -1697,17 +1678,17 @@ class WatchTests(unittest.TestCase):
             asset_watch="pinned-only",
         )
         extras = [
-            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("en_US-amy-low-1.1.0.tar.gz", self.amy),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
             {
-                "name": "vits-piper-uncurated-extra.tar.bz2",
+                "name": "uncurated-extra-1.1.0.tar.gz",
                 "browser_download_url": "https://github.com/x/extra.tar.bz2",
                 "size": 5,
                 "digest": "sha256:" + "e" * 64,
             },
         ]
         fetcher = FakeFetcher(
-            {self.piper_url: release_payload("tts-models", extras)}
+            {self.piper_url: release_payload("voicepacks-v1", extras)}
         )
         report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
         result = report["entries"][0]
@@ -1723,19 +1704,19 @@ class WatchTests(unittest.TestCase):
         report = pu.watch_lock(
             make_lock(entry),
             fetcher=FakeFetcher(
-                {self.piper_url: release_payload("tts-models", removed)}
+                {self.piper_url: release_payload("voicepacks-v1", removed)}
             ),
         )
         result = report["entries"][0]
         self.assertTrue(report["changed"])
         self.assertEqual(result["assets_added"], [])
         self.assertEqual(
-            result["assets_removed"], ["vits-piper-ru_RU-irina-medium.tar.bz2"]
+            result["assets_removed"], ["ru_RU-irina-medium-1.1.0.tar.gz"]
         )
 
         mutated = [
             observed_asset(
-                "vits-piper-en_US-amy-low.tar.bz2",
+                "en_US-amy-low-1.1.0.tar.gz",
                 self.amy,
                 digest="sha256:" + "f" * 64,
             ),
@@ -1745,13 +1726,13 @@ class WatchTests(unittest.TestCase):
         result = pu.watch_lock(
             make_lock(entry),
             fetcher=FakeFetcher(
-                {self.piper_url: release_payload("tts-models", mutated)}
+                {self.piper_url: release_payload("voicepacks-v1", mutated)}
             ),
         )["entries"][0]
         self.assertTrue(result["changed"])
         self.assertEqual(result["assets_added"], [])
         self.assertEqual(
-            result["assets_changed"], ["vits-piper-en_US-amy-low.tar.bz2"]
+            result["assets_changed"], ["en_US-amy-low-1.1.0.tar.gz"]
         )
 
     def test_release_commit_verification(self) -> None:
@@ -1761,15 +1742,15 @@ class WatchTests(unittest.TestCase):
             commit=COMMIT_A,
         )
         observed = [
-            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("en_US-amy-low-1.1.0.tar.gz", self.amy),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
         ]
         ref_url = (
-            "https://api.github.com/repos/k2-fsa/sherpa-onnx/git/ref/tags/tts-models"
+            "https://api.github.com/repos/Ravino/voicego-engine-piper/git/ref/tags/voicepacks-v1"
         )
         fetcher = FakeFetcher(
             {
-                self.piper_url: release_payload("tts-models", observed),
+                self.piper_url: release_payload("voicepacks-v1", observed),
                 ref_url: tag_ref_payload(COMMIT_A),
             }
         )
@@ -1781,7 +1762,7 @@ class WatchTests(unittest.TestCase):
 
         moved = FakeFetcher(
             {
-                self.piper_url: release_payload("tts-models", observed),
+                self.piper_url: release_payload("voicepacks-v1", observed),
                 ref_url: tag_ref_payload(COMMIT_B),
             }
         )
@@ -1794,7 +1775,7 @@ class WatchTests(unittest.TestCase):
 
         missing = FakeFetcher(
             {
-                self.piper_url: release_payload("tts-models", observed),
+                self.piper_url: release_payload("voicepacks-v1", observed),
                 ref_url: pu.UpstreamNotFoundError("GitHub API HTTP 404 for x"),
             }
         )
@@ -1806,17 +1787,17 @@ class WatchTests(unittest.TestCase):
     def test_commit_pinned_source_watch_uses_commit_api(self) -> None:
         commit = COMMIT_A
         entry = make_entry(
-            id="piper-streaming-source",
+            id="sample-source",
             kind="source",
-            repo="Ravino/voicego",
+            repo="example/sample",
             ref=commit,
             commit=commit,
-            source_url=f"https://github.com/Ravino/voicego/commit/{commit}",
+            source_url=f"https://github.com/example/sample/commit/{commit}",
             watched="releases",
             track_latest=False,
             expected_artifacts=[],
         )
-        url = f"https://api.github.com/repos/Ravino/voicego/commits/{commit}"
+        url = f"https://api.github.com/repos/example/sample/commits/{commit}"
         fetcher = FakeFetcher({url: {"sha": commit, "commit": {"message": "source"}}})
         report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
         self.assertEqual(report["errors"], 0)
@@ -1849,7 +1830,7 @@ class WatchTests(unittest.TestCase):
                     make_lock(entry), fetcher=FakeFetcher({url: payload})
                 )
                 self.assertEqual(report["errors"], 1)
-                self.assertEqual(report["error_entries"], ["piper-streaming-source"])
+                self.assertEqual(report["error_entries"], ["sample-source"])
                 self.assertEqual(report["entries"][0]["status"], "error")
 
     def test_repo_lock_watch_is_clean_with_mocked_upstreams(self) -> None:
@@ -2140,53 +2121,53 @@ class WatchTests(unittest.TestCase):
 
     def test_debian_watch_selects_highest_upstream_version(self) -> None:
         entry = make_entry(
-            id="espeak-data",
+            id="sample-debian-data",
             kind="data",
-            repo="debian/espeak",
-            ref="1.48.04",
-            source_url="https://tracker.debian.org/pkg/espeak",
+            repo="debian/sample",
+            ref="1.0.0",
+            source_url="https://tracker.debian.org/pkg/sample",
             watched="debian",
             artifact_source="built",
-            build_recipe_id="espeak-classic-data-build-v1",
+            build_recipe_id="sample-debian-build-v1",
             expected_artifacts=[
                 {
-                    "id": "espeak-data",
-                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "id": "sample-debian-data",
+                    "archive": "sample-debian-data-1.0.0.tar.gz",
                     "sha256": None,
                     "size": None,
                     "needs_pin": True,
                 }
             ],
         )
-        url = "https://sources.debian.org/api/src/espeak/"
+        url = "https://sources.debian.org/api/src/sample/"
         payload = {
-            "package": "espeak",
+            "package": "sample",
             "versions": [
-                {"version": "1.48.04+dfsg-5", "suites": ["oldoldstable"]},
-                {"version": "1.48.15+dfsg-4", "suites": ["sid"]},
-                {"version": "1.48.15+dfsg-3", "suites": ["trixie"]},
-                {"version": "1.48.9+dfsg-1", "suites": ["old"]},
+                {"version": "1.0.0+dfsg-5", "suites": ["oldoldstable"]},
+                {"version": "1.0.9+dfsg-4", "suites": ["sid"]},
+                {"version": "1.0.9+dfsg-3", "suites": ["trixie"]},
+                {"version": "1.0.4+dfsg-1", "suites": ["old"]},
             ],
         }
         fetcher = FakeFetcher({url: payload})
         report = pu.watch_lock(make_lock(entry), fetcher=fetcher)
         result = report["entries"][0]
-        self.assertEqual(result["observed_ref"], "1.48.15")
+        self.assertEqual(result["observed_ref"], "1.0.9")
         self.assertTrue(result["changed"])
-        self.assertEqual(result["needs_pin_artifacts"], ["espeak-data"])
+        self.assertEqual(result["needs_pin_artifacts"], ["sample-debian-data"])
         self.assertEqual(fetcher.calls[0][0], url)
 
         same = FakeFetcher(
-            {url: {"package": "espeak", "versions": [{"version": "1.48.04+dfsg-9"}]}}
+            {url: {"package": "sample", "versions": [{"version": "1.0.0+dfsg-9"}]}}
         )
         report = pu.watch_lock(make_lock(entry), fetcher=same)
-        self.assertEqual(report["entries"][0]["observed_ref"], "1.48.04")
+        self.assertEqual(report["entries"][0]["observed_ref"], "1.0.0")
         self.assertFalse(report["changed"])
 
-        bad = FakeFetcher({url: {"package": "espeak", "versions": [{"version": "dsfsg"}]}})
+        bad = FakeFetcher({url: {"package": "sample", "versions": [{"version": "dsfsg"}]}})
         report = pu.watch_lock(make_lock(entry), fetcher=bad)
         self.assertEqual(report["errors"], 1)
-        self.assertEqual(report["error_entries"], ["espeak-data"])
+        self.assertEqual(report["error_entries"], ["sample-debian-data"])
         result = report["entries"][0]
         self.assertEqual(result["status"], "error")
         self.assertIn("error", result)
@@ -2194,27 +2175,27 @@ class WatchTests(unittest.TestCase):
 
     def test_built_entry_watches_ref_but_skips_asset_compare(self) -> None:
         pending = {
-            "id": "rhvoice-lang-ru",
-            "archive": "rhvoice-lang-ru-1.0.0.tar.gz",
+            "id": "sample-data",
+            "archive": "sample-data-1.0.0.tar.gz",
             "sha256": None,
             "size": None,
             "needs_pin": True,
         }
         entry = make_entry(
-            id="rhvoice-data",
+            id="sample-built-data",
             kind="data",
-            repo="RHVoice/RHVoice",
-            ref="1.18.5",
-            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            repo="example/sample",
+            ref="1.0.0",
+            source_url="https://github.com/example/sample/releases/tag/1.0.0",
             artifact_source="built",
-            build_recipe_id="rhvoice-data-build-v1",
+            build_recipe_id="sample-build-v1",
             expected_artifacts=[pending],
         )
-        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
+        url = "https://api.github.com/repos/example/sample/releases/latest"
         fetcher = FakeFetcher(
             {
                 url: release_payload(
-                    "1.18.5",
+                    "1.0.0",
                     [
                         {
                             "name": "fdroid.txt",
@@ -2232,12 +2213,12 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(result["assets_added"], [])
         self.assertEqual(result["assets_removed"], [])
         self.assertEqual(result["assets_changed"], [])
-        self.assertEqual(result["needs_pin_artifacts"], ["rhvoice-lang-ru"])
+        self.assertEqual(result["needs_pin_artifacts"], ["sample-data"])
 
-        newer = FakeFetcher({url: release_payload("1.19.0")})
+        newer = FakeFetcher({url: release_payload("1.1.0")})
         report = pu.watch_lock(make_lock(entry), fetcher=newer)
         self.assertTrue(report["changed"])
-        self.assertEqual(report["entries"][0]["observed_ref"], "1.19.0")
+        self.assertEqual(report["entries"][0]["observed_ref"], "1.1.0")
 
     def test_invalid_lock_is_rejected_before_network(self) -> None:
         fetcher = FakeFetcher({})
@@ -2253,7 +2234,7 @@ class WatchTests(unittest.TestCase):
             ),
         )
         self.assertEqual(report["errors"], 1)
-        self.assertEqual(report["error_entries"], ["piper-models"])
+        self.assertEqual(report["error_entries"], ["piper-voice-packs"])
         result = report["entries"][0]
         self.assertEqual(result["status"], "error")
         self.assertIn("HTTP 403", result["error"])
@@ -2269,11 +2250,11 @@ class WatchTests(unittest.TestCase):
         malformed_payloads: list[tuple[str, object]] = [
             ("not object", []),
             ("missing tag", {"assets": []}),
-            ("assets not list", {"tag_name": "tts-models", "assets": {}}),
-            ("asset not object", {"tag_name": "tts-models", "assets": ["x"]}),
+            ("assets not list", {"tag_name": "voicepacks-v1", "assets": {}}),
+            ("asset not object", {"tag_name": "voicepacks-v1", "assets": ["x"]}),
             (
                 "asset missing name",
-                {"tag_name": "tts-models", "assets": [{"browser_download_url": "x"}]},
+                {"tag_name": "voicepacks-v1", "assets": [{"browser_download_url": "x"}]},
             ),
         ]
         for name, payload in malformed_payloads:
@@ -2316,70 +2297,75 @@ class WatchTests(unittest.TestCase):
 
     def test_per_entry_error_isolation_and_partial_report(self) -> None:
         rhvoice = make_entry(
-            id="rhvoice-source",
-            kind="source",
-            repo="RHVoice/RHVoice",
-            ref="1.18.5",
-            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            id="rhvoice-voice-packs",
+            kind="data",
+            repo="Ravino/voicego-engine-rhvoice",
+            ref="voicepacks-v1",
+            source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+            build_recipe_id="rhvoice-voice-pack-release-v1",
             expected_artifacts=[],
         )
-        newfon = make_entry(
-            id="newfon-source",
-            kind="source",
-            repo="nikkov199525/newfon",
-            ref="V2026.10.26",
-            source_url="https://github.com/nikkov199525/newfon/releases/tag/V2026.10.26",
+        espeak = make_entry(
+            id="espeak-voice-packs",
+            kind="data",
+            repo="Ravino/voicego-engine-espeak",
+            ref="voicepacks-v1",
+            source_url="https://github.com/Ravino/voicego-engine-espeak/releases/tag/voicepacks-v1",
+            build_recipe_id="espeak-voice-pack-release-v1",
             expected_artifacts=[],
         )
-        rhvoice_url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
-        newfon_url = "https://api.github.com/repos/nikkov199525/newfon/releases/latest"
+        rhvoice_url = "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
+        espeak_url = "https://api.github.com/repos/Ravino/voicego-engine-espeak/releases/latest"
         fetcher = FakeFetcher(
             {
                 self.piper_url: pu.UpstreamError("GitHub API HTTP 500 for x"),
-                rhvoice_url: release_payload("1.19.0"),
-                newfon_url: release_payload("V2026.10.26"),
+                rhvoice_url: release_payload("voicepacks-v2"),
+                espeak_url: release_payload("voicepacks-v1"),
             }
         )
         report = pu.watch_lock(
-            make_lock(self.piper, rhvoice, newfon), fetcher=fetcher
+            make_lock(self.piper, rhvoice, espeak), fetcher=fetcher
         )
         self.assertTrue(report["changed"])
         self.assertEqual(report["errors"], 1)
-        self.assertEqual(report["error_entries"], ["piper-models"])
+        self.assertEqual(report["error_entries"], ["piper-voice-packs"])
         self.assertEqual(
             [entry["id"] for entry in report["entries"]],
-            ["newfon-source", "piper-models", "rhvoice-source"],
+            ["espeak-voice-packs", "piper-voice-packs", "rhvoice-voice-packs"],
         )
         by_id = {entry["id"]: entry for entry in report["entries"]}
-        self.assertEqual(by_id["piper-models"]["status"], "error")
-        self.assertIn("HTTP 500", by_id["piper-models"]["error"])
-        self.assertEqual(by_id["newfon-source"]["status"], "ok")
-        self.assertFalse(by_id["newfon-source"]["changed"])
-        self.assertEqual(by_id["rhvoice-source"]["status"], "ok")
-        self.assertTrue(by_id["rhvoice-source"]["changed"])
-        self.assertEqual(by_id["rhvoice-source"]["observed_ref"], "1.19.0")
+        self.assertEqual(by_id["piper-voice-packs"]["status"], "error")
+        self.assertIn("HTTP 500", by_id["piper-voice-packs"]["error"])
+        self.assertEqual(by_id["espeak-voice-packs"]["status"], "ok")
+        self.assertFalse(by_id["espeak-voice-packs"]["changed"])
+        self.assertEqual(by_id["rhvoice-voice-packs"]["status"], "ok")
+        self.assertTrue(by_id["rhvoice-voice-packs"]["changed"])
+        self.assertEqual(by_id["rhvoice-voice-packs"]["observed_ref"], "voicepacks-v2")
         self.assertEqual(
             [url for url, _ in fetcher.calls],
-            [newfon_url, self.piper_url, rhvoice_url],
+            [espeak_url, self.piper_url, rhvoice_url],
         )
 
     def test_entry_selection(self) -> None:
         rhvoice = make_entry(
-            id="rhvoice-source",
-            kind="source",
-            repo="RHVoice/RHVoice",
-            ref="1.18.5",
-            source_url="https://github.com/RHVoice/RHVoice/releases/tag/1.18.5",
+            id="rhvoice-voice-packs",
+            kind="data",
+            repo="Ravino/voicego-engine-rhvoice",
+            ref="voicepacks-v1",
+            source_url="https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+            build_recipe_id="rhvoice-voice-pack-release-v1",
             expected_artifacts=[],
         )
-        url = "https://api.github.com/repos/RHVoice/RHVoice/releases/latest"
-        fetcher = FakeFetcher({url: release_payload("1.18.5")})
+        url = "https://api.github.com/repos/Ravino/voicego-engine-rhvoice/releases/latest"
+        fetcher = FakeFetcher({url: release_payload("voicepacks-v1")})
         report = pu.watch_lock(
             make_lock(self.piper, rhvoice),
             fetcher=fetcher,
-            entry_ids=["rhvoice-source"],
+            entry_ids=["rhvoice-voice-packs"],
         )
-        self.assertEqual([entry["id"] for entry in report["entries"]], ["rhvoice-source"])
+        self.assertEqual(
+            [entry["id"] for entry in report["entries"]], ["rhvoice-voice-packs"]
+        )
         self.assertEqual([call[0] for call in fetcher.calls], [url])
         with self.assertRaises(pu.LockError):
             pu.watch_lock(
@@ -2428,20 +2414,20 @@ class WatchTests(unittest.TestCase):
 
     def test_output_is_deterministic_json_and_markdown(self) -> None:
         observed = [
-            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("en_US-amy-low-1.1.0.tar.gz", self.amy),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
             {
-                "name": "vits-piper-extra.tar.bz2",
+                "name": "uncurated-extra-1.1.0.tar.gz",
                 "browser_download_url": "https://github.com/x/extra.tar.bz2",
                 "size": 1,
             },
         ]
         lock = make_lock(self.piper)
-        fetcher = FakeFetcher({self.piper_url: release_payload("tts-models", observed)})
+        fetcher = FakeFetcher({self.piper_url: release_payload("voicepacks-v1", observed)})
         report = pu.watch_lock(lock, fetcher=fetcher)
         report2 = pu.watch_lock(
             lock,
-            fetcher=FakeFetcher({self.piper_url: release_payload("tts-models", observed)}),
+            fetcher=FakeFetcher({self.piper_url: release_payload("voicepacks-v1", observed)}),
         )
         json_text = pu.render_watch_json(report)
         self.assertEqual(json_text, pu.render_watch_json(report2))
@@ -2449,21 +2435,21 @@ class WatchTests(unittest.TestCase):
         parsed = json.loads(json_text)
         self.assertEqual(parsed["schema_version"], 1)
         self.assertTrue(parsed["changed"])
-        self.assertEqual(list(parsed["entries"][0]["assets_added"]), ["vits-piper-extra.tar.bz2"])
+        self.assertEqual(list(parsed["entries"][0]["assets_added"]), ["uncurated-extra-1.1.0.tar.gz"])
         md_text = pu.render_summary_md(report)
         self.assertEqual(md_text, pu.render_summary_md(report2))
         self.assertIn("# Plugin upstream watch", md_text)
         self.assertIn("- Changed: yes", md_text)
-        self.assertIn("### piper-models", md_text)
+        self.assertIn("### piper-voice-packs", md_text)
         self.assertIn(
-            '- assets_added: `["vits-piper-extra.tar.bz2"]`', md_text
+            '- assets_added: `["uncurated-extra-1.1.0.tar.gz"]`', md_text
         )
-        self.assertIn("- observed_ref: `tts-models`", md_text)
+        self.assertIn("- observed_ref: `voicepacks-v1`", md_text)
 
     def test_summary_markdown_truncates_and_sanitizes_untrusted_strings(self) -> None:
         assets = []
         for index in range(15):
-            name = f"vits-piper-extra-{index:02d}.tar.bz2"
+            name = f"extra-{index:02d}.tar.bz2"
             if index == 0:
                 name = "evil`</code>\n<script>alert(1)</script>@everyone" + "x" * 200
             assets.append(
@@ -2477,7 +2463,7 @@ class WatchTests(unittest.TestCase):
         report = pu.watch_lock(
             make_lock(self.piper),
             fetcher=FakeFetcher(
-                {self.piper_url: release_payload("tts-models", assets)}
+                {self.piper_url: release_payload("voicepacks-v1", assets)}
             ),
         )
         md_text = pu.render_summary_md(report)
@@ -2532,18 +2518,18 @@ class WatchTests(unittest.TestCase):
 
     def test_summary_truncates_long_id_and_input_lists(self) -> None:
         entry = make_entry(
-            id="espeak-data",
+            id="sample-debian-data",
             kind="data",
-            repo="debian/espeak",
-            ref="1.48.04",
-            source_url="https://tracker.debian.org/pkg/espeak",
+            repo="debian/sample",
+            ref="1.0.0",
+            source_url="https://tracker.debian.org/pkg/sample",
             watched="debian",
             artifact_source="built",
-            build_recipe_id="espeak-classic-data-build-v1",
+            build_recipe_id="sample-debian-build-v1",
             expected_artifacts=[
                 {
-                    "id": "espeak-data",
-                    "archive": "espeak-data-1.0.0.tar.gz",
+                    "id": "sample-debian-data",
+                    "archive": "sample-debian-data-1.0.0.tar.gz",
                     "sha256": None,
                     "size": None,
                     "needs_pin": True,
@@ -2554,9 +2540,9 @@ class WatchTests(unittest.TestCase):
             make_lock(entry),
             fetcher=FakeFetcher(
                 {
-                    "https://sources.debian.org/api/src/espeak/": {
-                        "package": "espeak",
-                        "versions": [{"version": "1.48.04+dfsg-1"}],
+                    "https://sources.debian.org/api/src/sample/": {
+                        "package": "sample",
+                        "versions": [{"version": "1.0.0+dfsg-1"}],
                     }
                 }
             ),
@@ -2564,13 +2550,13 @@ class WatchTests(unittest.TestCase):
         md_text = pu.render_summary_md(report)
         self.assertIn("- Pending pins: 1", md_text)
         self.assertIn("## Pending pins", md_text)
-        self.assertIn("espeak-data:espeak-data", md_text)
-        self.assertIn('- needs_pin_artifacts: `["espeak-data"]`', md_text)
+        self.assertIn("sample-debian-data:sample-debian-data", md_text)
+        self.assertIn('- needs_pin_artifacts: `["sample-debian-data"]`', md_text)
 
     def test_watch_cli_writes_outputs_and_handles_errors(self) -> None:
         observed = [
-            observed_asset("vits-piper-en_US-amy-low.tar.bz2", self.amy),
-            observed_asset("vits-piper-ru_RU-irina-medium.tar.bz2", self.irina),
+            observed_asset("en_US-amy-low-1.1.0.tar.gz", self.amy),
+            observed_asset("ru_RU-irina-medium-1.1.0.tar.gz", self.irina),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2582,7 +2568,7 @@ class WatchTests(unittest.TestCase):
             out_path = root / "build" / "upstreams-watch" / "diff.json"
             md_path = root / "build" / "upstreams-watch" / "summary.md"
             fetcher = FakeFetcher(
-                {self.piper_url: release_payload("tts-models", observed)}
+                {self.piper_url: release_payload("voicepacks-v1", observed)}
             )
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
@@ -2629,7 +2615,7 @@ class WatchTests(unittest.TestCase):
             self.assertIn("changed=no", stdout.getvalue())
             report = json.loads(error_out.read_text(encoding="utf-8"))
             self.assertEqual(report["errors"], 1)
-            self.assertEqual(report["error_entries"], ["piper-models"])
+            self.assertEqual(report["error_entries"], ["piper-voice-packs"])
             self.assertEqual(report["entries"][0]["status"], "error")
             self.assertIn("HTTP 500", report["entries"][0]["error"])
             self.assertIn("## Errors", error_md.read_text(encoding="utf-8"))
@@ -2667,16 +2653,16 @@ class WatchTests(unittest.TestCase):
                         "--out",
                         str(selected_out),
                         "--entry",
-                        "piper-models",
+                        "piper-voice-packs",
                     ],
                     fetcher=FakeFetcher(
-                        {self.piper_url: release_payload("tts-models", observed)}
+                        {self.piper_url: release_payload("voicepacks-v1", observed)}
                     ),
                 )
             self.assertEqual(code, 0)
             selected = json.loads(selected_out.read_text(encoding="utf-8"))
             self.assertEqual(
-                [entry["id"] for entry in selected["entries"]], ["piper-models"]
+                [entry["id"] for entry in selected["entries"]], ["piper-voice-packs"]
             )
 
 

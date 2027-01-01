@@ -12,8 +12,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -137,42 +135,6 @@ def write_engine_source(root: Path, engine: str, content: str) -> None:
     path = root / revisions.ENGINE_VERSION_SOURCES[engine][0]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-
-
-def make_espeak_bundle(
-    root: Path,
-    *,
-    revision: str,
-    version: str = "1.0.1",
-    arch: str = "amd64",
-    name_dir: Path | None = None,
-) -> Path:
-    directory = root if name_dir is None else name_dir
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "espeak.host-requirements.json").write_text(
-        json.dumps(host_requirements(arch)), encoding="utf-8"
-    )
-    files: dict[str, tuple[bytes, int]] = {
-        "voicego-engine-espeak": (b"#!/bin/sh\nexit 0\n", 0o755),
-        "espeak.example.toml": (b"# classic template\n", 0o644),
-        "espeak-LICENSE.txt": (b"GPLv3 text\n", 0o644),
-        "lib/libespeak.so.1": (b"fake libespeak\n", 0o644),
-    }
-    file_entries = {
-        name: {
-            "sha256": common.sha256_bytes(data),
-            "size": len(data),
-            "mode": f"{mode:04o}",
-        }
-        for name, (data, mode) in files.items()
-    }
-    manifest = metadata.manifest_metadata("espeak", version, revision, file_entries)
-    common.validate_manifest(manifest)
-    entries = [(name, data, mode) for name, (data, mode) in files.items()]
-    entries.append((builder.MANIFEST_NAME, common.canonical_json(manifest), 0o644))
-    archive = directory / f"espeak-{version}-linux-{arch}.tar.gz"
-    common.write_tar_gz(archive, entries)
-    return archive
 
 
 class PinsFileTest(unittest.TestCase):
@@ -678,90 +640,6 @@ class BuilderPinnedRevisionTest(unittest.TestCase):
                 common.CatalogError, "revision pins file not found"
             ):
                 self._run_builder(root, fixture, out_name="out", extra=[])
-
-    def test_prebuilt_espeak_bundle_revision_is_verified(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voicego-espeak-rev-") as raw:
-            root = Path(raw)
-            matching = make_espeak_bundle(root / "matching", revision=PIN_OLD)
-            staging = root / "staging"
-            staging.mkdir()
-            args = SimpleNamespace(espeak_bundle=[], espeak_legacy_dir=None)
-            result = builder.import_espeak_engine(
-                args,
-                arch="amd64",
-                revision=None,
-                signer=None,
-                staging_dir=staging,
-                source_archive=matching,
-                resolve_revision=lambda engine, version: (
-                    PIN_OLD if (engine, version) == ("espeak", "1.0.1") else ""
-                ),
-            )
-            self.assertEqual(result["version"], "1.0.1")
-            data, _ = common.read_archive(result["staged_path"])
-            manifest = json.loads(data["plugin.json"].decode("utf-8"))
-            self.assertEqual(manifest["source"]["revision"], PIN_OLD)
-
-            mismatched = make_espeak_bundle(root / "mismatched", revision=PIN_NEW)
-            with self.assertRaisesRegex(
-                common.CatalogError,
-                "plugin.json source.revision",
-            ) as ctx:
-                builder.import_espeak_engine(
-                    args,
-                    arch="amd64",
-                    revision=None,
-                    signer=None,
-                    staging_dir=staging,
-                    source_archive=mismatched,
-                    resolve_revision=lambda engine, version: PIN_OLD,
-                )
-            self.assertIn("resolved revision", str(ctx.exception))
-
-    def test_espeak_wrapper_receives_resolved_pin(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voicego-espeak-wrapper-") as raw:
-            root = Path(raw)
-            legacy = root / "legacy"
-            legacy.mkdir()
-            (legacy / "manifest.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "engine": "espeak",
-                        "plugin_version": "1.0.1",
-                        "files": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            archive = make_espeak_bundle(root / "wrapper-out", revision=PIN_OLD)
-            args = SimpleNamespace(
-                espeak_bundle=[],
-                espeak_legacy_dir=legacy,
-                espeak_wrapper=root / "wrapper.py",
-                repo=root,
-            )
-            calls: list[str] = []
-
-            def fake_wrapper(*_args: object, **kwargs: object) -> Path:
-                calls.append(str(kwargs["revision"]))
-                return archive
-
-            with mock.patch.object(
-                builder, "run_wrapper_espeak", side_effect=fake_wrapper
-            ):
-                result = builder.import_espeak_engine(
-                    args,
-                    arch="amd64",
-                    revision=None,
-                    signer=None,
-                    staging_dir=root / "staging",
-                    resolve_revision=lambda engine, version: (
-                        PIN_OLD if (engine, version) == ("espeak", "1.0.1") else ""
-                    ),
-                )
-            self.assertEqual(calls, [PIN_OLD])
-            self.assertEqual(result["version"], "1.0.1")
 
 
 if __name__ == "__main__":

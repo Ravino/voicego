@@ -1875,20 +1875,20 @@ jobs:
               manifest_engines = set(
                   json.loads(plan_path.read_text(encoding="utf-8")).get("data_manifest_engines") or []
               )
-          for engine, name, recipes in (
-              ("rhvoice", "rhvoice-data-manifest.json", ("rhvoice-voice-pack-release-v1", "rhvoice-data-build-v1")),
-              ("espeak", "espeak-data-manifest.json", ("espeak-voice-pack-release-v1", "espeak-classic-data-build-v1")),
-              ("espeak-ng", "espeak-ng-data-manifest.json", ("espeak-ng-data-build-v1",)),
-              ("newfon", "newfon-rulex-data-manifest.json", ("newfon-rulex-data-build-v1",)),
-              ("granit", "granit-voice-data-manifest.json", ("granit-voice-pack-release-v1",)),
-              ("lumen", "lumen-voice-data-manifest.json", ("lumen-voice-pack-release-v1",)),
-              ("vesper", "vesper-voice-data-manifest.json", ("vesper-voice-pack-release-v1",)),
-              ("zarya", "zarya-voice-data-manifest.json", ("zarya-voice-pack-release-v1",)),
-              ("kadet", "kadet-voice-data-manifest.json", ("kadet-voice-pack-release-v1",)),
-              ("largo", "largo-voice-data-manifest.json", ("largo-voice-pack-release-v1",)),
-              ("tremola", "tremola-voice-data-manifest.json", ("tremola-voice-pack-release-v1",)),
-              ("piper", "piper-data-manifest.json", ("piper-model-release-v1",)),
-              ("piper-streaming", "piper-streaming-data-manifest.json", ("piper-streaming-voice-pack-release-v1",)),
+          for engine, name, expected_recipe in (
+              ("rhvoice", "rhvoice-data-manifest.json", "rhvoice-voice-pack-release-v1"),
+              ("espeak", "espeak-data-manifest.json", "espeak-voice-pack-release-v1"),
+              ("espeak-ng", "espeak-ng-data-manifest.json", "espeak-ng-data-build-v1"),
+              ("newfon", "newfon-rulex-data-manifest.json", "newfon-rulex-data-build-v1"),
+              ("granit", "granit-voice-data-manifest.json", "granit-voice-pack-release-v1"),
+              ("lumen", "lumen-voice-data-manifest.json", "lumen-voice-pack-release-v1"),
+              ("vesper", "vesper-voice-data-manifest.json", "vesper-voice-pack-release-v1"),
+              ("zarya", "zarya-voice-data-manifest.json", "zarya-voice-pack-release-v1"),
+              ("kadet", "kadet-voice-data-manifest.json", "kadet-voice-pack-release-v1"),
+              ("largo", "largo-voice-data-manifest.json", "largo-voice-pack-release-v1"),
+              ("tremola", "tremola-voice-data-manifest.json", "tremola-voice-pack-release-v1"),
+              ("piper", "piper-data-manifest.json", "piper-model-release-v1"),
+              ("piper-streaming", "piper-streaming-data-manifest.json", "piper-streaming-voice-pack-release-v1"),
           ):
               if manifest_engines is not None and engine not in manifest_engines:
                   continue
@@ -1901,7 +1901,7 @@ jobs:
               if doc.get("schema_version") != 1:
                   fail(f"{engine} data manifest schema_version must be 1")
               recipe = doc.get("recipe", doc.get("build_recipe"))
-              if recipe not in recipes:
+              if recipe != expected_recipe:
                   fail(f"{engine} data manifest recipe mismatch")
               assets = doc.get("assets")
               if not isinstance(assets, list) or not assets:

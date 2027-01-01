@@ -35,19 +35,15 @@ unresolved `~` roots are skipped), and
 writes a managed drop-in `engines.d/<engine>.toml`; schema-2 plugins also
 install assets such as piper models and data assets. A root
 `[[engines.engine]]` stanza with
-the same name overrides the drop-in. Legacy `build_bundle.py` +
-`install-linux.sh` installers remain available for local source builds:
-classic espeak, espeak-ng, RHVoice and piper use schema-2 `plugin.json` and
-stage into
-private `plugins/<engine>/` directories with libraries in
+the same name overrides the drop-in. Local source builds use the per-engine
+`build_native.sh`/`build_bundle.py` pipeline with schema-2 `plugin.json` and
+stage into private `plugins/<engine>/` directories with libraries in
 `plugins/<engine>/lib/` and a flat relative activation symlink
-`plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`
-(newfon and the other external engines have no local source installer; they
-are built with `build_native.sh`/`build_bundle.py`); they generate the config and append
-enabled stanzas to the user `voicego.toml` directly and will be removed or
-replaced in a later phase. `make plugin-coexistence-test` checks cross-engine
-coexistence in a scratch tree. The same per-user plugin directory holds
-`newfon`. `voicegod` searches the per-user directory
+`plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`. The old
+`install-linux.sh` installers (classic espeak, espeak-ng, RHVoice, piper) and
+their coexistence/installer-contract helpers were removed in ADR-0024 Phase 5;
+catalog install and `build_bundle.py` remain the supported paths. The same
+per-user plugin directory holds `newfon`. `voicegod` searches the per-user directory
 `$XDG_DATA_HOME/voicego/plugins` (fallback
 `$HOME/.local/share/voicego/plugins`), `/usr/local/libexec/voicego` and
 `/usr/libexec/voicego`, in that order after an optional
@@ -134,10 +130,9 @@ tags).
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/rhvoice/<version>/voicego-engine-rhvoice`
   with flat activation symlink `.../plugins/voicego-engine-rhvoice` (managed
-  catalog install); the frozen legacy pre-1.1.0 installer stages
-  `.../plugins/rhvoice/voicego-engine-rhvoice` with private libs in
-  `.../plugins/rhvoice/lib/` and the same flat activation symlink (not in core
-  release packages)
+  catalog install; not in core release packages). Older published pre-1.1.0
+  bundles remain installable from the immutable catalog; the legacy installer
+  was removed in ADR-0024 Phase 5.
 - **Build tag:** `linux && rhvoice_real && cgo` (default build links a pure-Go
   stub for CI). Plugin version 1.1.0 links the pinned external static C ABI
   wrapper (`include/rhvoice_tts.h`, `libRHVoice_tts.a`) from
@@ -154,11 +149,12 @@ tags).
   `scripts/build_rhvoice_voice_assets.py`, recipe
   `rhvoice-voice-pack-release-v1`), `rhvoice-*` voice packages (Debian
   non-free / Ubuntu multiverse) or user data under `/usr/share/RHVoice` /
-  `--data-path`. The old native source / data recipes (`rhvoice-source-build-v1`,
-  `rhvoice-data-build-v1`) and `build_bundle_legacy.py`, `install-linux.sh`,
-  `install_contract_test.sh`, `scripts/build_rhvoice_native.sh` and
-  `scripts/build_rhvoice_data_assets.py` stay frozen for already-published
-  pre-1.1.0 versions.
+  `--data-path`. The old native source / data recipes
+  (`rhvoice-source-build-v1`, `rhvoice-data-build-v1`), `build_bundle_legacy.py`,
+  `install-linux.sh`, `install_contract_test.sh`,
+  `scripts/build_rhvoice_native.sh` and `scripts/build_rhvoice_data_assets.py`
+  were removed in ADR-0024 Phase 5; already-published pre-1.1.0 versions
+  remain installable from the immutable catalog.
 - **Source:** `cmd/voicego-engine-rhvoice/` (thin plugin), doc-comment
   `doc.go`; external engine repo `Ravino/voicego-engine-rhvoice`
 - **Reference example config:** `cmd/voicego-engine-rhvoice/rhvoice.example.toml`
@@ -218,10 +214,9 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/piper/<version>/voicego-engine-piper`
   with flat activation symlink `.../plugins/voicego-engine-piper` (managed
-  catalog install); the frozen legacy pre-1.2.0 installer stages
-  `.../plugins/piper/voicego-engine-piper` with private libs in
-  `.../plugins/piper/lib/` and the same flat activation symlink (not in core
-  release packages)
+  catalog install; not in core release packages). Older published pre-1.2.0
+  bundles remain installable from the immutable catalog; the legacy installer
+  was removed in ADR-0024 Phase 5.
 - **Build tag:** `linux && piper_real && cgo` (default build links a pure-Go
   stub for CI). Plugin version 1.2.0 links the pinned external static C ABI
   wrapper (`include/piper_tts.h`, `libpiper_tts.a`) from
@@ -234,14 +229,14 @@ Variant-C proof in CI (`cmd/voicegod/integration_*_test.go`).
 - **Links:** the five declared runtime libraries
   (`libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`,
   `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`) ship privately in
-  `lib/` inside the managed version directory (or `plugins/piper/lib/` for the
-  legacy schema-2 installer); `$ORIGIN/lib` RUNPATH resolves them and no
+  `lib/` inside the managed version directory (or `plugins/piper/lib/` for
+  older published schema-2 bundles); `$ORIGIN/lib` RUNPATH resolves them and no
   system install is needed. No TTS library is linked into `voicegod`.
 - **Source:** `cmd/voicego-engine-piper/` (thin plugin), doc-comment
   `doc.go`; external engine repo `Ravino/voicego-engine-piper`
 - **Reference example config:** `cmd/voicego-engine-piper/piper.example.toml`
-  (catalog install seeds `~/.config/voicego/engines/piper.toml`; the frozen
-  legacy installer generates one with an absolute `models_path`, default
+  (catalog install seeds `~/.config/voicego/engines/piper.toml`; older
+  published installers generated one with an absolute `models_path`, default
   `~/.local/share/voicego/models`; schema-2 binding seeds never replace a
   present `models_path` (a fresh catalog install keeps the template's
   `models_path = ""` as `key_present`), and the bundled template leaves
@@ -309,9 +304,10 @@ cached and verified by SHA-256; asset state is tracked in
 `$XDG_STATE_HOME/voicego/assets/piper.json`. `--offline` uses verified cached
 archives/catalog only. Local model trees created by 2.7.x are reported
 `unmanaged` and left alone; `cmd/voicego-engine-piper/build_bundle.py` emits
-schema-2 local bundles like the catalog piper bundles, while the legacy
-pre-1.2.0 in-repo recipes (`build_bundle_legacy.py`, `install-linux.sh`,
-`piper-models` lock entry) stay frozen. You can still place your own VITS
+schema-2 local bundles like the catalog piper bundles. The legacy pre-1.2.0
+in-repo recipes (`build_bundle_legacy.py`, `install-linux.sh`, `piper-models`
+lock entry) were removed in ADR-0024 Phase 5; older published versions remain
+installable from the immutable catalog. You can still place your own VITS
 bundles (`.onnx` plus `tokens.txt` and `espeak-ng-data/`) under `models_path`
 manually (see [`PLUGIN_DISTRIBUTION.md`](PLUGIN_DISTRIBUTION.md) §0.2).
 
@@ -448,7 +444,9 @@ deterministic legacy archive byte-for-byte, and emits only
 `piper-streaming-data-manifest.json`. The legacy pre-1.1.0 split pipeline
 (`scripts/piper_streaming_models.py`,
 `contrib/build/smoke/build_piper_streaming_assets.sh`,
-`split-streaming-bundle-v1`) remains frozen for the deprecation window.
+`split-streaming-bundle-v1`, and the in-repo r5 qualification evidence) was
+removed in ADR-0024 Phase 5; the external repository owns that tooling and
+older published versions remain installable from the immutable catalog.
 
 ### Model provisioning and engine selection
 
@@ -503,10 +501,9 @@ exits 3), so the target is safe on hosts without the engine input.
   GLIBC/GLIBCXX floors and RUNPATH. Running the arm64 bundle on a real arm64
   voice/model host is CI smoke coverage; arm64 timing is still unmeasured
   (r5 evidence is x86_64 only).
-- The legacy split/qualification tooling (`scripts/piper_streaming_models.py`)
-  still needs Python >= 3.12 with `onnx`, `onnxruntime` and `numpy`; it is
-  frozen catalog-build-only tooling and never invoked by the engine at
-  runtime.
+- The legacy split/qualification tooling was removed from this repository in
+  ADR-0024 Phase 5; the external `Ravino/voicego-engine-piper-streaming`
+  repository owns it.
 - Live streaming smoke runs only in catalog CI, not in the local unit test
   suite.
 
@@ -534,7 +531,8 @@ exits 3), so the target is safe on hosts without the engine input.
   recipes and `build_bundle_legacy.py`, `install-linux.sh`,
   `install_contract_test.sh`, `scripts/build_espeak_plugin_bundle.py`,
   `scripts/build_espeak_native.sh` and `scripts/build_espeak_data_asset.py`
-  stay frozen for already-published pre-1.1.0 versions.
+  were removed in ADR-0024 Phase 5; already-published pre-1.1.0 versions
+  remain installable from the immutable catalog.
 - **Source:** `cmd/voicego-engine-espeak/` (thin plugin), doc-comment
   `doc.go`; external engine repo `Ravino/voicego-engine-espeak`
 - **Reference example config:** `cmd/voicego-engine-espeak/espeak.example.toml`
@@ -559,12 +557,13 @@ bundle installed per user with `voicego plugin install`
 (`docs/INSTALL.md` §5), which verifies the manifest/signature and runtime
 preflight, installs the versioned plugin binary, seeds
 `~/.config/voicego/engines/espeak.toml`, and writes a managed drop-in
-`~/.config/voicego/engines.d/espeak.toml`. The frozen legacy
+`~/.config/voicego/engines.d/espeak.toml`. The legacy
 `cmd/voicego-engine-espeak/install-linux.sh` and
-`scripts/build_espeak_plugin_bundle.py` remain for reproducing pre-1.1.0
-bundles with `lib/libespeak.so.1`; current schema-2 bundles carry no private
-shared library, and the catalog installs the separate `espeak-data` asset
-under `voice_data_path`. The monolithic Phase-4 flaw was that classic espeak and espeak-ng
+`scripts/build_espeak_plugin_bundle.py` were removed in ADR-0024 Phase 5;
+already-published pre-1.1.0 bundles with `lib/libespeak.so.1` remain
+installable from the immutable catalog. Current schema-2 bundles carry no
+private shared library, and the catalog installs the separate `espeak-data`
+asset under `voice_data_path`. The monolithic Phase-4 flaw was that classic espeak and espeak-ng
 both export the SAME 22 `espeak_*` C symbols; in one process the loader binds
 them all to whichever lib is first on the link line. v2 dissolves this by
 giving each engine its OWN process: **both plugins can coexist now**, and an

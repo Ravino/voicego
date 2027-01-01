@@ -64,7 +64,7 @@ func psE2ESHA256(b []byte) string {
 }
 
 // psE2EQualificationChecks mirrors the six ADR-0020 check objects emitted by
-// scripts/piper_streaming_models.py evaluate_qualification, all passing.
+// the external piper-streaming qualify tooling, all passing.
 func psE2EQualificationChecks() map[string]any {
 	return map[string]any{
 		"receptive_field": map[string]any{

@@ -33,9 +33,10 @@ build) `voicego-plugin` to `/usr/bin`, the core engine plugin (`espeak-ng`) to
 systemd user units to `/usr/lib/systemd/user`, and plugin docs/examples
 (including `examples/engines.d/espeak.toml`) under `/usr/share/doc/voicego/`.
 Classic espeak, RHVoice and piper are optional out-of-core plugins not included
-in release packages; classic espeak ships as a signed v2.7 plugin bundle for
-`voicego plugin install` (managed user drop-in and seeded config), while the
-legacy per-user bundle installers remain available; see
+in release packages; they ship as signed schema-2 bundles for
+`voicego plugin install` (managed user drop-in and seeded config). The legacy
+per-user bundle installers were removed in ADR-0024 Phase 5; older published
+bundles remain installable from the immutable catalog. See
 [`docs/INSTALL.md`](INSTALL.md) §5. End-user install instructions are in
 [`docs/INSTALL.md`](INSTALL.md).
 
@@ -44,9 +45,8 @@ legacy per-user bundle installers remain available; see
 engine plugin (`espeak-ng`) with its own real tag, then installs the binaries,
 core metadata and engine example configs. Optional classic espeak, RHVoice and
 piper plugins are not installed by `make install`; classic espeak uses
-`make espeak-plugin-bundle` + `voicego plugin install` (or the legacy
-`make espeak-bundle` / installer), and RHVoice/piper use
-`make rhvoice-bundle` / `piper-bundle` and their per-user installers. Builds require Go
+`make espeak-bundle` + `voicego plugin install`, and RHVoice/piper use
+`make rhvoice-bundle` / `piper-bundle` + `voicego plugin install`. Builds require Go
 1.26+
 (`go.mod` pins `go 1.26.0`, `toolchain go1.26.12`); core real-backend builds
 need the native dev packages listed in `README.md` and `make real-prereqs`

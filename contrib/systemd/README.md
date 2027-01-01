@@ -334,8 +334,8 @@ manager/session.
 - `ProtectSystem=strict` makes `/tmp` read-only too. `PrivateTmp=false` is kept
   only while a legacy piper config with `models_path = "/tmp/sherpapiper"` is
   in use; the path still works read-only, but move models to the installer's
-  default `${XDG_DATA_HOME:-~/.local/share}/voicego/models` (or pass
-  `--models-dir` to `install-linux.sh`) and then enable `PrivateTmp=true`.
+  default `${XDG_DATA_HOME:-~/.local/share}/voicego/models` (set `models_path`
+  in the engine config) and then enable `PrivateTmp=true`.
 - Never stop or restart the service by killing processes by name (`pkill`,
   `killall`); use `systemctl --user` and let `KillMode=mixed` reap the cgroup.
 

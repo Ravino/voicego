@@ -59,7 +59,9 @@ optional out-of-core plugins installed per user (no root, XDG paths only; see
 ship as signed schema-2 plugin bundles linked against pinned external static
 C ABI wrappers, plus their data assets, installed with
 `voicego plugin install` (seeded config plus managed `engines.d/` drop-in);
-the pre-1.1.0 bundled-library helpers remain frozen for older versions. Piper
+older published pre-1.1.0 bundles remain installable from the immutable
+catalog, while the obsolete in-repo helpers were removed in ADR-0024 Phase 5.
+Piper
 1.2.0 links the external `Ravino/voicego-engine-piper` static C ABI wrapper
 with its declared runtime libraries; its catalog models stay hosted on the
 engine repository `voicepacks-v1` release. Run the full four-engine

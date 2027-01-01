@@ -70,14 +70,15 @@ see [`docs/adr/0017-voicego-ctl-and-plugin-distribution.md`](adr/0017-voicego-ct
   running daemon when it is safe to do so (`--no-reload` opts out).
 - **Engine/plugin split and classic espeak bundle.** Core release artifacts
   ship only the `espeak-ng` engine; classic espeak, RHVoice, piper and Newfon
-  are optional per-user plugins. Classic espeak is packaged as a signed v2.7
-  bundle (`make espeak-plugin-bundle`, built by
-  `scripts/build_espeak_plugin_bundle.py`) and installed with
-  `voicego plugin install --file <bundle.tar.gz> --trust-key <key>` (plus
-  `--allow-unsigned` only for local testing, never release artifacts). The
-  installer seeds `~/.config/voicego/engines/espeak.toml` and writes a managed
-  `~/.config/voicego/engines.d/espeak.toml` drop-in; root `[[engines.engine]]`
-  stanzas override it. Legacy per-user installers remain available. The
+  are optional per-user plugins. Classic espeak is packaged as a signed
+  schema-2 bundle and installed with
+  `voicego plugin install` (catalog or `--file <bundle.tar.gz> --trust-key
+  <key>`, plus `--allow-unsigned` only for local testing, never release
+  artifacts). The installer seeds `~/.config/voicego/engines/espeak.toml` and
+  writes a managed `~/.config/voicego/engines.d/espeak.toml` drop-in; root
+  `[[engines.engine]]` stanzas override it. The obsolete legacy in-repo
+  builders and per-user installers were removed in ADR-0024 Phase 5; older
+  published bundles remain installable from the immutable catalog. The
   default catalog requires an embedded or explicit project trust key: source
   builds embed an empty placeholder and fail with exit 2 on the default catalog
   unless `--trust-key`, a trust-key environment variable, or `--allow-unsigned`

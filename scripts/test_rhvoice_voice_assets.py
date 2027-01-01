@@ -310,7 +310,8 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("rhvoice data sidecar", proc.stderr)
 
-        # Dual-accept: the frozen legacy recipe stays accepted without sidecars.
+        # ADR-0024 Phase 5: the removed legacy recipe is rejected even without
+        # sidecars; only the external voice-pack release recipe is accepted.
         for old_sidecar in (data_root / "rhvoice").glob("*.sha256"):
             old_sidecar.unlink()
         manifest_path = data_root / "rhvoice" / "rhvoice-data-manifest.json"
@@ -322,8 +323,8 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("rhvoice=19", proc.stdout)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("rhvoice manifest recipe", proc.stderr)
 
 
 if __name__ == "__main__":

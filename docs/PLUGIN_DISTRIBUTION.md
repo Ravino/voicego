@@ -133,12 +133,11 @@ bundles; system packages shown by `info` remain optional hints. The host probe
 checks arch, glibc, GLIBCXX max, kernel and bundled libs, selects the oldest
 compatible artifact deterministically, and reports incompatible artifacts with
 `unmet` reasons. Reproducible upstream inputs and expected outputs are pinned
-in `plugins/upstreams.lock.json` (32 entries, 33 inputs, 103 expected outputs,
-`0 needs_pin`; `validate --require-pinned` passes; the frozen legacy
-`piper-streaming-source` entry stays pinned to source commit
-`d79a511d0639f14db1be335f91120f1d7111b5df` while the active
-`piper-streaming-engine` entry pins the external engine release commit
-`8adf86c5dd7f75d0a996bac4d2c03aa025953a11`).
+in `plugins/upstreams.lock.json` (25 entries, 5 inputs, 72 expected outputs,
+`0 needs_pin`; `validate --require-pinned` passes; external
+`piper-streaming-engine` pins release commit
+`8adf86c5dd7f75d0a996bac4d2c03aa025953a11`; the legacy entries removed in
+ADR-0024 Phase 5 are absent).
 License metadata is
 displayed for transparency only and is never a blocking gate (§0.2, §8).
 
@@ -244,8 +243,9 @@ conformance or reload failure, and `5` conflict.
 ADR-0024 moves `rhvoice`, classic `espeak`, `piper` and `piper-streaming` to
 external `Ravino/voicego-engine-*` repositories. Phase 0 lands the shared
 build/automation enablers without changing any published catalog version in
-the table above: the legacy in-repo lock entries, source/data recipes and
-plugin versions stay frozen and dual-accepted during the migration window.
+the table above. ADR-0024 Phase 5 later removed the legacy in-repo lock
+entries, recipes and helpers once all migrated engines used the external
+entries; published older catalog versions remain immutable.
 
 - **Engine contract fields** (`scripts/engine_contracts.py`, consumed by
   `resolve_plugin_inputs.py`, `pin_engine_release.py`,
@@ -286,12 +286,12 @@ and `espeak-voice-packs` (`kind: "data"`, `voicepacks-v1`, recipe
 `espeak-voice-pack-release-v1`, `asset_watch: "pinned-only"`).
 `scripts/build_espeak_voice_assets.py build-catalog` verifies the immutable
 `espeak-data-1.0.1.tar.gz` archive, deterministically repacks it byte-for-byte
-and writes the sidecar and `espeak-data-manifest.json`. The legacy
-`espeak-native-source`/`espeak-data` lock entries, recipes, builder scripts
-(`build_espeak_native.sh`, `build_espeak_data_asset.py`,
+and writes the sidecar and `espeak-data-manifest.json`. ADR-0024 Phase 5
+removed the legacy `espeak-native-source`/`espeak-data` lock entries, recipes
+and builder scripts (`build_espeak_native.sh`, `build_espeak_data_asset.py`,
 `build_bundle_legacy.py`, `install-linux.sh`, `install_contract_test.sh` and
-`scripts/build_espeak_plugin_bundle.py`) stay frozen and dual-accepted for
-pre-1.1.0 versions.
+`scripts/build_espeak_plugin_bundle.py`); already-published pre-1.1.0 versions
+remain installable from the immutable catalog.
 
 ### RHVoice Phase 2 migration (engine 1.1.0 + voice-packs)
 
@@ -309,12 +309,13 @@ carries `rhvoice-engine` (`kind: "engine"`, `v0.1.0` commit
 verifies the 19 immutable archives (Russian language pack + 18 Russian
 voices; names, versions 1.0.0, install paths and digests unchanged),
 deterministically repacks them byte-for-byte and writes the sidecars and
-`rhvoice-data-manifest.json`. The legacy
+`rhvoice-data-manifest.json`. ADR-0024 Phase 5 removed the legacy
 `rhvoice-source`/`rhvoice-data` lock entries, recipes
 (`rhvoice-source-build-v1`, `rhvoice-data-build-v1`) and builder scripts
 (`scripts/build_rhvoice_native.sh`, `scripts/build_rhvoice_data_assets.py`,
-`build_bundle_legacy.py`, `install-linux.sh`, `install_contract_test.sh`)
-stay frozen and dual-accepted for pre-1.1.0 versions.
+`build_bundle_legacy.py`, `install-linux.sh`, `install_contract_test.sh`);
+already-published pre-1.1.0 versions remain installable from the immutable
+catalog.
 
 ### Classic Piper Phase 3 migration (engine 1.2.0 + voice-packs)
 
@@ -338,10 +339,11 @@ point directly at `https://github.com/Ravino/voicego-engine-piper/releases/downl
 archive/layout, deterministically repacks it byte-for-byte and writes
 `piper-data-manifest.json` without copying archives into the catalog output;
 the publish workflow also records external archive/sidecar digests in
-`SHA256SUMS` from the catalog descriptors. The legacy pre-1.2.0 in-repo
-recipes and scripts (`piper-models`, `piper-source-build-v1`, the Go-module
-sherpa-onnx backend, `build_bundle_legacy.py`, `install-linux.sh`) stay frozen
-and dual-accepted for already-published versions.
+`SHA256SUMS` from the catalog descriptors. ADR-0024 Phase 5 removed the legacy
+pre-1.2.0 in-repo recipes and scripts (`piper-models`, `piper-source-build-v1`,
+the Go-module sherpa-onnx backend, `build_bundle_legacy.py`,
+`install-linux.sh`); already-published versions remain installable from the
+immutable catalog.
 
 ### Piper Streaming Phase 4 migration (engine 1.1.0 + voice-packs)
 
@@ -370,16 +372,17 @@ immutable archive/layout, deterministically repacks it byte-for-byte and
 writes `piper-streaming-data-manifest.json` without copying archives into the
 catalog output; the publish workflow records external archive/sidecar digests
 in `SHA256SUMS` from the catalog descriptors and smoke fetches only the
-selected model archive from the engine release. The legacy
-`piper-streaming-source`/`piper-streaming-models` entries,
+selected model archive from the engine release. ADR-0024 Phase 5 removed the
+legacy `piper-streaming-source`/`piper-streaming-models` entries,
 `piper-streaming-source-build-v1`/`split-streaming-bundle-v1` recipes, in-repo
 cgo wrapper files (`ort.go`, `espeak_real.go`, `phonemizer.go`,
 `espeak_cache.go`, `scheduler.go`, `sanitize.go`, `rpath_real.go`,
 `third_party/onnxruntime/`), source/data scripts
 (`build_piper_streaming_native.sh`, `piper_streaming_models.py`,
 `build_piper_streaming_assets.sh`, `requirements-piper-streaming.txt`,
-`build_bundle_legacy.py`) and qualification evidence remain frozen and
-dual-accepted for pre-1.1.0 versions. The `piper-streaming-tests` job runs the
+`build_bundle_legacy.py`) and qualification evidence; older published versions
+remain installable from the immutable catalog, and the external repository
+owns the split/qualify tooling. The `piper-streaming-tests` job runs the
 bundle/archive contract test and real-tag plugin tests against the pinned
 engine input and selected voice archive (no source staging).
 
@@ -756,8 +759,8 @@ Current catalog assets:
   `data`, os/arch `any`). All come from the immutable
   `Ravino/voicego-engine-piper-streaming` `voicepacks-v1` release and recipe
   `piper-streaming-voice-pack-release-v1` (Option B: catalog URLs stay on the
-  engine release; the frozen pre-1.1.0 `split-streaming-bundle-v1` recipe is
-  dual-accepted). The `generic_tree` layout requires `encoder.onnx`,
+  engine release; the pre-1.1.0 `split-streaming-bundle-v1` recipe was removed
+  in ADR-0024 Phase 5). The `generic_tree` layout requires `encoder.onnx`,
   `decoder.onnx`, `tokens.txt`, `espeak-ng-data/`, `split.json` and
   `*.onnx.json` at the archive root and forbids `*.tar*`; the archive is a
   `.tar.gz` and its bytes are identical to the prior r5 package-set pins
@@ -770,16 +773,17 @@ Current catalog assets:
   other voices and the language data have license class `unknown` (displayed
   only). All come from the immutable
   `Ravino/voicego-engine-rhvoice` `voicepacks-v1` release and recipe
-  `rhvoice-voice-pack-release-v1`; the frozen pre-1.1.0 recipe
-  `rhvoice-data-build-v1` (RHVoice 1.18.5) remains dual-accepted. RHVoice
+  `rhvoice-voice-pack-release-v1`; the pre-1.1.0 recipe
+  `rhvoice-data-build-v1` (RHVoice 1.18.5) was removed in ADR-0024 Phase 5.
+  RHVoice
   English voices are not in the catalog (deferred: license uncertainty and
   pitch-mod gap).
 - classic `espeak`: `espeak-data` 1.0.1 (`data`, recommended, install path
   `espeak-data`, `GPL-3.0-or-later`, `free`) from the immutable
   `Ravino/voicego-engine-espeak` `voicepacks-v1` release and recipe
-  `espeak-voice-pack-release-v1`; the frozen pre-1.1.0 recipe
-  `espeak-classic-data-build-v1` (Debian eSpeak 1.48.15+dfsg-4) remains
-  dual-accepted.
+  `espeak-voice-pack-release-v1`; the pre-1.1.0 recipe
+  `espeak-classic-data-build-v1` (Debian eSpeak 1.48.15+dfsg-4) was removed in
+  ADR-0024 Phase 5.
 - `espeak-ng`: `espeak-ng-data` (`data`, recommended, install path
   `espeak-ng-data`, `GPL-3.0-or-later`, `free`, `min_voicego: 2.8.1`) from
   eSpeak NG 1.52.0 and recipe `espeak-ng-data-build-v1`; it binds
@@ -799,32 +803,22 @@ Data asset build state: `scripts/build_rhvoice_voice_assets.py`,
 `scripts/build_espeak_voice_assets.py`,
 `scripts/build_piper_voice_assets.py` and
 `scripts/build_piper_streaming_voice_assets.py` (thin stdlib verifiers for the
-pinned external RHVoice/eSpeak/Piper/Piper Streaming `voicepacks-v1` releases;
-`scripts/build_rhvoice_data_assets.py`,
-`scripts/build_espeak_data_asset.py`, the old in-repo piper model recipe and
-the frozen `scripts/piper_streaming_models.py` /
-`contrib/build/smoke/build_piper_streaming_assets.sh` split pipeline are
-frozen legacy),
+pinned external RHVoice/eSpeak/Piper/Piper Streaming `voicepacks-v1` releases),
 `scripts/build_espeak_ng_data_asset.py` and
 `scripts/build_newfon_data_asset.py` (`--input` required; never read host
 system data implicitly; support `--out-dir`, `--manifest-out`,
 `--asset-version`, `--source-url`, `--source-revision`, `--license-map`,
-`--dry-run`; the legacy RHVoice builder also supports
-`--language`/`--language-tag`/`--voices`; all reject ELF/native libraries)
-produce deterministic archives and the build manifest consumed by
-`--data-manifest ENGINE=PATH` (§8.3).
-The frozen legacy `scripts/piper_streaming_models.py` (`split`, `qualify`,
-`build`, `verify`, `package`, `package-set`) and
-`contrib/build/smoke/build_piper_streaming_assets.sh` remain for older
-`split-streaming-bundle-v1` builds; `split`/`qualify` need Python >= 3.12
-with `onnx`, `onnxruntime` and `numpy`. They are catalog-build tooling and
-never invoked by the engine at runtime.
+`--dry-run`; all reject ELF/native libraries) produce deterministic archives
+and the build manifest consumed by `--data-manifest ENGINE=PATH` (§8.3).
+ADR-0024 Phase 5 removed `scripts/build_rhvoice_data_assets.py`,
+`scripts/build_espeak_data_asset.py`, the old in-repo piper model recipe, the
+legacy `scripts/build_piper_streaming_models.py` /
+`contrib/build/smoke/build_piper_streaming_assets.sh` split pipeline and the
+in-repo qualification evidence; the external repositories own that tooling.
 `plugins/upstreams.lock.json` pins the
-upstream inputs and expected outputs: 32 entries, 33 inputs, 103 expected
-outputs, 0 `needs_pin` (the frozen `piper-streaming-source` entry stays at
-source commit `d79a511d0639f14db1be335f91120f1d7111b5df`, and
-`piper-streaming-engine` pins the external release commit
-`8adf86c5dd7f75d0a996bac4d2c03aa025953a11`); `scripts/plugin_upstreams.py
+upstream inputs and expected outputs: 25 entries, 5 inputs, 72 expected
+outputs, 0 `needs_pin` (`piper-streaming-engine` pins the external release
+commit `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`); `scripts/plugin_upstreams.py
 validate --require-pinned`
 passes, and `scripts/resolve_plugin_inputs.py data|native` resolves and
 verifies inputs fail-closed (§8.3). License metadata (including
@@ -834,21 +828,19 @@ installation. Native engine bundles carry private libraries built in a
 digest-pinned Debian 11 (glibc 2.31) container (per arch: `amd64` and `arm64`)
 and audited by
 `scripts/elf_audit.py` (§8.2). Catalog `library` assets, network voices and
-`plugin ext` extension commands remain later phases (§9). The local legacy
-`build_bundle.py`/`build_bundle_legacy.py` and `install-linux.sh` scripts for
-classic espeak, RHVoice, piper and piper-streaming remain frozen for their
-pre-1.1.0/pre-1.2.0 versions; espeak-ng
-uses schema-2 `plugin.json`; piper, `newfon` and the other external engines
-are built with `build_native.sh`/`build_bundle.py` from normalized engine
-inputs (no local source installer for newfon and the other external engines),
-and the catalog builds the schema-2 `newfon` 0.6.0 bundle. All install
-into per-engine private `plugins/<engine>/` directories with bundled libraries
-in `plugins/<engine>/lib/` and flat relative activation symlinks
+`plugin ext` extension commands remain later phases (§9). The obsolete
+`build_bundle_legacy.py`, `install-linux.sh`, installer-contract helpers and
+the `espeak-plugin-bundle`/`*-install-test`/`plugin-coexistence-test` targets
+were removed in ADR-0024 Phase 5; older published bundles remain installable
+from the immutable catalog. Current `build_bundle.py`/`build_native.sh`
+builders for classic espeak, RHVoice, piper, piper-streaming, espeak-ng,
+newfon and the other external engines emit schema-2 `plugin.json` bundles from
+normalized engine inputs, and the catalog builds the schema-2 `newfon` 0.6.0
+bundle. Catalog install stages each engine into its own private
+`plugins/<engine>/` directory with bundled libraries in
+`plugins/<engine>/lib/` and a flat relative activation symlink
 `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>` (no
-shared `plugins/lib` overwrite). `make plugin-coexistence-test` checks
-cross-engine coexistence in a scratch tree; `make espeak-install-test`,
-`make rhvoice-install-test` and `make piper-install-test` run the installer
-contract tests.
+shared `plugins/lib` overwrite).
 
 ### 0.3 Verification, trust and key rotation
 
@@ -1577,10 +1569,9 @@ Vesper, Zarya, Kadet, Largo and Tremola. Maintainer work happens
 in four stages: signing-key custody (§8.1), fresh bundle builds (§8.2), catalog
 build/sign and publication (§8.3), and embedding the public trust key in the
 core release (§8.4). The upstream inputs in
-`plugins/upstreams.lock.json` are pinned (32 entries, 33 inputs, 103 expected
-outputs, 0 `needs_pin`; the frozen `piper-streaming-source` entry is pinned to
-source commit `d79a511d0639f14db1be335f91120f1d7111b5df` and
-`piper-streaming-engine` to `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`);
+`plugins/upstreams.lock.json` are pinned (25 entries, 5 inputs, 72 expected
+outputs, 0 `needs_pin`; `piper-streaming-engine` is pinned to
+`8adf86c5dd7f75d0a996bac4d2c03aa025953a11`);
 `python3 -I scripts/plugin_upstreams.py validate --lock plugins/upstreams.lock.json
 --require-pinned` passes. The checked-in
 `.github/workflows/plugin-catalog-publish.yml` implements the five-stage
@@ -1617,10 +1608,10 @@ openssl pkey -in ~/.config/voicego/signing/plugin-catalog-ed25519.pem \
   -pubout -outform DER | tail -c 32 | base64 -w0
 ```
 
-`scripts/plugin_catalog_common.py` and
-`scripts/build_espeak_plugin_bundle.py` sign with the `cryptography` module if
-available and otherwise fall back to the OpenSSL 3 CLI; both read the same
-PKCS#8 PEM key and print the matching `publisher_key: <base64>` value. The
+`scripts/plugin_catalog_common.py` (used by the catalog builder and bundle
+signing scripts) signs with the `cryptography` module if available and
+otherwise falls back to the OpenSSL 3 CLI; it reads the PKCS#8 PEM key and
+prints the matching `publisher_key: <base64>` value. The
 default key id is `voicego-catalog-2026` (`--key-id`). Never commit the private
 key or include it in release artifacts; GitHub repository variables carry only
 the public key (§8.4). Unsigned builds are for local tests only.
@@ -1679,32 +1670,17 @@ Direct builders (development/local mode; host libraries and glibc, not the
 release baseline):
 
 ```sh
-bash scripts/build_rhvoice_native.sh --source DIR --stage DIR \
-  [--work-dir DIR] [--runtime-lib-dir DIR]... [--source-date-epoch SEC] \
-  [--jobs N] [--keep-work] [--force]
-bash scripts/build_espeak_native.sh --source DIR --stage DIR \
-  [--work-dir DIR] [--runtime-lib-dir DIR]... [--source-date-epoch SEC] \
-  [--jobs N] [--keep-work] [--force]
 bash scripts/build_espeak_ng_native.sh --source DIR --stage DIR \
   [--work-dir DIR] [--runtime-lib-dir DIR]... [--source-date-epoch SEC] \
   [--jobs N] [--keep-work] [--force]
-bash scripts/build_piper_streaming_native.sh \
-  (--espeak-source DIR | --espeak-stage DIR) --ort-lib-dir DIR \
-  [--arch amd64|arm64] [--ort-sha256 HEX --ort-size BYTES] \
-  [--sidecar-out FILE] [--report FILE] [--archive-out FILE] [options]
 ```
 
-`build_piper_streaming_native.sh` applies
-`scripts/patches/espeak-ng-text-to-phonemes-with-terminator.patch` to eSpeak NG
-1.52.0, verifies the ORT 1.24.4 `libonnxruntime.so`, and runs
-`cmd/voicego-engine-piper-streaming/build_bundle.py`. The canonical pins are
-the pre-patchelf ORT 1.24.4 archive inputs (not post-patchelf bundled
-output): amd64
-`88468d42d3381c18a7bd3f99a01f07293ff8c9e38f71fd5bcc5fa08c101d31bf`,
-25,008,897 bytes; arm64
-`7b31d696ba5020ae72c967e499e802af8123778f1540237bff155db15fe0d7d7`,
-32,116,504 bytes. `--ort-sha256`/`--ort-size` are optional; when supplied
-they must match the canonical pin for the chosen arch.
+The legacy `build_rhvoice_native.sh`, `build_espeak_native.sh` and
+`build_piper_streaming_native.sh` scripts were removed in ADR-0024 Phase 5.
+Native external-engine inputs are produced fail-closed with
+`resolve_plugin_inputs.py engine --engine <name> --arch amd64|arm64` and
+consumed by `cmd/voicego-engine-<name>/build_native.sh` or the container
+runner below.
 
 Container runner:
 
@@ -1718,48 +1694,39 @@ bash scripts/build_native_bundles_container.sh \
 
 Makefile bundle targets default to container mode (`NATIVE_BUNDLE_MODE ?=
 container`; `NATIVE_BUNDLE_MODE=local` keeps the old host builders for
-development): `espeak-bundle`, `espeak-plugin-bundle`, `rhvoice-bundle`,
-`piper-bundle`, `piper-streaming-bundle`, `newfon-bundle`, plus external-engine
-`kadet-bundle` and `lumen-bundle`/`vesper-bundle`/`zarya-bundle`/`largo-bundle`. Variables: `NATIVE_BUNDLE_ARCH` (amd64),
+development): `espeak-bundle`, `rhvoice-bundle`, `piper-bundle`,
+`piper-streaming-bundle`, `newfon-bundle`, plus external-engine
+`kadet-bundle` and `lumen-bundle`/`vesper-bundle`/`zarya-bundle`/`largo-bundle`.
+Variables: `NATIVE_BUNDLE_ARCH` (amd64),
 `NATIVE_BUNDLE_DISTRO` (debian11), `NATIVE_BUNDLE_GO_VERSION` (must match
 `builder-images.lock`), `NATIVE_BUNDLE_REVISION`, `NATIVE_BUNDLE_EPOCH` (0),
 `NATIVE_BUNDLE_JOBS`, `NATIVE_BUNDLE_FORCE`. Per-engine `*_INPUTS` point at
-staged inputs (`RHVOICE_INPUTS` = RHVoice source with submodules;
-`ESPEAK_INPUTS` = classic espeak source; `PIPER_INPUTS` = sherpa-onnx/ONNX
-Runtime libraries; external engines, including `piper` and `piper-streaming`,
-use normalized engine inputs from `resolve_plugin_inputs.py engine`);
+staged inputs (normalized engine inputs from
+`resolve_plugin_inputs.py engine` for external engines, including
+`espeak`, `rhvoice`, `piper` and `piper-streaming`);
 optional `*_SMOKE_DATA` enables the in-container unpacked
 handshake smoke (`espeak`: parent of `espeak-data`; `espeak-ng`: data root;
 `rhvoice`: data root; `piper`/`piper-streaming`: models root), and
 `ESPEAK_VERSION`/`RHVOICE_VERSION`/`PIPER_VERSION`/
 `PIPER_STREAMING_VERSION` override versions.
-`espeak-plugin-bundle` additionally runs
-`scripts/build_espeak_plugin_bundle.py --input-dir` on the audited bundle to
-sign `plugin.json`, write the deterministic `.tar.gz` + `.sha256` and optional
-catalog fragment (`--signing-key` required for signed output;
-`ESPEAK_W6_FLAGS=--allow-unsigned` local tests only). The per-arch workflow
-invokes `build_native_bundles_container.sh` directly for all engines (there is
-no `espeak-ng-bundle` or `granit-container-bundle` Makefile target); external
-engines including `piper-streaming` route to the generic external-engine
-branch when the lock has an engine entry and `build_bundle.py` accepts
-`--engine-dir`, linking the normalized pinned staticlib and declared runtime
-libraries and never staging the upstream CLI or undeclared `.so`. The
-container's legacy `piper-streaming` fallback still invokes
-`scripts/build_piper_streaming_native.sh` for pre-1.1.0 source builds only.
+The obsolete `espeak-plugin-bundle` target and
+`scripts/build_espeak_plugin_bundle.py` were removed in ADR-0024 Phase 5. The
+per-arch workflow invokes `build_native_bundles_container.sh` directly for all
+engines (there is no `espeak-ng-bundle` or `granit-container-bundle` Makefile
+target); external engines including `piper-streaming` route to the generic
+external-engine branch when the lock has an engine entry and `build_bundle.py`
+accepts `--engine-dir`, linking the normalized pinned staticlib and declared
+runtime libraries and never staging the upstream CLI or undeclared `.so`.
 The external amd64 bundle is built in catalog CI (double build deterministic)
 and both arch pins are archive-verified; the native arm64 container build is
-built in CI on `ubuntu-24.04-arm` and published in the catalog. The legacy
-`cmd/voicego-engine-*/build_bundle.py` and `install-linux.sh` scripts remain
-for local source builds: piper, piper-streaming, RHVoice, classic espeak and
-espeak-ng use schema-2 `plugin.json` and a private per-engine
-`plugins/<engine>/` layout with `plugins/<engine>/lib/` and a flat activation
-symlink; `newfon` and the other
-external engines are built with `build_native.sh`/`build_bundle.py` from
-normalized engine inputs (no local source installer); none of these local
-scripts is the release baseline. `make
-plugin-coexistence-test` verifies cross-engine coexistence in a scratch tree,
-and the per-engine `*-install-test` targets run installer contract tests for
-the remaining legacy installers.
+built in CI on `ubuntu-24.04-arm` and published in the catalog. Local
+`cmd/voicego-engine-*/build_bundle.py` and `build_native.sh` scripts build
+schema-2 `plugin.json` bundles from normalized engine inputs; catalog/plugin
+installers place engines in private per-engine `plugins/<engine>/` directories
+with `plugins/<engine>/lib/` and a flat activation symlink. The legacy
+`install-linux.sh`, installer-contract and coexistence test helpers were
+removed in ADR-0024 Phase 5; none of these local scripts is the release
+baseline.
 
 Built and verified in the Debian 11 amd64 container during the 2.8.0 build
 (epoch 0, revision `ed2b1bc`; repeated builds byte-identical):
@@ -1808,8 +1775,8 @@ assets or user-supplied under `models_path`. `piper-streaming` bundles likewise
 carry no models; its five catalog assets are pre-split streaming bundles
 derived from the pinned single-graph Piper model archives and hosted on the
 engine repository `voicepacks-v1` release (recipe
-`piper-streaming-voice-pack-release-v1`; the frozen pre-1.1.0 recipe
-`split-streaming-bundle-v1` remains dual-accepted). Newfon's Rulex database and locale are not
+`piper-streaming-voice-pack-release-v1`; the pre-1.1.0 recipe
+`split-streaming-bundle-v1` was removed in ADR-0024 Phase 5). Newfon's Rulex database and locale are not
 bundled: they come from the optional `newfon-rulex-data` catalog asset or a
 user directory bound to `data_path`; Newfon 0.6.0 links the external staticlib
 instead of `lib/librulexdb-newfon.so.2`. Kadet's Egor voice pack is likewise
@@ -1845,8 +1812,7 @@ Phase 4, `espeak-ng` 1.0.0, newfon 0.5.0 in the 2.8-line refresh), and publicati
 rejects names colliding with the frozen inventory. Its defaults match the 2.8
 pipeline:
 `--engines rhvoice,piper,newfon` (classic `espeak` is added automatically when
-`--bundle espeak[:ARCH]=DIR`, `--espeak-bundle` or `--espeak-legacy-dir` is
-given; the archive/dir flags are the frozen pre-1.1.0 path), `--out-dir
+`--bundle espeak[:ARCH]=DIR` is given), `--out-dir
 build/catalog`, `--key-id voicego-catalog-2026`, `--url-base
 https://github.com/Ravino/voicego/releases/download/plugin-catalog/`, and
 `--release-repo Ravino/voicego`. Asset URLs are written to the catalog; no
@@ -1862,9 +1828,10 @@ Each manifest is JSON
 with `schema_version: 1`, `engine`, `recipe`
 (`rhvoice-voice-pack-release-v1`, `espeak-voice-pack-release-v1`,
 `piper-model-release-v1`, `piper-streaming-voice-pack-release-v1`,
-`espeak-ng-data-build-v1`, or `newfon-rulex-data-build-v1`; the frozen
+`espeak-ng-data-build-v1`, or `newfon-rulex-data-build-v1`; the legacy
 `rhvoice-data-build-v1`, `espeak-classic-data-build-v1` and
-`split-streaming-bundle-v1` are accepted for legacy versions), and `assets[]`
+`split-streaming-bundle-v1` recipes were removed in ADR-0024 Phase 5), and
+`assets[]`
 entries containing `id`, `asset_version`, optional `archive`, `path`, `sha256`,
 `size`, `license`, `license_url`, `license_class`. The builder verifies each
 archive's SHA-256 and size before assembling descriptors and stages the
@@ -1881,13 +1848,11 @@ python3 scripts/build_rhvoice_voice_assets.py build-catalog \
   --lock plugins/upstreams.lock.json \
   --release-dir /path/to/rhvoice-voicepacks-v1 \
   --out build/data-assets/rhvoice
-# Frozen legacy build path (pre-1.1.0): scripts/build_rhvoice_data_assets.py
 # Classic eSpeak voicepacks-v1 release -> espeak-data (verifier/repack)
 python3 scripts/build_espeak_voice_assets.py build-catalog \
   --lock plugins/upstreams.lock.json \
   --release-dir /path/to/voicepacks-v1 \
   --out build/data-assets/espeak
-# Frozen legacy build path (pre-1.1.0): scripts/build_espeak_data_asset.py
 # eSpeak NG 1.52.0 espeak-ng-data tree/archive -> espeak-ng-data
 python3 scripts/build_espeak_ng_data_asset.py \
   --input /path/to/espeak-ng-1.52.0/espeak-ng-data \
@@ -1903,14 +1868,13 @@ python3 scripts/build_newfon_data_asset.py \
 The thin verifiers `build_rhvoice_voice_assets.py` and
 `build_espeak_voice_assets.py` take `--lock`, `--release-dir` or
 `--cache-dir`, and `--out`, verifying the pinned `voicepacks-v1` archives and
-writing the archives, `.sha256` sidecars and data manifest. The frozen legacy
-builders (`build_rhvoice_data_assets.py`, `build_espeak_data_asset.py`) and
-`build_espeak_ng_data_asset.py`/`build_newfon_data_asset.py` accept
-`--out-dir`, `--manifest-out`, `--asset-version`, `--source-url`,
-`--source-revision`, `--license-map` and `--dry-run`; the legacy RHVoice
-builder also accepts `--language`, `--language-tag` and `--voices`. Defaults
-are the pinned upstream revisions (RHVoice `voicepacks-v1`/legacy 1.18.5,
-classic eSpeak `voicepacks-v1`/legacy 1.48.15, eSpeak NG 1.52.0, Newfon
+writing the archives, `.sha256` sidecars and data manifest. The legacy
+`build_rhvoice_data_assets.py` and `build_espeak_data_asset.py` builders were
+removed in ADR-0024 Phase 5. `build_espeak_ng_data_asset.py` and
+`build_newfon_data_asset.py` accept `--out-dir`, `--manifest-out`,
+`--asset-version`, `--source-url`, `--source-revision`, `--license-map` and
+`--dry-run`. Defaults are the pinned upstream revisions (RHVoice
+`voicepacks-v1`, classic eSpeak `voicepacks-v1`, eSpeak NG 1.52.0, Newfon
 `d3e37c28`), per-script asset versions (RHVoice `1.0.0`, classic eSpeak
 `1.0.1`, eSpeak NG `1.0.0`, Newfon `0.5.0`), and output
 `<id>-<asset_version>.tar.gz` plus a manifest named
@@ -1944,20 +1908,18 @@ fetches the selected archive directly from the engine release. The manifest is
 passed as
 `--data-manifest piper-streaming=.../piper-streaming-data-manifest.json`.
 
-The frozen legacy pipeline (`scripts/piper_streaming_models.py`,
+The legacy pipeline (`scripts/piper_streaming_models.py`,
 `contrib/build/smoke/build_piper_streaming_assets.sh`,
 `contrib/build/smoke/requirements-piper-streaming.txt`,
 `contrib/build/piper-streaming/qualification/r5/`) and its
 `split-streaming-bundle-v1` / `piper-streaming-models-manifest.json` output
-remain for pre-1.1.0 builds and dual-accept; those scripts need Python >= 3.12
-with `onnx`, `onnxruntime` and `numpy`, and are never invoked by the engine at
-runtime.
+were removed in ADR-0024 Phase 5; the external repository owns that tooling,
+and older published bundles remain installable from the immutable catalog.
 
 Upstream inputs and expected outputs are tracked in
-`plugins/upstreams.lock.json` (32 entries, 33 inputs, 103 expected outputs,
-`0 needs_pin`; the frozen `piper-streaming-source` entry is pinned to source
-commit `d79a511d0639f14db1be335f91120f1d7111b5df` and
-`piper-streaming-engine` pins `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`).
+`plugins/upstreams.lock.json` (25 entries, 5 inputs, 72 expected outputs,
+`0 needs_pin`; `piper-streaming-engine` pins
+`8adf86c5dd7f75d0a996bac4d2c03aa025953a11`).
 Validate or watch it, refresh
 real pins, and resolve verified
 source trees (`resolution.json` is written only with `--metadata-out`):
@@ -2019,24 +1981,17 @@ python3 scripts/build_plugin_catalog.py \
 The multi-arch workflow scopes the native inputs per arch and passes
 `--arch amd64,arm64`; the same repeatable flags accept `ENGINE:ARCH` keys
 (`--bundle newfon:amd64=...`, `--bundle newfon:arm64=...`,
-`--host-requirements rhvoice:arm64=...`, `--espeak-bundle
-espeak:arm64=ARCHIVE`) and merge into one index with one bundle artifact per
-arch.
+`--host-requirements rhvoice:arm64=...`) and merge into one index with one
+bundle artifact per arch.
 
 Other flags:
 
 - `--bundle ENGINE[:ARCH]=DIR` overrides the bundle directory for an engine
   (repeatable for `rhvoice`, `piper`, `piper-streaming`, `newfon`, `espeak-ng`
-  and `espeak`; a normalized schema-1 bundle dir for `espeak` uses the generic
-  external path, while the frozen legacy archive flags below still work);
-  `--espeak-legacy-dir DIR`
-  converts a legacy classic-espeak directory through
-  `scripts/build_espeak_plugin_bundle.py`, and `--espeak-wrapper PATH`
-  overrides that wrapper. A prebuilt unsigned espeak archive is signed into a
-  staged archive when `--signing-key` is given; the builder rejects a schema-1
-  espeak bundle, requires the schema-2 manifest produced by the wrapper, and
-  requires its `plugin.json.source.revision` to equal the resolved pin for
-  that espeak plugin version.
+  and `espeak`; espeak uses the generic normalized schema-2 bundle path). The
+  legacy `--espeak-bundle`, `--espeak-legacy-dir` and `--espeak-wrapper`
+  inputs were removed in ADR-0024 Phase 5 along with
+  `scripts/build_espeak_plugin_bundle.py`.
 - `--host-requirements ENGINE[:ARCH]=PATH` supplies the native bundle sidecar
   produced by `scripts/elf_audit.py` (§8.2); it is repeatable per engine and
   defaults to `<bundle-parent>/<engine>.host-requirements.json`. Data assets
@@ -2231,15 +2186,12 @@ transition lets clients verify both catalog generations.
   `granit-voice-pack-release-v1`, the Lumen/Vesper/Zarya/Kadet/Largo
   voice-pack recipes; ADR-0024 Phase 1/2 add the external
   `espeak-voice-pack-release-v1` / `rhvoice-voice-pack-release-v1` recipes,
-  ADR-0024 Phase 4 adds `piper-streaming-voice-pack-release-v1`, with the
-  legacy ones dual-accepted),
-  schema-2 catalog emission for piper, rhvoice and espeak, and the schema-2
-  espeak wrapper. Upstream pins are real (32 entries, 33 inputs, 103 expected
-  outputs in the current tree, 0 `needs_pin`, validation green;
-  the frozen `piper-streaming-source` entry is pinned to source commit
-  `d79a511d0639f14db1be335f91120f1d7111b5df` and the active
-  `piper-streaming-engine` entry to `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`);
-  license
+  ADR-0024 Phase 4 adds `piper-streaming-voice-pack-release-v1`; the legacy
+  recipes were removed in ADR-0024 Phase 5),
+  schema-2 catalog emission for piper, rhvoice and espeak. Upstream pins are
+  real (25 entries, 5 inputs, 72 expected outputs in the current tree,
+  0 `needs_pin`, validation green; the active `piper-streaming-engine` entry is
+  pinned to `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`); license
   metadata is displayed
   only. The signed schema-2 catalog was published 2026-12-24.
 - **Phase 3 (implemented in 2.8.0):** native bundles with private `$ORIGIN/lib`
@@ -2304,10 +2256,10 @@ transition lets clients verify both catalog generations.
   2026-12-24, run 51640619043; ADR-0020):** separate `piper-streaming` 1.0.0 engine plugin
   (`min_voicego: 2.8.0`, engine protocol `min_minor: 3`) with five
   `piper_streaming_model` catalog assets (`piper-streaming-<voice_id>-1.0.0.tar.gz`,
-  ~67.3 MB each, recipe `split-streaming-bundle-v1`, r5 qualification under
-  the p95 RTF gate, bound in catalog CI from committed evidence under
-  `contrib/build/piper-streaming/qualification/r5/` rather than re-timed on
-  the shared runner) for `en_US-amy-low`,
+  ~67.3 MB each, originally recipe `split-streaming-bundle-v1`, r5
+  qualification under the p95 RTF gate from evidence later owned by the
+  external repository; the in-repo evidence was removed in ADR-0024 Phase 5)
+  for `en_US-amy-low`,
   `en_US-lessac-medium`, `ru_RU-dmitri-medium`, `de_DE-thorsten-medium` and
   `ru_RU-irina-medium`; only those five voices are qualified. The existing
   `piper` plugin and its assets are unchanged, and streaming is selected
@@ -2316,36 +2268,46 @@ transition lets clients verify both catalog generations.
   (double build deterministic); canonical pre-patchelf ORT 1.24.4 archive pins
   exist for amd64 and arm64; the native arm64 container build is not verified
   locally but is built in catalog CI on `ubuntu-24.04-arm` and published;
-  arm64 timing measurement is pending (r5 evidence is x86_64 only); split/qualification
-  tooling needs Python >= 3.12;
-  streaming install/synthesis smoke runs only in catalog CI; the
-  `piper-streaming-source` revision in `plugins/upstreams.lock.json` and the
-  `piper-streaming` 1.0.0 pin in `plugins/build-revisions.json` are pinned to
-  source commit `d79a511d0639f14db1be335f91120f1d7111b5df` (no separate plugin
-  release tag; `ref`/`source_url` point to that commit).
+  arm64 timing measurement is pending (r5 evidence is x86_64 only);
+  streaming install/synthesis smoke runs only in catalog CI. (The
+  `piper-streaming-source` entry and in-repo split tooling were removed in
+  ADR-0024 Phase 5; the published 1.0.0 catalog assets remain immutable.)
+- **ADR-0024 Phase 5 cleanup (implemented 2027-01-01):** removed the seven
+  frozen legacy lock entries (`rhvoice-source`, `rhvoice-data`,
+  `espeak-native-source`, `espeak-data`, `piper-models`,
+  `piper-streaming-source`, `piper-streaming-models`), their recipes and
+  legacy builders/installers/dual-accept fixtures; `plugins/upstreams.lock.json`
+  has 25 entries, 5 inputs, 72 expected outputs, 0 `needs_pin`. `espeak-ng`
+  remains the in-repo default engine; published older catalog/plugin versions
+  remain installable from immutable assets and the desired catalog state is
+  unchanged (no publish). Measured targeted publish runs alongside baseline
+  52931146459 (73.2 min / 197.6 job-min): `espeak` run 53051025754 11.1 min
+  wall / 26.2 job-min; `rhvoice` run 53118183137 12.1 min / 27.9 job-min;
+  `piper` run 53127173337 14.3 min / 36.7 job-min; `piper-streaming` run
+  53135328684 11.6 min / 35.1 job-min.
 - **piper-streaming external migration (ADR-0024 Phase 4, implemented):**
   `piper-streaming` 1.1.0 is the thin plugin linking
   `Ravino/voicego-engine-piper-streaming` v0.1.0 (`libpiper_streaming_tts.a`)
   plus `libonnxruntime.so`, `libespeak-ng.so.1`, `libstdc++.so.6` and
   `libgcc_s.so.1`; lock entries `piper-streaming-engine` and
-  `piper-streaming-voice-packs` supersede the frozen legacy
-  `piper-streaming-source`/`piper-streaming-models` entries; model archives
+  `piper-streaming-voice-packs` supersede the legacy
+  `piper-streaming-source`/`piper-streaming-models` entries (removed in Phase
+  5); model archives
   stay hosted on the engine release `voicepacks-v1` (Option B, recipe
   `piper-streaming-voice-pack-release-v1`, asset version 1.0.0 unchanged);
   and smoke/tests fetch the selected archive directly from the engine release.
   Published in the signed catalog on 2027-01-01 (run 53135328684;
   `plugin-index-v2.json` SHA-256 `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`); the same catalog also carries
   external `piper` 1.2.0 from the preceding run.
-- Local/legacy builders and installers for piper, RHVoice, classic espeak and
-  eSpeak NG all emit and accept schema-2 `plugin.json` and install into
-  per-engine private `plugins/<engine>/` directories (`plugins/<engine>/lib/`
-  plus a flat relative activation symlink), so they coexist without
-  overwriting a shared `plugins/lib/`; `newfon` is now an external engine
-  release built with `build_native.sh`/`build_bundle.py` (no local
-  `install-linux.sh`). `make plugin-coexistence-test` verifies coexistence in a
-  scratch XDG tree; `make espeak-install-test`, `make rhvoice-install-test` and
-  `make piper-install-test` run installer contract tests. The catalog builder
-  (and the espeak wrapper) assembles schema-2 bundles for catalog publication.
+- Local `build_bundle.py`/`build_native.sh` builders for piper, RHVoice,
+  classic espeak, piper-streaming, eSpeak NG and external engines emit
+  schema-2 `plugin.json` bundles; catalog/plugin install stages engines and
+  data in per-engine private `plugins/<engine>/` directories
+  (`plugins/<engine>/lib/` plus a flat relative activation symlink), so they
+  coexist without overwriting a shared `plugins/lib/`. The legacy
+  `install-linux.sh`, `build_bundle_legacy.py`, installer-contract and
+  coexistence helpers were removed in ADR-0024 Phase 5; the catalog builder
+  assembles schema-2 bundles for catalog publication.
 - Asset installs rely on the signed catalog plus per-asset SHA-256
   verification; there is no separate per-asset signature. Downloads are not
   resumed.

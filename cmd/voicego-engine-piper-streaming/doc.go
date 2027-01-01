@@ -43,6 +43,7 @@
 // default_voice is unknown, or when the wrapper rejects the model path.
 //
 // The pre-1.1.0 in-repo cgo/ONNX Runtime/eSpeak implementation, source build
-// script, split pipeline and legacy manifest recipe remain frozen for older
-// published versions; see build_bundle_legacy.py and docs/ENGINES.md.
+// script, split pipeline and legacy manifest recipe were removed in ADR-0024
+// Phase 5; older published bundles remain installable from the immutable
+// catalog. See docs/ENGINES.md.
 package main

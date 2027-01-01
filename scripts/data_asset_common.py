@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Shared deterministic data-asset packaging helpers (ADR-0019 Phase 2).
 
-Used by ``build_rhvoice_data_assets.py`` and ``build_espeak_data_asset.py``.
+Used by the current data and voice asset builders (for example
+``build_espeak_ng_data_asset.py``, ``build_newfon_data_asset.py`` and the
+external voice-pack verifiers).
 Only the Python standard library is used.  The helpers enforce the same safe
 layout rules as the Go asset extractor: regular files/dirs only, canonical
 relative POSIX paths, bounded counts/sizes, no symlinks/special files, no

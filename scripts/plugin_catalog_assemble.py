@@ -182,17 +182,7 @@ def catalog_arguments(
     prepared: list[Path] = []
     for arch in sorted(native_by_arch):
         engines = native_by_arch[arch]
-        espeak_new_layout = any(
-            (candidate / "espeak-bundle").is_dir()
-            for candidate in (
-                native_root / f"native-espeak-{arch}",
-                native_root / "native-espeak",
-                native_root,
-            )
-        )
-        prepared_engines = [
-            engine for engine in engines if engine != "espeak" or espeak_new_layout
-        ]
+        prepared_engines = list(engines)
         if prepared_engines:
             prep_dir = stage / "prepared-native" / arch
             if prep_dir.exists():
@@ -239,35 +229,6 @@ def catalog_arguments(
                     ]
                 )
                 prepared.extend([bundle_dest, host_dest])
-        if "espeak" in engines and not espeak_new_layout:
-            native_dir = native_root / f"native-espeak-{arch}"
-            matches = sorted(native_dir.glob(f"espeak-*-linux-{arch}.tar.gz"))
-            if len(matches) != 1:
-                raise AssembleError(
-                    f"expected one espeak archive for {arch} in {native_dir}, got {len(matches)}"
-                )
-            archive = matches[0]
-            sidecar = native_dir / (archive.name + ".sha256")
-            host_src = native_dir / "espeak.host-requirements.json"
-            if not sidecar.is_file() or not host_src.is_file():
-                raise AssembleError(f"espeak native artifact incomplete for {arch}")
-            espeak_dir = stage / "espeak" / arch
-            espeak_dir.mkdir(parents=True, exist_ok=True)
-            for src in (archive, sidecar):
-                dest = espeak_dir / src.name
-                _copy(src, dest)
-                prepared.append(dest)
-            host_dest = stage / "host-requirements" / arch / "espeak.host-requirements.json"
-            _copy(host_src, host_dest)
-            prepared.append(host_dest)
-            argv.extend(
-                [
-                    "--espeak-bundle",
-                    f"espeak:{arch}={espeak_dir / archive.name}",
-                    "--host-requirements",
-                    f"espeak:{arch}={host_dest}",
-                ]
-            )
     return [str(builder), *argv], prepared
 
 

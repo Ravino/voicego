@@ -8,9 +8,9 @@
 # `voicego plugin install --file espeak-<ver>-linux-<arch>.tar.gz` (or
 # `voicego plugin install espeak` from the catalog). Source builds use
 # cmd/voicego-engine-espeak/build_bundle.py or build_native.sh against a
-# normalized engine release input; legacy pre-1.1 helpers (build_bundle_legacy.py,
-# install-linux.sh, scripts/build_espeak_plugin_bundle.py) remain frozen for
-# older versions. Enable it only when you need the classic eSpeak voice
+# normalized engine release input; the legacy pre-1.1 helpers were removed in
+# ADR-0024 Phase 5 (older published bundles stay installable from the immutable
+# catalog). Enable it only when you need the classic eSpeak voice
 # catalogue or behaviours that DIFFER from espeak-ng (different voice names,
 # different punctuation semantics — see the per-key notes). Empirical first-chunk: ~30 ms intrinsic steady-state (slower
 # than espeak-ng because the classic library lacks the ng fast-path); measured
@@ -24,9 +24,8 @@
 # file) and writes a managed drop-in at
 # $XDG_CONFIG_HOME/voicego/engines.d/espeak.toml with one enabled
 # [[engines.engine]] stanza for name = "espeak". A root-config
-# [[engines.engine]] entry for "espeak" overrides that drop-in. The legacy
-# per-user installer writes the resolved config path and appends an enabled root
-# stanza instead.
+# [[engines.engine]] entry for "espeak" overrides that drop-in. (Older legacy
+# installers wrote the resolved config path and appended a root stanza instead.)
 #
 # Every key is optional with a documented default; an empty/absent file yields a
 # working engine on classic espeak's built-in data location.

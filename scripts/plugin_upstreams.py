@@ -43,10 +43,9 @@ Lock semantics:
   the locked release tag ref is also resolved and compared with the pinned
   commit.
 * Source watchers pinned directly to a commit (``kind: "source"`` with a
-  40-hex ``ref`` for a repository without a release tag, such as the main-repo
-  ``piper-streaming-source`` entry) resolve ``ref`` through the GitHub commits
-  API and compare the observed commit with the locked ``commit`` instead of
-  requesting a release/tag endpoint.
+  40-hex ``ref`` for a repository without a release tag) resolve ``ref``
+  through the GitHub commits API and compare the observed commit with the
+  locked ``commit`` instead of requesting a release/tag endpoint.
 * Entries with ``watched: "debian"`` use ``repo: "debian/<source-package>"``
   and watch the Debian Sources API for the newest upstream release prefix
   (for example ``1.48.15+dfsg-4`` -> ``1.48.15``).

@@ -59,7 +59,7 @@ func piperStreamingDir(t *testing.T) string {
 }
 
 // psQualificationChecks mirrors the six ADR-0020 check objects emitted by
-// scripts/piper_streaming_models.py evaluate_qualification, all passing.
+// the external piper-streaming qualify tooling, all passing.
 func psQualificationChecks() map[string]any {
 	return map[string]any{
 		"receptive_field": map[string]any{

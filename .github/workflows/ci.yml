@@ -20,9 +20,6 @@
 #   python-stdlib-tests offline stdlib unittest suites under scripts/test_*.py
 #                       run one by one; apt installs patchelf (plus ELF fixture
 #                       tools) so the ELF suites never skip silently
-#   installer-contracts scratch-HOME installer contract tests for classic
-#                       espeak/RHVoice/piper plus cross-engine coexistence;
-#                       no network, privileged tools, live paths or audio
 #   ctest               native prerequisites via apt, strict C callback tests,
 #                       plus `make verify-ldd` linkage-invariant proof for
 #                       voicegod and the core espeak-ng engine
@@ -277,47 +274,6 @@ jobs:
             exit 1
           fi
 
-  installer-contracts:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    name: installer contracts / coexistence
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      # Contract tests compile tiny ELF fixtures with cc, inspect them with
-      # readelf/ldd, and run the installers with stub validators against
-      # scratch HOME/XDG trees. No network, privileged tools, audio stack or
-      # live voicego paths are used. Actual source-build branches skip when
-      # native TTS dev headers/module caches are absent.
-      - name: Verify contract test tools
-        run: |
-          for tool in bash python3 make cc gcc readelf ldd sha256sum git; do
-            command -v "$tool" >/dev/null || {
-              echo "missing required tool: $tool" >&2
-              exit 1
-            }
-          done
-      - name: Installer contract and coexistence targets
-        run: |
-          set -euo pipefail
-          failed=0
-          for target in espeak-install-test rhvoice-install-test piper-install-test plugin-coexistence-test; do
-            echo "::group::make $target"
-            if make "$target"; then
-              echo "PASS $target"
-            else
-              rc=$?
-              echo "FAIL $target (exit $rc)"
-              failed=1
-            fi
-            echo "::endgroup::"
-          done
-          if (( failed )); then
-            echo "one or more installer contract targets failed" >&2
-            exit 1
-          fi
-
   ctest:
     needs: changes
     if: needs.changes.outputs.core == 'true'
@@ -399,7 +355,6 @@ jobs:
       - race
       - plugin-contract
       - python-stdlib-tests
-      - installer-contracts
       - ctest
       - real-headless-tests
       - security

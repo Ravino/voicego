@@ -277,9 +277,13 @@ class ContractTableTest(unittest.TestCase):
             "build_external_engine_release",
             "runtime_libs",
             "link_flags",
-            "has_engine_release_entry",
         ):
             self.assertIn(needle, script)
+        self.assertNotIn("has_engine_release_entry", script)
+        self.assertRegex(
+            script,
+            r"espeak\|rhvoice\|piper\|piper-streaming\|granit\|lumen",
+        )
 
     def test_build_bundle_templates_use_contract_helpers(self) -> None:
         for engine in (

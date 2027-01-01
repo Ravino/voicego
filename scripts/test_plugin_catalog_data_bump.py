@@ -675,87 +675,11 @@ def allowlist_entry_constants(engine: str) -> dict[str, str]:
     return dict(allowlist[engine]["metadata_constants"])
 
 
-class DualAcceptTest(unittest.TestCase):
-    def _engine_entry(self, engine: str) -> dict:
-        repo = f"Ravino/voicego-engine-{engine}"
-        version = "1.0.0"
-        ref = f"v{version}"
-        artifacts = []
-        for arch in ("amd64", "arm64"):
-            archive = f"{engine}-tts-{version}-linux-{arch}.tar.gz"
-            artifacts.append(
-                {
-                    "id": f"{engine}-engine-{arch}",
-                    "arch": arch,
-                    "archive": archive,
-                    "url": f"https://github.com/{repo}/releases/download/{ref}/{archive}",
-                    "sha256": "a" * 64,
-                    "size": 100 + len(arch),
-                }
-            )
-        artifacts.sort(key=lambda a: a["id"])
-        return {
-            "id": f"{engine}-engine",
-            "kind": "engine",
-            "repo": repo,
-            "ref": ref,
-            "commit": "b" * 40,
-            "watched": "releases",
-            "track_latest": True,
-            "release_tag_pattern": r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
-            "asset_watch": "all",
-            "source_url": f"https://github.com/{repo}/releases/tag/{ref}",
-            "license": "MIT",
-            "build_recipe_id": f"{engine}-engine-release-v1",
-            "artifact_source": "upstream",
-            "notes": f"Pinned {engine} external engine release",
-            "engine": {
-                "name": engine,
-                "version": version,
-                "c_abi": {"major": 1, "minor": 0},
-                "header_sha256": "c" * 64,
-                "supported_arches": ["amd64", "arm64"],
-                "min_glibc": "2.31",
-            },
-            "expected_artifacts": artifacts,
-        }
-
-    def _data_entry(self, engine: str) -> dict:
-        cfg = pinner._engine_config(engine, ALLOWLIST_PATH)
-        artifacts = []
-        for asset_id in cfg["asset_ids"]:
-            archive = f"{asset_id}-{cfg['version']}.tar.gz"
-            artifacts.append(
-                {
-                    "id": asset_id,
-                    "archive": archive,
-                    "url": f"https://github.com/{cfg['repo']}/releases/download/"
-                    f"voicepacks-v1/{archive}",
-                    "sha256": "d" * 64,
-                    "size": 200,
-                }
-            )
-        artifacts.sort(key=lambda a: a["id"])
-        return {
-            "id": f"{engine}-voice-packs",
-            "kind": "data",
-            "repo": cfg["repo"],
-            "ref": "voicepacks-v1",
-            "watched": "releases",
-            "track_latest": True,
-            "release_tag_pattern": "^voicepacks-v[0-9]+$",
-            "asset_watch": "pinned-only",
-            "artifact_source": "upstream",
-            "source_url": f"https://github.com/{cfg['repo']}/releases/tag/voicepacks-v1",
-            "license": cfg["license"],
-            "build_recipe_id": cfg["recipe"],
-            "notes": f"Pinned {engine} external data release",
-            "expected_artifacts": artifacts,
-        }
-
-    def test_lock_validates_with_legacy_and_external_entries(self) -> None:
+class ExternalEntriesTest(unittest.TestCase):
+    def test_lock_validates_without_legacy_entries(self) -> None:
         lock = load_lock()
-        # Legacy in-repo entries remain present and pinned in the dual-accept window.
+        self.assertEqual(pu.validate_lock(lock), [])
+        present = {e["id"] for e in lock["entries"]}
         legacy_ids = {
             "rhvoice-source",
             "rhvoice-data",
@@ -765,59 +689,58 @@ class DualAcceptTest(unittest.TestCase):
             "piper-streaming-source",
             "piper-streaming-models",
         }
-        present = {e["id"] for e in lock["entries"]}
-        for entry_id in legacy_ids:
-            self.assertIn(entry_id, present)
-        old_rhvoice_data = copy.deepcopy(entry_by_id(lock, "rhvoice-data"))
-        old_espeak_data = copy.deepcopy(entry_by_id(lock, "espeak-data"))
-        combined = copy.deepcopy(lock)
-        synthetic_ids = {
-            f"{engine}-{suffix}"
-            for engine in ("rhvoice", "espeak", "piper", "piper-streaming")
-            for suffix in ("engine", "voice-packs")
+        self.assertEqual(present & legacy_ids, set())
+        expected_recipes = {
+            "rhvoice-engine": "rhvoice-engine-release-v1",
+            "rhvoice-voice-packs": "rhvoice-voice-pack-release-v1",
+            "espeak-engine": "espeak-engine-release-v1",
+            "espeak-voice-packs": "espeak-voice-pack-release-v1",
+            "piper-engine": "piper-engine-release-v1",
+            "piper-voice-packs": "piper-model-release-v1",
+            "piper-streaming-engine": "piper-streaming-engine-release-v1",
+            "piper-streaming-voice-packs": "piper-streaming-voice-pack-release-v1",
         }
-        combined["entries"] = [
-            e for e in combined["entries"] if e["id"] not in synthetic_ids
-        ]
-        for engine in ("rhvoice", "espeak", "piper", "piper-streaming"):
-            combined["entries"].append(self._engine_entry(engine))
-            combined["entries"].append(self._data_entry(engine))
-        combined["entries"].sort(key=lambda e: e["id"])
-        errors = pu.validate_lock(combined)
-        self.assertEqual(errors, [])
-        # Own old entries unchanged, new recipe IDs accepted.
-        self.assertEqual(entry_by_id(combined, "rhvoice-data"), old_rhvoice_data)
-        self.assertEqual(entry_by_id(combined, "espeak-data"), old_espeak_data)
-        for engine in ("rhvoice", "espeak", "piper", "piper-streaming"):
-            engine_entry = entry_by_id(combined, f"{engine}-engine")
-            data_entry = entry_by_id(combined, f"{engine}-voice-packs")
-            self.assertEqual(engine_entry["build_recipe_id"], f"{engine}-engine-release-v1")
-            data_entry_recipe = {
-                "rhvoice": "rhvoice-voice-pack-release-v1",
-                "espeak": "espeak-voice-pack-release-v1",
-                "piper": "piper-model-release-v1",
-                "piper-streaming": "piper-streaming-voice-pack-release-v1",
-            }[engine]
-            self.assertEqual(data_entry["build_recipe_id"], data_entry_recipe)
+        for entry_id, recipe in expected_recipes.items():
+            entry = entry_by_id(lock, entry_id)
+            self.assertEqual(entry["build_recipe_id"], recipe, entry_id)
+            artifacts = entry["expected_artifacts"]
+            self.assertTrue(artifacts, entry_id)
+            for artifact in artifacts:
+                self.assertNotIn("needs_pin", artifact, entry_id)
+                self.assertEqual(len(str(artifact.get("sha256", ""))), 64, entry_id)
+        self.assertEqual(entry_by_id(lock, "espeak-ng-data")["kind"], "data")
 
-    def test_legacy_and_external_contract_tables_are_dual_accepted(self) -> None:
+    def test_external_contracts_and_legacy_cleanup_tables(self) -> None:
         for engine in ("rhvoice", "espeak", "piper", "piper-streaming"):
             self.assertIn(engine, ec.ENGINE_CONTRACTS)
             self.assertIn(engine, resolver.ENGINE_CONTRACTS)
-        # Legacy source/data recipes remain resolvable (frozen dual-accept window).
-        for engine in ("rhvoice", "espeak", "piper-streaming"):
-            self.assertIn(engine, resolver.NATIVE_ENGINES)
-        for engine in ("rhvoice", "espeak"):
-            self.assertIn(engine, resolver.DATA_ENGINES)
-        # New external engine lock entries can be routed by the container script.
+            self.assertNotIn(engine, resolver.NATIVE_ENGINES)
+            self.assertNotIn(engine, resolver.DATA_ENGINES)
+        self.assertEqual(set(resolver.NATIVE_ENGINES), {"espeak-ng"})
+        self.assertEqual(set(resolver.DATA_ENGINES), {"espeak-ng", "newfon"})
         script = (SCRIPTS_DIR / "build_native_bundles_container.sh").read_text(
             encoding="utf-8"
         )
-        for engine in ("piper", "piper-streaming"):
-            self.assertIn(f"has_engine_release_entry {engine}", script)
-        self.assertIn("has_engine_release_entry", script)
-        self.assertRegex(script, r"espeak\|rhvoice\|granit\|lumen")
+        self.assertNotIn("has_engine_release_entry", script)
+        self.assertRegex(
+            script,
+            r"espeak\|rhvoice\|piper\|piper-streaming\|granit\|lumen",
+        )
         self.assertIn("build_external_engine_release", script)
+        for rel in (
+            "scripts/build_espeak_data_asset.py",
+            "scripts/build_espeak_native.sh",
+            "scripts/build_espeak_plugin_bundle.py",
+            "scripts/build_rhvoice_data_assets.py",
+            "scripts/build_rhvoice_native.sh",
+            "scripts/build_piper_streaming_native.sh",
+            "scripts/piper_streaming_models.py",
+            "cmd/voicego-engine-espeak/build_bundle_legacy.py",
+            "cmd/voicego-engine-rhvoice/build_bundle_legacy.py",
+            "cmd/voicego-engine-piper/build_bundle_legacy.py",
+            "cmd/voicego-engine-piper-streaming/build_bundle_legacy.py",
+        ):
+            self.assertFalse((REPO_ROOT / rel).exists(), rel)
         # New external data configs reject a missing allowlist instead of
         # silently inheriting legacy metadata defaults.
         with tempfile.TemporaryDirectory(

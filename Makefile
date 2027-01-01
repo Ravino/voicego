@@ -62,8 +62,8 @@ PLUGIN_TRUST_KEY_B64 ?=
 # Real-backend build tags for the whole-tree real build of the CORE engines.
 # espeak_ng_real (libespeak-ng) is the bundled core engine. Classic espeak
 # (espeak_real, external static libespeak_tts.a), RHVoice and piper are optional out-of-core plugins
-# built through their own bundle targets (espeak-bundle, espeak-plugin-bundle,
-# rhvoice-bundle, piper-bundle), not through REAL_TAGS or gate.
+# built through their own bundle targets (espeak-bundle, rhvoice-bundle,
+# piper-bundle, piper-streaming-bundle), not through REAL_TAGS or gate.
 REAL_TAGS ?= espeak_ng_real,alsa_real,jack_real,pipewire_real
 
 # voicegod ONLY needs the audio-sink CGO tags (alsa_real, jack_real,
@@ -148,20 +148,6 @@ TREMOLA_STATICLIB       = $(if $(wildcard $(TREMOLA_ENGINE_DIR)/libtremola_tts.a
 # when the builder starts unless --force is passed through the *_FLAGS var.
 ESPEAK_OUT       ?= $(CURDIR)/build/espeak-bundle
 ESPEAK_FLAGS     ?=
-# v2.7 signed W6 plugin bundle (espeak-plugin-bundle). The output dir holds
-# espeak-<version>-linux-<arch>.tar.gz + .sha256. Signing is required for
-# release bundles: set ESPEAK_SIGNING_KEY to an external PKCS#8 PEM Ed25519
-# private key (never in the repo) and ESPEAK_KEY_ID to its trust-ring id. For a
-# local unsigned test bundle only, pass ESPEAK_W6_FLAGS=--allow-unsigned.
-# ESPEAK_CATALOG_OUT writes a signed plugin-catalog fragment (+ .sig) beside
-# the bundle; ESPEAK_URL_BASE sets the catalog asset URL base.
-ESPEAK_PLUGIN_OUT  ?= $(CURDIR)/build/espeak-plugin-bundles
-ESPEAK_SIGNING_KEY ?=
-ESPEAK_KEY_ID      ?=
-ESPEAK_CATALOG_OUT ?=
-ESPEAK_DATA_MANIFEST ?=
-ESPEAK_URL_BASE    ?= https://github.com/Ravino/voicego/releases/download/plugin-catalog
-ESPEAK_W6_FLAGS    ?=
 RHVOICE_OUT      ?= $(CURDIR)/build/rhvoice-bundle
 RHVOICE_FLAGS    ?=
 PIPER_OUT        ?= $(CURDIR)/build/piper-bundle
@@ -318,9 +304,7 @@ endif
         kadet-engine-input kadet-bundle kadet-bundle-arm64 kadet-test kadet-smoke \
         largo-engine-input largo-bundle largo-bundle-arm64 largo-test largo-smoke \
         tremola-engine-input tremola-bundle tremola-bundle-arm64 tremola-test tremola-smoke \
-        espeak-bundle espeak-plugin-bundle espeak-install-test \
-        rhvoice-bundle rhvoice-install-test \
-        piper-bundle piper-install-test plugin-coexistence-test \
+        espeak-bundle rhvoice-bundle piper-bundle \
         piper-streaming-bundle piper-streaming-contract-test piper-streaming-real-test
 
 # Shared validation for the native bundle targets (container and local modes).
@@ -860,8 +844,7 @@ tremola-smoke:
 ## schema-2 bundle + host-requirements sidecar + ELF audit report + archive in
 ## scripts/build_native_bundles_container.sh. Set NATIVE_BUNDLE_MODE=local to
 ## run cmd/voicego-engine-espeak/build_bundle.py directly against a normalized
-## engine input (ESPEAK_FLAGS forwarded; use --engine-dir; legacy pre-1.1
-## flags are routed to the frozen build_bundle_legacy.py; ESPEAK_OUT must be
+## engine input (ESPEAK_FLAGS forwarded; use --engine-dir; ESPEAK_OUT must be
 ## absent/empty unless --force is in ESPEAK_FLAGS).
 espeak-bundle:
 	$(call require_native_mode)
@@ -890,91 +873,6 @@ espeak-bundle:
 			$(ESPEAK_FLAGS); \
 	fi
 
-## espeak-plugin-bundle: FROZEN pre-1.1.0 classic espeak signed W6 plugin
-## bundle (bundled libespeak.so.1; current releases use espeak-bundle/catalog).
-## NOT in gate. Default
-## NATIVE_BUNDLE_MODE=container builds the audited schema-2 bundle in Debian 11
-## (ESPEAK_INPUTS = staged legacy classic espeak source) and then runs
-## scripts/build_espeak_plugin_bundle.py --input-dir on it to sign plugin.json
-## and write the deterministic .tar.gz + .sha256 (+ sidecar/catalog fragment).
-## Set NATIVE_BUNDLE_MODE=local to keep the direct wrapper/build_bundle.py host
-## flow. Signing is required: ESPEAK_SIGNING_KEY is an external PKCS#8 PEM
-## Ed25519 private key (never in the repo) and ESPEAK_KEY_ID matches its
-## trust-ring key_id. Local tests only: ESPEAK_W6_FLAGS=--allow-unsigned.
-## ESPEAK_CATALOG_OUT writes a signed catalog fragment next to the bundle;
-## ESPEAK_DATA_MANIFEST points at the pinned espeak-data build manifest
-## (required when ESPEAK_CATALOG_OUT is set). ESPEAK_VERSION overrides the
-## plugin version in container mode.
-espeak-plugin-bundle:
-	$(call require_native_mode)
-	$(call require_container_input,$(ESPEAK_INPUTS),ESPEAK_INPUTS)
-	@if [ "$(NATIVE_BUNDLE_MODE)" = "container" ]; then \
-		if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
-			echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
-			exit 2; \
-		fi; \
-		mkdir -p "$(CURDIR)/build/native" || exit 1; \
-		scratch="$$(mktemp -d "$(CURDIR)/build/native/espeak-plugin.XXXXXX")" || exit 1; \
-		cleanup() { rm -rf -- "$$scratch"; }; \
-		trap cleanup EXIT; \
-		trap 'cleanup; exit 130' INT; \
-		trap 'cleanup; exit 143' TERM; \
-		bash "$(NATIVE_BUNDLE_RUNNER)" \
-			--engine espeak \
-			--arch "$(NATIVE_BUNDLE_ARCH)" \
-			--distro "$(NATIVE_BUNDLE_DISTRO)" \
-			--inputs "$(ESPEAK_INPUTS)" \
-			--out "$$scratch/bundle" \
-			--go-version "$(NATIVE_BUNDLE_GO_VERSION)" \
-			--source-date-epoch "$(NATIVE_BUNDLE_EPOCH)" \
-			--jobs "$(NATIVE_BUNDLE_JOBS)" \
-			$(if $(ESPEAK_SMOKE_DATA),--smoke-data "$(ESPEAK_SMOKE_DATA)") \
-			$(if $(ESPEAK_VERSION),--version "$(ESPEAK_VERSION)") \
-			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") || exit 1; \
-		python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
-			--input-dir "$$scratch/bundle" \
-			--host-requirements "$$scratch/espeak.host-requirements.json" \
-			--out-dir "$(ESPEAK_PLUGIN_OUT)" \
-			--arch "$(NATIVE_BUNDLE_ARCH)" \
-			$(if $(NATIVE_BUNDLE_REVISION),--revision "$(NATIVE_BUNDLE_REVISION)") \
-			$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
-			$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
-			$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
-			$(if $(ESPEAK_DATA_MANIFEST),--espeak-data-manifest "$(ESPEAK_DATA_MANIFEST)") \
-			--url-base "$(ESPEAK_URL_BASE)" \
-			$(ESPEAK_W6_FLAGS); \
-	else \
-		if [ ! -f "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" ]; then \
-			echo "FATAL: scripts/build_espeak_plugin_bundle.py is missing" >&2; \
-			exit 2; \
-		fi; \
-		python3 "$(CURDIR)/scripts/build_espeak_plugin_bundle.py" \
-			--out-dir "$(ESPEAK_PLUGIN_OUT)" \
-			$(if $(ESPEAK_SIGNING_KEY),--signing-key "$(ESPEAK_SIGNING_KEY)") \
-			$(if $(ESPEAK_KEY_ID),--key-id "$(ESPEAK_KEY_ID)") \
-			$(if $(ESPEAK_CATALOG_OUT),--catalog-out "$(ESPEAK_CATALOG_OUT)") \
-			$(if $(ESPEAK_DATA_MANIFEST),--espeak-data-manifest "$(ESPEAK_DATA_MANIFEST)") \
-			--url-base "$(ESPEAK_URL_BASE)" \
-			$(if $(ESPEAK_VERSION),--version "$(ESPEAK_VERSION)") \
-			$(ESPEAK_W6_FLAGS); \
-	fi
-
-## espeak-install-test: optional classic espeak per-user installer tests
-## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
-## gate). Runs install_contract_test.sh from cmd/voicego-engine-espeak.
-espeak-install-test:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-espeak/install-linux.sh" ]; then \
-		echo "FATAL: cmd/voicego-engine-espeak/install-linux.sh is missing" >&2; \
-		exit 2; \
-	fi
-	@if [ -f "$(CURDIR)/cmd/voicego-engine-espeak/install_contract_test.sh" ]; then \
-		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
-			bash "$(CURDIR)/cmd/voicego-engine-espeak/install_contract_test.sh"; \
-	else \
-		echo "FATAL: cmd/voicego-engine-espeak/install_contract_test.sh is missing" >&2; \
-		exit 2; \
-	fi
-
 ## rhvoice-bundle: optional out-of-core RHVoice plugin bundle (NOT in gate).
 ## Default NATIVE_BUNDLE_MODE=container builds the thin staticlib wrapper inside
 ## the digest-pinned Debian 11 image (RHVOICE_INPUTS = normalized external
@@ -982,9 +880,8 @@ espeak-install-test:
 ## libRHVoice_tts.a) and emits schema-2 bundle + sidecar/report/archive via the
 ## container runner. Set NATIVE_BUNDLE_MODE=local to run
 ## cmd/voicego-engine-rhvoice/build_bundle.py directly against a normalized
-## engine input (RHVOICE_FLAGS forwarded; use --engine-dir; legacy pre-1.1
-## flags are routed to the frozen build_bundle_legacy.py; RHVOICE_OUT must be
-## absent/empty unless --force is in RHVOICE_FLAGS).
+## engine input (RHVOICE_FLAGS forwarded; use --engine-dir; RHVOICE_OUT must
+## be absent/empty unless --force is in RHVOICE_FLAGS).
 rhvoice-bundle:
 	$(call require_native_mode)
 	$(call require_container_input,$(RHVOICE_INPUTS),RHVOICE_INPUTS)
@@ -1010,36 +907,6 @@ rhvoice-bundle:
 		python3 "$(CURDIR)/cmd/voicego-engine-rhvoice/build_bundle.py" \
 			--out "$(RHVOICE_OUT)" \
 			$(RHVOICE_FLAGS); \
-	fi
-
-## rhvoice-install-test: optional RHVoice per-user installer tests (scratch
-## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
-## Prefers install_contract_test.sh when present, otherwise exercises
-## install-linux.sh --dry-run in a scratch work-tree HOME/XDG tree.
-rhvoice-install-test:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-rhvoice/install-linux.sh" ]; then \
-		echo "FATAL: cmd/voicego-engine-rhvoice/install-linux.sh is missing" >&2; \
-		exit 2; \
-	fi
-	@if [ -f "$(CURDIR)/cmd/voicego-engine-rhvoice/install_contract_test.sh" ]; then \
-		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
-			bash "$(CURDIR)/cmd/voicego-engine-rhvoice/install_contract_test.sh"; \
-	else \
-		echo "note: cmd/voicego-engine-rhvoice/install_contract_test.sh is missing; running install-linux.sh --dry-run in scratch HOME/XDG"; \
-		mkdir -p "$(CURDIR)/build" || exit 1; \
-		scratch=$$(mktemp -d "$(CURDIR)/build/rhvoice-install-test.XXXXXX") || exit 1; \
-		cleanup() { rm -rf -- "$$scratch"; }; \
-		trap 'cleanup' EXIT; \
-		trap 'cleanup; exit 130' INT; \
-		trap 'cleanup; exit 143' TERM; \
-		trap 'cleanup; exit 129' HUP; \
-		mkdir -p "$$scratch/home" "$$scratch/config" "$$scratch/data" "$$scratch/cache" "$$scratch/state"; \
-		env HOME="$$scratch/home" \
-			XDG_CONFIG_HOME="$$scratch/config" \
-			XDG_DATA_HOME="$$scratch/data" \
-			XDG_CACHE_HOME="$$scratch/cache" \
-			XDG_STATE_HOME="$$scratch/state" \
-			bash "$(CURDIR)/cmd/voicego-engine-rhvoice/install-linux.sh" --dry-run; \
 	fi
 
 ## piper-bundle: optional out-of-core piper plugin bundle (NOT in gate).
@@ -1111,36 +978,6 @@ piper-streaming-bundle:
 			--out "$(PIPER_STREAMING_OUT)" $(PIPER_STREAMING_FLAGS); \
 	fi
 
-## piper-install-test: optional piper per-user installer tests (scratch
-## HOME/XDG only; never touches live paths, daemons or audio; NOT in gate).
-## Prefers install_contract_test.sh when present, otherwise exercises
-## install-linux.sh --dry-run in a scratch work-tree HOME/XDG tree.
-piper-install-test:
-	@if [ ! -f "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" ]; then \
-		echo "FATAL: cmd/voicego-engine-piper/install-linux.sh is missing" >&2; \
-		exit 2; \
-	fi
-	@if [ -f "$(CURDIR)/cmd/voicego-engine-piper/install_contract_test.sh" ]; then \
-		TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
-			bash "$(CURDIR)/cmd/voicego-engine-piper/install_contract_test.sh"; \
-	else \
-		echo "note: cmd/voicego-engine-piper/install_contract_test.sh is missing; running install-linux.sh --dry-run in scratch HOME/XDG"; \
-		mkdir -p "$(CURDIR)/build" || exit 1; \
-		scratch=$$(mktemp -d "$(CURDIR)/build/piper-install-test.XXXXXX") || exit 1; \
-		cleanup() { rm -rf -- "$$scratch"; }; \
-		trap 'cleanup' EXIT; \
-		trap 'cleanup; exit 130' INT; \
-		trap 'cleanup; exit 143' TERM; \
-		trap 'cleanup; exit 129' HUP; \
-		mkdir -p "$$scratch/home" "$$scratch/config" "$$scratch/data" "$$scratch/cache" "$$scratch/state"; \
-		env HOME="$$scratch/home" \
-			XDG_CONFIG_HOME="$$scratch/config" \
-			XDG_DATA_HOME="$$scratch/data" \
-			XDG_CACHE_HOME="$$scratch/cache" \
-			XDG_STATE_HOME="$$scratch/state" \
-			bash "$(CURDIR)/cmd/voicego-engine-piper/install-linux.sh" --dry-run; \
-	fi
-
 ## piper-streaming-contract-test: optional install-contract check for the
 ## piper-streaming plugin bundle and voice asset layout (positive + negative
 ## symlink/extra-root/missing-requirement cases; scratch under build/, never
@@ -1166,20 +1003,6 @@ piper-streaming-real-test:
 	PIPER_STREAMING_REAL_BUNDLE="$(PIPER_STREAMING_REAL_BUNDLE)" \
 	PIPER_STREAMING_REAL_MODEL_ARCHIVE="$(PIPER_STREAMING_REAL_MODEL_ARCHIVE)" \
 	bash "$(CURDIR)/scripts/test_piper_streaming_real.sh"
-
-## plugin-coexistence-test: cross-engine installer coexistence contract test
-## (scratch HOME/XDG only; never touches live paths, daemons or audio; NOT in
-## gate). Installs schema-2 classic espeak, RHVoice and Piper bundles with
-## differing bundled libstdc++/libgcc_s into one scratch tree in several
-## orders and verifies private libs, digests, activation symlinks and runtime
-## resolution.
-plugin-coexistence-test:
-	@if [ ! -f "$(CURDIR)/scripts/plugin_coexistence_test.sh" ]; then \
-		echo "FATAL: scripts/plugin_coexistence_test.sh is missing" >&2; \
-		exit 2; \
-	fi
-	@TEST_TMP_ROOT="$(TEST_TMP_ROOT)" \
-		bash "$(CURDIR)/scripts/plugin_coexistence_test.sh"
 
 ## gate: the full Phase-4.10 gate (default + ctest + real-headless sink tests +
 ## clean-tmp regression + real compiles + linkage proof + tests + vet + fmt +
@@ -1244,9 +1067,9 @@ install-engine-espeak-ng: engine-espeak-ng-real
 
 ## Optional out-of-core engines (classic espeak, RHVoice, piper): their sources
 ## remain in-tree and buildable as stubs via `make build`/`go build ./...` and
-## as real plugins through espeak-bundle/espeak-plugin-bundle/rhvoice-bundle/
-## piper-bundle above; they are not installed by `make install` and are not
-## part of the core release/gate.
+## as real plugins through espeak-bundle/rhvoice-bundle/piper-bundle/
+## piper-streaming-bundle above; they are not installed by `make install` and
+## are not part of the core release/gate.
 
 ## voicegod-real: build the voicegod daemon with the REAL audio-sink tags
 ## (alsa_real,jack_real,pipewire_real). voicegod links NO TTS library — engines
@@ -1289,12 +1112,9 @@ install-core-metadata:
 ## (v2.0.4 RC build mistake, 2026-06-03) cannot happen via this target because
 ## install-engine-espeak-ng depends on its -real sub-target. Optional
 ## out-of-core plugins (classic espeak, RHVoice, piper, Newfon, Kadet, Tremola) are
-## installed per-user from their own bundle (classic espeak:
-## espeak-plugin-bundle then `voicego plugin install --file`; legacy
-## espeak-bundle + install-linux.sh still works; rhvoice-bundle +
-## cmd/voicego-engine-rhvoice/install-linux.sh; piper-bundle +
-## cmd/voicego-engine-piper/install-linux.sh; newfon-bundle/kadet-bundle and
-## the other external-engine bundles), not by this target.
+## installed per-user from the default signed catalog or from local bundles
+## with `voicego plugin install --file`; see the per-engine bundle targets and
+## docs/PLUGIN_DISTRIBUTION.md), not by this target.
 install: install-voicegod install-voicego-cli install-core-metadata install-engine-espeak-ng
 	@echo ""
 	@echo "voicego installed:"

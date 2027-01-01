@@ -140,11 +140,11 @@ func TestCoreEspeakNGMetadata(t *testing.T) {
 	}
 }
 
-// classicEspeakConfigSchema mirrors the schema embedded by
-// scripts/build_espeak_plugin_bundle.py (classic_config_schema) and the
+// classicEspeakConfigSchema mirrors the schema emitted by
+// scripts/plugin_catalog_metadata.py (config_schema("espeak")) and the
 // cmd/voicego-engine-espeak Config struct. It is the schema shipped in the
-// classic espeak W6 bundle manifest; the template shipped in the bundle and
-// configs/engines/espeak.toml must cover exactly these keys.
+// classic espeak catalog bundle manifest; the template shipped in the bundle
+// and configs/engines/espeak.toml must cover exactly these keys.
 func classicEspeakConfigSchema() *enginehost.PluginConfigSchema {
 	raw := func(s string) json.RawMessage { return json.RawMessage(s) }
 	return &enginehost.PluginConfigSchema{

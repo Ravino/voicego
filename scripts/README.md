@@ -89,7 +89,7 @@ scratch dir is created under the project temp root (`<repo>/tmp` or
 **Purpose.** Small stdlib helper imported by `scripts/test_*.py` and Python
 build helpers (`data_asset_common.py`, `elf_audit.py`,
 `plugin_catalog_common.py`, `build_plugin_catalog.py`,
-`piper_streaming_models.py`, `resolve_plugin_inputs.py`). Its `tmp_root()`
+`resolve_plugin_inputs.py`). Its `tmp_root()`
 resolves the project temp root and `configure()` points both
 `tempfile.tempdir` and child-process `TMPDIR` at it, so Python `tempfile`
 defaults, fixtures and subprocesses stay off root `/tmp` and
@@ -841,14 +841,11 @@ assets verified by `build_espeak_voice_assets.py`/
 `build_rhvoice_voice_assets.py`/`build_piper_voice_assets.py`/
 `build_piper_streaming_voice_assets.py` (piper and piper-streaming model
 archives stay hosted on the engine repositories' `voicepacks-v1` releases,
-Option B). The pre-1.1.0/pre-1.2.0/pre-1.1.0 helpers
-(`build_bundle_legacy.py`, `install-linux.sh`,
-`scripts/build_espeak_plugin_bundle.py`, `scripts/build_rhvoice_native.sh`,
-`scripts/build_rhvoice_data_assets.py`, `scripts/build_piper_streaming_native.sh`,
-`scripts/piper_streaming_models.py`, `contrib/build/smoke/build_piper_streaming_assets.sh`,
-Make targets `espeak-plugin-bundle`, `espeak-install-test`,
-`rhvoice-install-test`, `piper-install-test`) remain frozen for older
-bundled-library versions.
+Option B). The obsolete pre-1.1.0/pre-1.2.0 in-repo recipes, builders,
+`build_bundle_legacy.py`, `install-linux.sh`, installer-contract helpers and
+the `espeak-plugin-bundle`/`*-install-test` Make targets were removed in
+ADR-0024 Phase 5; older published bundles remain installable from the
+immutable catalog.
 
 ### `install_release.sh`
 
@@ -1041,9 +1038,9 @@ devices:
   `configs/release`, plugin docs, `examples/external-engine`,
   `packaging/metadata/espeak-ng/plugin.json`,
   `examples/engines.d/espeak.toml`, the classic espeak config template and
-  `scripts/build_espeak_plugin_bundle.py`), validates the wrapper's
-  `classic_config_schema()` against the template active keys and the drop-in
-  with Python `-I`, and when Go is
+  `scripts/plugin_catalog_metadata.py`), validates
+  `plugin_catalog_metadata.config_schema("espeak")` against the template active
+  keys and the drop-in with Python `-I`, and when Go is
   available an offline build (`GOPROXY=off`, warm module cache required) of
   `go build ./...`, `voicegod`, `voicego`, `voicego` `--help`,
   `voicego-plugin`, the external example module
@@ -1291,14 +1288,14 @@ supplied.
   validates the immutable archive/layout, deterministically repacks it to the
   pinned digest/size and writes the archive, `.sha256` sidecar and
   `espeak-data-manifest.json` (recipe `espeak-voice-pack-release-v1`). The
-  legacy `build_espeak_data_asset.py` remains frozen for pre-1.1.0 versions.
+  legacy `build_espeak_data_asset.py` was removed in ADR-0024 Phase 5.
 - **`build_rhvoice_voice_assets.py build-catalog`** — thin verifier for the
   pinned external RHVoice `voicepacks-vN` release (`rhvoice-lang-ru` + 18
   `rhvoice-voice-*` archives): validates the immutable archives/layouts,
   deterministically repacks them to the pinned digests/sizes and writes the
   archives, `.sha256` sidecars and `rhvoice-data-manifest.json` (recipe
   `rhvoice-voice-pack-release-v1`). The legacy
-  `build_rhvoice_data_assets.py` remains frozen for pre-1.1.0 versions.
+  `build_rhvoice_data_assets.py` was removed in ADR-0024 Phase 5.
 - **`build_piper_voice_assets.py build-catalog`** — thin verifier for the
   pinned external Piper `voicepacks-vN` release (five model archives
   `<id>-1.1.0.tar.gz`): validates the immutable archive/layout
@@ -1306,8 +1303,8 @@ supplied.
   digest/size and writes `piper-data-manifest.json` (recipe
   `piper-model-release-v1`) with archive URLs pointing at the engine
   repository release (Option B); archives are not copied into the output
-  directory. The legacy `piper-models` tts-models recipe remains frozen for
-  pre-1.2.0 versions.
+  directory. The legacy `piper-models` tts-models recipe was removed in
+  ADR-0024 Phase 5.
 - **`build_piper_streaming_voice_assets.py build-catalog`** — thin stdlib
   verifier for the pinned external piper-streaming `voicepacks-vN` release
   (five split streaming model archives `piper-streaming-<voice>-1.0.0.tar.gz`):
@@ -1318,8 +1315,8 @@ supplied.
   repository `voicepacks-v1` release (Option B); no local archives are staged.
   The legacy `piper-streaming-models`/`split-streaming-bundle-v1` pipeline
   (`scripts/piper_streaming_models.py`,
-  `contrib/build/smoke/build_piper_streaming_assets.sh`) remains frozen for
-  pre-1.1.0 versions.
+  `contrib/build/smoke/build_piper_streaming_assets.sh`) was removed in
+  ADR-0024 Phase 5.
 - **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py` / `build_tremola_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
   VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`),

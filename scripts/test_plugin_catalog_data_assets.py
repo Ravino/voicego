@@ -29,7 +29,6 @@ import vg_tmp  # noqa: E402
 
 vg_tmp.configure()
 
-import build_espeak_plugin_bundle as wrapper  # noqa: E402
 import build_plugin_catalog as builder  # noqa: E402
 import plugin_catalog_common as common  # noqa: E402
 import plugin_catalog_metadata as metadata  # noqa: E402
@@ -970,74 +969,6 @@ class EspeakMetadataTest(unittest.TestCase):
             assets = metadata.asset_templates(engine)
             ids = [asset["id"] for asset in assets]
             self.assertEqual(len(ids), len(set(ids)))
-
-    def test_wrapper_centralization_and_schema2_bundle(self) -> None:
-        self.assertEqual(wrapper.classic_config_schema(), metadata.config_schema("espeak"))
-        with tempfile.TemporaryDirectory(prefix="voicego-wrapper-test-") as raw:
-            tmp = Path(raw)
-            repo = tmp / "repo"
-            repo.mkdir()
-            bundle = tmp / "legacy"
-            (bundle / "lib").mkdir(parents=True)
-            files: dict[str, tuple[bytes, str]] = {
-                "voicego-engine-espeak": (b"#!/bin/sh\nexit 0\n", "0755"),
-                "espeak.example.toml": (b"# classic template\n", "0644"),
-                "espeak-LICENSE.txt": (b"GPLv3 text\n", "0644"),
-                "lib/libespeak.so.1": (b"fake libespeak\n", "0644"),
-            }
-            manifest_files: dict[str, object] = {}
-            for name, (content, mode) in files.items():
-                path = bundle / name
-                path.write_bytes(content)
-                path.chmod(0o755 if mode == "0755" else 0o644)
-                manifest_files[name] = {
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                    "mode": mode,
-                }
-            (bundle / "manifest.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "engine": "espeak",
-                        "plugin_version": "1.0.0",
-                        "files": manifest_files,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            out_dir = tmp / "out"
-            argv = [
-                "build_espeak_plugin_bundle.py",
-                "--repo",
-                str(repo),
-                "--input-dir",
-                str(bundle),
-                "--out-dir",
-                str(out_dir),
-                "--arch",
-                "amd64",
-                "--revision",
-                "testrev",
-                "--allow-unsigned",
-            ]
-            with mock.patch.object(sys, "argv", argv):
-                self.assertEqual(wrapper.main(), 0)
-            archive = out_dir / "espeak-1.0.0-linux-amd64.tar.gz"
-            self.assertTrue(archive.is_file())
-            archive_data, archive_modes = common.read_archive(archive)
-            self.assertIn("plugin.json", archive_data)
-            self.assertNotIn("plugin.json.sig", archive_data)
-            self.assertEqual(archive_modes["voicego-engine-espeak"], 0o755)
-            manifest = json.loads(archive_data["plugin.json"].decode("utf-8"))
-            common.validate_manifest(manifest)
-            self.assertEqual(manifest["schema_version"], 2)
-            self.assertEqual(manifest["runtime_config"], metadata.config_schema("espeak"))
-            self.assertEqual(manifest["assets"], metadata.ASSET_KINDS["espeak"])
-            self.assertEqual(
-                [req["id"] for req in manifest["runtime"]["requirements"]],
-                ["espeak_data"],
-            )
-
 
 class DataManifestLoaderTest(unittest.TestCase):
     def test_loads_sibling_stream_c_manifests(self) -> None:

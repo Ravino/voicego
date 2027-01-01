@@ -410,48 +410,8 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-LEGACY_ONLY_FLAGS = {
-    "--sherpa-lib-dir",
-    "--runtime-lib-dir",
-    "--onnxruntime-license",
-    "--sherpa-license",
-}
-NEW_ONLY_FLAGS = {
-    "--engine-dir",
-    "--header-sha256",
-    "--abi-major",
-    "--abi-minor",
-    "--max-glibc",
-    "--readelf",
-    "--ldd",
-    "--host-requirements",
-    "--archive-out",
-}
-
-
-def _legacy_invocation(argv: list[str]) -> bool:
-    flags = {arg.split("=", 1)[0] for arg in argv if arg.startswith("--")}
-    if flags & LEGACY_ONLY_FLAGS:
-        return True
-    if os.environ.get("PIPER_ENGINE_DIR"):
-        return False
-    if flags & NEW_ONLY_FLAGS:
-        return False
-    return True
-
-
 def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if _legacy_invocation(raw_argv):
-        legacy = Path(__file__).resolve().with_name("build_bundle_legacy.py")
-        if not legacy.is_file():
-            print(f"error: frozen legacy piper builder not found: {legacy}", file=sys.stderr)
-            return 1
-        proc = subprocess.run(
-            [sys.executable, str(legacy), *raw_argv], check=False
-        )
-        return proc.returncode
-    args = parser().parse_args(raw_argv)
+    args = parser().parse_args(argv)
     try:
         out = build(args)
     except BuildError as exc:

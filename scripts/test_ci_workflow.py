@@ -226,7 +226,6 @@ class CiWorkflowTest(unittest.TestCase):
             "race",
             "plugin-contract",
             "python-stdlib-tests",
-            "installer-contracts",
             "ctest",
             "real-headless-tests",
             "security",
@@ -235,6 +234,7 @@ class CiWorkflowTest(unittest.TestCase):
             data = jobs[job]
             self.assertEqual(data.get("needs"), "changes", job)
             self.assertEqual(data.get("if"), "needs.changes.outputs.core == 'true'", job)
+        self.assertNotIn("installer-contracts", jobs)
         self.assertNotIn("test-race-summary", jobs)
         engine_ci = jobs["engine-ci"]
         self.assertEqual(engine_ci.get("needs"), "changes")
@@ -474,7 +474,7 @@ class CiWorkflowTest(unittest.TestCase):
         for engine, script in (
             ("zarya", "test_zarya_voice_assets.py"),
             ("espeak-ng", "test_build_espeak_ng_data_asset.py"),
-            ("piper-streaming", "test_piper_streaming_models.py"),
+            ("piper-streaming", "test_piper_streaming_voice_assets.py"),
         ):
             names = [
                 item.name

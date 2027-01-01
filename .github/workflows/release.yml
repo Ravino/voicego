@@ -75,12 +75,9 @@
 # metadata (packaging/metadata/espeak-ng/plugin.json -> usr/share/voicego/
 # engines/espeak-ng/plugin.json). Optional out-of-core per-user plugins
 # (classic espeak, RHVoice, piper) are built separately; they are not compiled
-# or packaged by this workflow. The classic espeak W6 plugin bundle
-# (espeak-<version>-linux-<arch>.tar.gz) is built/signed locally with
-# scripts/build_espeak_plugin_bundle.py from the legacy build_bundle.py output
-# and published to the plugin-catalog release; it requires the project
-# ed25519 signing key held outside the repository (runbook in
-# docs/INSTALL.md), so no release job or secret is wired here yet.
+# or packaged by this workflow. Optional plugin bundles (including classic
+# espeak) are built and signed by the plugin-catalog publish workflow; the
+# obsolete W6 legacy helper was removed in ADR-0024 Phase 5.
 #
 # Build/probe details:
 #   - Go 1.26.12 (keep in sync with go.mod toolchain);

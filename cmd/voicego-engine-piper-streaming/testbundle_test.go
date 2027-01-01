@@ -71,8 +71,8 @@ func writeJSONFile(t *testing.T, path string, v any) {
 }
 
 // testQualificationChecks returns the six ADR-0020 qualification check
-// objects emitted by scripts/piper_streaming_models.py
-// evaluate_qualification, all passing. Field names mirror the Python schema so
+// objects emitted by the external piper-streaming qualify tooling, all
+// passing. Field names mirror the qualify schema so
 // fixtures stay verifiable by verify_bundle(require_pass=True).
 func testQualificationChecks() map[string]any {
 	return map[string]any{

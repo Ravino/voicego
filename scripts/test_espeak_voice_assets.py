@@ -217,7 +217,8 @@ class EspeakVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("espeak data sidecar", proc.stderr)
 
-        # Dual-accept: the frozen legacy recipe stays accepted without a sidecar.
+        # ADR-0024 Phase 5: the removed legacy recipe is rejected even without
+        # sidecars; only the external voice-pack release recipe is accepted.
         manifest_path = data_root / "espeak" / "espeak-data-manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["recipe"] = "espeak-classic-data-build-v1"
@@ -226,8 +227,8 @@ class EspeakVoiceAssetsTest(unittest.TestCase):
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("espeak=1", proc.stdout)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("espeak manifest recipe", proc.stderr)
 
 
 if __name__ == "__main__":

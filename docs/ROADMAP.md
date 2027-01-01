@@ -143,9 +143,8 @@ Phase-5 work follows.
 - **RHVoice and piper moved out of the core release (v2.6.0):** both are
   built from native bundles (`build_bundle.py`, optional
   `make rhvoice-bundle`/`piper-bundle` outside `make gate`) and installed per
-  user with `install-linux.sh` (XDG plugin directory, generated
-  `engines/<name>.toml`, backed-up config append, validation with
-  `voicego-plugin check` and `voicegod -lint`, no service/audio actions).
+  user (XDG plugin directory, generated `engines/<name>.toml`; the v2.6
+  `install-linux.sh` installers were later removed in ADR-0024 Phase 5).
   Piper shared libraries installed under `.../voicego/plugins/lib` and models
   stayed user-supplied in v2.6 (curated piper models became schema-2 assets
   post-v2.7.3, ADR-0019); RHVoice used `librhvoice5` plus `rhvoice-*` voice
@@ -184,8 +183,9 @@ Phase-5 work follows.
   managed `engines.d/` drop-ins, shared `mutation.lock` ledger/journals/
   backups/rollback and automatic reload of a verified matching daemon
   (`--no-reload` opts out). Model downloads remained deferred in v2.7.0 and
-  landed later as Phase-1 piper provisioning (see post-v2.7.3 below). Adds the
-  signed classic espeak bundle builder (`make espeak-plugin-bundle`).
+  landed later as Phase-1 piper provisioning (see post-v2.7.3 below). Added the
+  signed classic espeak bundle builder (`make espeak-plugin-bundle`, removed
+  in ADR-0024 Phase 5).
 - **Published signed plugin catalog and shell completion (v2.7.2):** the
   default catalog is live on the `plugin-catalog` release tag, signed with
   key id `voicego-catalog-2026`, containing espeak (classic) 1.0.0, RHVoice
@@ -307,13 +307,14 @@ Phase-5 work follows.
     host compatibility selection, `tar.gz`/`tar.bz2` asset extraction, and
     piper catalog models `ru_RU-irina-medium`/`en_US-amy-low` delivered as
     assets (piper plugin 1.1.0); 2.7.x local piper model trees are `unmanaged`.
-    The legacy `build_bundle.py` and `install-linux.sh` scripts for piper,
-    RHVoice and classic espeak use schema-2 `plugin.json` and a private
-    per-engine `plugins/<engine>/` layout (`plugins/<engine>/lib/` plus a flat
-    relative activation symlink), so they coexist without overwriting a
-    shared `plugins/lib/`; `make plugin-coexistence-test` and the per-engine
-    `*-install-test` targets verify this in scratch trees (Newfon is now an
-    external engine built with `build_native.sh`/`build_bundle.py`).
+    The `build_bundle.py` builders for piper, RHVoice and classic espeak emit
+    schema-2 `plugin.json` bundles with a private per-engine
+    `plugins/<engine>/` layout (`plugins/<engine>/lib/` plus a flat relative
+    activation symlink), so engines coexist without overwriting a shared
+    `plugins/lib/`. The legacy `build_bundle_legacy.py`, `install-linux.sh`,
+    installer-contract and coexistence targets were removed in ADR-0024
+    Phase 5 (Newfon is an external engine built with
+    `build_native.sh`/`build_bundle.py`).
   - Installed-state parity in `plugin search`/`list`/`info` (managed vs
     discovered unmanaged, shared status labels and JSON fields);
     `SET OUTPUT_MODULE default` resetting to the configured default engine for

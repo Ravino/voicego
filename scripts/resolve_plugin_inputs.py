@@ -11,12 +11,16 @@ the per-engine input tree used by the data recipes or native source builds.
 Examples::
 
     python3 scripts/resolve_plugin_inputs.py data \
-        --lock plugins/upstreams.lock.json --engine rhvoice \
-        --out build/data-inputs/rhvoice --cache-dir build/pins/cache
+        --lock plugins/upstreams.lock.json --engine espeak-ng \
+        --out build/data-inputs/espeak-ng --cache-dir build/pins/cache
 
     python3 scripts/resolve_plugin_inputs.py native \
-        --lock plugins/upstreams.lock.json --engine rhvoice \
-        --out build/native-inputs/rhvoice --cache-dir build/pins/cache
+        --lock plugins/upstreams.lock.json --engine espeak-ng \
+        --out build/native-inputs/espeak-ng --cache-dir build/pins/cache
+
+    python3 scripts/resolve_plugin_inputs.py engine \
+        --lock plugins/upstreams.lock.json --engine rhvoice --arch amd64 \
+        --out build/native-inputs/rhvoice-amd64 --cache-dir build/pins/cache
 
 The command fails closed on any missing, unpinned, tampered or unsafe input.
 It writes ``resolution.json`` only when ``--metadata-out`` is supplied and
@@ -63,16 +67,11 @@ MAX_FILES = 200_000
 MAX_FILE_BYTES = 1024 * 1024 * 1024
 
 DATA_ENGINES = {
-    "rhvoice": "rhvoice-data",
-    "espeak": "espeak-data",
     "espeak-ng": "espeak-ng-data",
     "newfon": "newfon-rulex-data",
 }
 NATIVE_ENGINES = {
-    "rhvoice": "rhvoice-source",
-    "espeak": "espeak-native-source",
     "espeak-ng": "espeak-ng-data",
-    "piper-streaming": "piper-streaming-source",
 }
 
 # External engine release contracts are defined once in engine_contracts.py
@@ -458,121 +457,6 @@ def _extract_tar(
     return files
 
 
-def _read_ar_members(data: bytes, what: str) -> dict[str, bytes]:
-    if not data.startswith(b"!<arch>\n"):
-        _fail(f"{what}: not an ar archive")
-    pos = 8
-    result: dict[str, bytes] = {}
-    while pos < len(data):
-        if pos + 60 > len(data):
-            _fail(f"{what}: truncated ar member header")
-        header = data[pos : pos + 60]
-        pos += 60
-        if header[58:60] != b"`\n":
-            _fail(f"{what}: invalid ar member header")
-        try:
-            name = header[:16].decode("ascii").strip().rstrip("/")
-            size = int(header[48:58].decode("ascii").strip())
-        except (UnicodeDecodeError, ValueError):
-            _fail(f"{what}: invalid ar member metadata")
-        if size < 0 or pos + size > len(data):
-            _fail(f"{what}: truncated ar member")
-        result[name] = data[pos : pos + size]
-        pos += size
-        if pos % 2:
-            pos += 1
-    return result
-
-
-def _extract_deb_espeak_v2(archive: Path, dest: Path, *, what: str) -> int:
-    """Extract espeak-data from a Debian binary package into dest/espeak-data."""
-    try:
-        data = Path(archive).read_bytes()
-    except OSError as exc:
-        _fail(f"{what}: cannot read deb archive: {exc}")
-    members = _read_ar_members(data, what)
-    data_member = None
-    for name in sorted(members):
-        if name.startswith("data.tar"):
-            data_member = members[name]
-            break
-    if data_member is None:
-        _fail(f"{what}: deb archive has no data.tar member")
-    with tempfile.TemporaryDirectory(prefix="voicego-deb-") as tmp:
-        tmp_tar = Path(tmp) / "data.tar"
-        tmp_tar.write_bytes(data_member)
-        with tarfile.open(tmp_tar, "r:*") as tf:
-            names = [_normalize_member(m.name) for m in tf.getmembers()]
-        prefix = None
-        for name in names:
-            if not name:
-                continue
-            parts = name.split("/")
-            if "espeak-data" in parts:
-                idx = parts.index("espeak-data")
-                candidate = "/".join(parts[: idx + 1])
-                if prefix is None or len(candidate) < len(prefix):
-                    prefix = candidate
-        if prefix is None:
-            _fail(f"{what}: deb archive does not contain espeak-data/")
-        payload_dest = Path(dest) / "espeak-data"
-        _ensure_real_dir(payload_dest, what)
-        entries: list[tuple[tarfile.TarInfo, str]] = []
-        with tarfile.open(tmp_tar, "r:*") as tf:
-            for member in tf.getmembers():
-                if member.issym() or member.islnk():
-                    _fail(f"{what}: deb data archive contains a link member {member.name!r}")
-                if not (member.isdir() or member.isreg()):
-                    _fail(f"{what}: deb data archive contains unsupported member")
-                name = _normalize_member(member.name)
-                if not name:
-                    continue
-                if name == prefix:
-                    continue
-                if not name.startswith(prefix + "/"):
-                    continue
-                rel = name[len(prefix) + 1 :]
-                _internal_relpath(rel, what)
-                entries.append((member, rel))
-            files = 0
-            total = 0
-            seen: set[str] = set()
-            for member, rel in entries:
-                if rel in seen:
-                    _fail(f"{what}: duplicate deb member {rel!r}")
-                seen.add(rel)
-                out_path = payload_dest.joinpath(*rel.split("/"))
-                if member.isdir():
-                    _ensure_real_dir(out_path, what)
-                    continue
-                parent = out_path.parent
-                _ensure_real_dir(parent, what)
-                if out_path.exists() or _is_symlink(out_path):
-                    _fail(f"{what}: deb extraction would overwrite {out_path}")
-                size = member.size
-                if size < 0 or size > MAX_FILE_BYTES:
-                    _fail(f"{what}: deb member exceeds size limit")
-                total += size
-                if total > MAX_EXTRACT_BYTES:
-                    _fail(f"{what}: deb payload exceeds size limit")
-                files += 1
-                if files > MAX_FILES:
-                    _fail(f"{what}: deb payload has too many files")
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    _fail(f"{what}: deb member has no data")
-                with extracted, out_path.open("xb") as out:
-                    remaining = size
-                    while remaining:
-                        chunk = extracted.read(min(1 << 20, remaining))
-                        if not chunk:
-                            _fail(f"{what}: deb member is truncated")
-                        out.write(chunk)
-                        remaining -= len(chunk)
-                os.chmod(out_path, 0o755 if (member.mode & 0o111) else 0o644)
-            return files
-
-
 def extract_input_archive(
     archive: Path,
     out_root: Path,
@@ -583,9 +467,6 @@ def extract_input_archive(
     """Safely extract one input archive into ``out_root/target``."""
     target = _check_target(target, what)
     dest = _ensure_target_bases(Path(out_root), target, what)
-    name = Path(archive).name
-    if name.endswith(".deb"):
-        return _extract_deb_espeak_v2(archive, dest, what=what)
     files = _extract_tar(archive, dest, what=what, strip_single_root=True)
     if files == 0:
         _fail(f"{what}: archive contains no files")
@@ -664,42 +545,6 @@ def validate_expected_artifacts_pinned(entry: dict[str, Any]) -> list[dict[str, 
     return sorted(result, key=lambda item: item["id"])
 
 
-def _find_espeak_data(root: Path) -> Path:
-    matches: list[Path] = []
-
-    def walk(directory: Path, depth: int) -> None:
-        if _is_symlink(directory):
-            return
-        name = directory.name
-        if name == "espeak-data":
-            phondata = directory / "phondata"
-            voices = directory / "voices"
-            if (
-                phondata.is_file()
-                and not _is_symlink(phondata)
-                and voices.is_dir()
-                and not _is_symlink(voices)
-            ):
-                matches.append(directory)
-                return
-        if depth >= 5:
-            return
-        try:
-            children = sorted(directory.iterdir(), key=lambda p: p.name)
-        except OSError:
-            return
-        for child in children:
-            if not _is_symlink(child) and child.is_dir():
-                walk(child, depth + 1)
-
-    walk(Path(root), 0)
-    if not matches:
-        _fail(f"resolved tree {root} does not contain espeak-data")
-    if len(matches) > 1:
-        _fail(f"resolved tree {root} contains multiple espeak-data directories")
-    return matches[0]
-
-
 def _validate_espeak_ng_source(out: Path) -> None:
     source = out / "source"
     for rel in (
@@ -715,20 +560,6 @@ def _validate_espeak_ng_source(out: Path) -> None:
     dictsource = source / "dictsource"
     if not dictsource.is_dir() or _is_symlink(dictsource):
         _fail(f"{out}: missing espeak-ng source marker source/dictsource")
-
-
-def _validate_piper_streaming_inputs(out: Path) -> None:
-    _validate_espeak_ng_source(out)
-    ort_root = out / "sherpa-onnx-go-linux"
-    if not ort_root.is_dir() or _is_symlink(ort_root):
-        _fail(f"{out}: missing sherpa-onnx-go-linux ORT input directory")
-    for arch_dir in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
-        lib = ort_root / "lib" / arch_dir / "libonnxruntime.so"
-        if not lib.is_file() or _is_symlink(lib):
-            _fail(
-                f"{out}: missing ONNX Runtime library "
-                f"sherpa-onnx-go-linux/lib/{arch_dir}/libonnxruntime.so"
-            )
 
 
 def _validate_newfon_source(out: Path) -> None:
@@ -761,58 +592,15 @@ def _validate_newfon_source(out: Path) -> None:
 def validate_staged_tree(engine: str, kind: str, out: Path) -> None:
     """Verify the assembled tree has the minimum layout for its recipe."""
     if kind == "data":
-        if engine == "rhvoice":
-            lang = out / "languages" / "Russian"
-            voices = out / "voices"
-            if not lang.is_dir() or _is_symlink(lang):
-                _fail(f"{out}: missing languages/Russian")
-            if not voices.is_dir() or _is_symlink(voices):
-                _fail(f"{out}: missing voices/")
-            voice_dirs = [
-                p for p in sorted(voices.iterdir()) if p.is_dir() and not _is_symlink(p)
-            ]
-            if not voice_dirs:
-                _fail(f"{out}: voices/ has no voice directories")
-            for voice in voice_dirs:
-                info = voice / "voice.info"
-                if not info.is_file() or _is_symlink(info):
-                    _fail(f"{out}: voice {voice.name!r} has no regular voice.info")
-        elif engine == "espeak":
-            _find_espeak_data(out)
-        elif engine == "espeak-ng":
+        if engine == "espeak-ng":
             _validate_espeak_ng_source(out)
         elif engine == "newfon":
             _validate_newfon_source(out)
-        return
-    if engine == "rhvoice":
-        source = out / "RHVoice"
-        for marker in (
-            source / "CMakeLists.txt",
-            source / "src" / "CMakeLists.txt",
-            source / "cmake" / "thirdParty" / "CCache" / "CMakeLists.txt",
-        ):
-            if not marker.is_file() or _is_symlink(marker):
-                _fail(f"{out}: missing RHVoice source marker {marker.relative_to(out)}")
-        sanitizers = source / "cmake" / "thirdParty" / "sanitizers"
-        if not sanitizers.is_dir() or _is_symlink(sanitizers):
-            _fail(f"{out}: missing RHVoice cmake/thirdParty/sanitizers")
-        return
-    if engine == "espeak":
-        source = out / "espeak"
-        for marker in (
-            source / "src" / "Makefile",
-            source / "src" / "speak_lib.h",
-            source / "espeak-data",
-            source / "debian" / "changelog",
-        ):
-            if not marker.exists() or _is_symlink(marker):
-                _fail(f"{out}: missing eSpeak source marker {marker.relative_to(out)}")
+        else:
+            _fail(f"unsupported {kind} engine {engine!r}")
         return
     if engine == "espeak-ng":
         _validate_espeak_ng_source(out)
-        return
-    if engine == "piper-streaming":
-        _validate_piper_streaming_inputs(out)
         return
     _fail(f"unsupported {kind} engine {engine!r}")
 

@@ -603,11 +603,11 @@ func validateContextProbe(raw json.RawMessage) error {
 	return nil
 }
 
-// requiredQualificationChecks mirrors REQUIRED_QUALIFICATION_CHECKS in
-// scripts/piper_streaming_models.py (ADR-0020). Python
-// verify_bundle(require_pass=True) rejects a qualified bundle unless every
-// name below is present in qualification.checks with literal "pass": true;
-// the Go scanner enforces the same fail-closed set.
+// requiredQualificationChecks mirrors REQUIRED_QUALIFICATION_CHECKS in the
+// external piper-streaming split/qualify tooling (ADR-0020, owned by
+// Ravino/voicego-engine-piper-streaming). That verifier rejects a qualified
+// bundle unless every name below is present in qualification.checks with
+// literal "pass": true; the Go scanner enforces the same fail-closed set.
 var requiredQualificationChecks = [...]string{
 	"receptive_field",
 	"roundtrip",

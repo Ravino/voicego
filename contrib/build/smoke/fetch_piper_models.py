@@ -33,7 +33,7 @@ def main() -> int:
     parser.add_argument(
         "--entry",
         default="",
-        help="lock entry id (default: auto-detect piper-voice-packs, else piper-models)",
+        help="lock entry id (default: piper-voice-packs)",
     )
     parser.add_argument(
         "--only",
@@ -53,9 +53,7 @@ def main() -> int:
         present = {
             e.get("id") for e in lock_entries if isinstance(e, dict)
         }
-        entry_id = (
-            "piper-voice-packs" if "piper-voice-packs" in present else "piper-models"
-        )
+        entry_id = "piper-voice-packs"
     entries = [e for e in lock_entries if e.get("id") == entry_id]
     if len(entries) != 1:
         fail(f"expected exactly one {entry_id} lock entry, found {len(entries)}")
@@ -85,9 +83,7 @@ def main() -> int:
         archive = art.get("archive", name)
         if not isinstance(archive, str) or archive != name:
             fail(f"artifact archive {archive!r} does not match URL basename {name!r}")
-        if entry_id == "piper-models":
-            valid_name = name.startswith("vits-piper-") and name.endswith(".tar.bz2")
-        elif entry_id == "piper-streaming-voice-packs":
+        if entry_id == "piper-streaming-voice-packs":
             valid_name = bool(
                 re.fullmatch(
                     r"piper-streaming-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*"

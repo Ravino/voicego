@@ -241,12 +241,13 @@ PIPER_MODELS_DOWNLOAD_URL = (
 )
 PIPER_MODELS_DEFAULT = "~/.local/share/voicego/models"
 
-# Curated official k2-fsa/sherpa-onnx Piper model bundles (release tag
-# ``tts-models``).  Upstream MODEL_CARD files state unknown/upstream license
-# terms for these datasets, so the catalog points at the model cards rather
-# than inventing an SPDX identifier.  Entries are updated explicitly; models
-# are never auto-discovered from upstream.
-LEGACY_PIPER_MODEL_ASSETS: list[dict[str, Any]] = [
+# Curated official k2-fsa/sherpa-onnx Piper model entries (release tag
+# ``tts-models``): asset IDs, install paths, voices and license provenance for
+# the hosted ``piper-voice-packs`` release.  Upstream MODEL_CARD files state
+# unknown/upstream license terms for these datasets, so the catalog points at
+# the model cards rather than inventing an SPDX identifier.  Entries are
+# updated explicitly; models are never auto-discovered from upstream.
+PIPER_MODEL_ENTRIES: list[dict[str, Any]] = [
     {
         "id": "ru_RU-irina-medium",
         "kind": "model",
@@ -481,7 +482,7 @@ PIPER_MODEL_REQUIRES_PLUGIN = ">=1.1.0 <2.0.0"
 
 def _piper_asset_templates() -> list[dict[str, Any]]:
     templates: list[dict[str, Any]] = []
-    for entry in LEGACY_PIPER_MODEL_ASSETS:
+    for entry in PIPER_MODEL_ENTRIES:
         templates.append(
             _data_asset_common(
                 asset_id=entry["id"],
@@ -518,12 +519,6 @@ def _piper_asset_templates() -> list[dict[str, Any]]:
 # license status from the classic Piper entries above; archive hashes/sizes
 # come from the pinned split-bundle data build manifest.
 PIPER_STREAMING_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
-# Frozen legacy in-repo build/source metadata (pre-1.1.0); dual-accepted by
-# freeze/upgrade tests and retained for existing installs/ledgers.
-PIPER_STREAMING_BUILD_RECIPE = "split-streaming-bundle-v1"
-PIPER_STREAMING_SOURCE_URL = SOURCE_URL
-PIPER_STREAMING_SOURCE_REVISION = "d79a511d0639f14db1be335f91120f1d7111b5df"
-PIPER_STREAMING_NATIVE_BUILD_RECIPE = "piper-streaming-source-build-v1"
 PIPER_STREAMING_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-piper-streaming/releases/tag/voicepacks-v1"
 )
@@ -564,17 +559,12 @@ PIPER_STREAMING_MODEL_ASSETS: list[dict[str, Any]] = [
         "replaces": [],
         "install_path": f"piper-streaming-{entry['id']}",
     }
-    for entry in LEGACY_PIPER_MODEL_ASSETS
+    for entry in PIPER_MODEL_ENTRIES
 ]
 
-RHVOICE_LIBRARY_SONAME = "libRHVoice.so.5"
 RHVOICE_DATA_DEFAULT = "/usr/share/RHVoice"
 RHVOICE_SOURCE_URL = "https://github.com/RHVoice/RHVoice/releases/tag/1.18.5"
-RHVOICE_SOURCE_REVISION = "1.18.5"
-RHVOICE_DATA_BUILD_RECIPE = "rhvoice-data-build-v1"
 RHVOICE_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
-RHVOICE_NATIVE_BUILD_RECIPE = "rhvoice-source-build-v1"
-RHVOICE_ASSET_VERSION = "1.0.0"
 RHVOICE_LANGUAGE_ID = "rhvoice-lang-ru"
 RHVOICE_LANGUAGE_INSTALL_PATH = "languages/Russian"
 # Exact RHVoice profile names from voice.info (case sensitive) paired with the
@@ -633,12 +623,6 @@ RHVOICE_LANGUAGE_LICENSE: dict[str, str] = {
     "license_class": "unknown",
     "license_url": RHVOICE_SOURCE_URL,
 }
-# Frozen legacy classic eSpeak source/data provenance for already-published
-# pre-1.1.0 catalog versions (kept for dual-accept and old build scripts).
-ESPEAK_SOURCE_URL = "https://snapshot.debian.org/package/espeak/1.48.15+dfsg-4/"
-ESPEAK_SOURCE_REVISION = "1.48.15+dfsg-4"
-ESPEAK_DATA_BUILD_RECIPE = "espeak-classic-data-build-v1"
-ESPEAK_NATIVE_BUILD_RECIPE = "espeak-native-source-build-v1"
 ESPEAK_REQUIRES_PLUGIN = ">=1.0.0 <2.0.0"
 ESPEAK_ASSET_VERSION = "1.0.1"
 ESPEAK_DATA_ASSET_ID = "espeak-data"
@@ -666,14 +650,6 @@ PIPER_STREAMING_ENGINE_SOURCE_URL = (
 )
 PIPER_STREAMING_ENGINE_SOURCE_REVISION = "8adf86c5dd7f75d0a996bac4d2c03aa025953a11"
 PIPER_STREAMING_ENGINE_BUILD_RECIPE = "piper-streaming-engine-release-v1"
-RHVOICE_SOURCE_PINNED_URL = (
-    "https://github.com/RHVoice/RHVoice/archive/"
-    "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
-)
-RHVOICE_SOURCE_COMMIT = "6929324d2f0486dc889aebe4e0a630d9ea30b143"
-PIPER_SOURCE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.2"
-PIPER_SOURCE_REVISION = "v1.13.2"
-PIPER_NATIVE_BUILD_RECIPE = "piper-source-build-v1"
 NEWFON_SOURCE_URL = "https://github.com/nikkov199525/newfon"
 NEWFON_SOURCE_REVISION = "d3e37c282ae8ce87e7008db9d74a4a252faa19a3"
 NEWFON_NATIVE_BUILD_RECIPE = "newfon-source-build-v1"

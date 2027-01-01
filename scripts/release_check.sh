@@ -21,8 +21,8 @@
 #     scripts with bash -n and placeholder/backup consistency, configs/release,
 #     packaging/metadata/espeak-ng/plugin.json, examples/external-engine,
 #     examples/engines.d/espeak.toml, plugin docs, classic espeak template and
-#     the classic plugin bundle wrapper scripts/build_espeak_plugin_bundle.py
-#     with a syntax/schema/template cross-check), and (when Go is available)
+#     the catalog metadata config schema with a syntax/schema/template
+#     cross-check), and (when Go is available)
 #     built offline with GOPROXY=off: voicegod + voicego CLI + voicego-plugin,
 #     the external example module against the extracted snapshot, and
 #     `voicego-plugin check` on it. Offline builds need a warm Go module cache
@@ -491,7 +491,7 @@ ensure_source_snapshot() {
         scripts/release_check.sh scripts/build_release.sh \
         scripts/verify_ldd.sh scripts/build_verify_ldd.sh \
         scripts/plugin_contract_check.sh \
-        scripts/build_espeak_plugin_bundle.py \
+        scripts/plugin_catalog_metadata.py \
         contrib/orca/README.md; do
         [ -f "${snap_root}/${rel}" ] || missing+=("${rel}")
     done
@@ -552,13 +552,15 @@ ensure_source_snapshot() {
             die "source snapshot shell syntax error: ${sh_file}"
     done
     command -v python3 >/dev/null 2>&1 || \
-        die "python3 not found (needed to validate the classic espeak bundle wrapper)"
-    if ! python3 -I - \
-        "${snap_root}/scripts/build_espeak_plugin_bundle.py" \
+        die "python3 not found (needed to validate the classic espeak metadata schema)"
+    local val_tmp="${dest}/val-tmp"
+    (umask 077; mkdir -p -- "${val_tmp}")
+    if ! TMPDIR="${val_tmp}" TEST_TMP_ROOT="${val_tmp}" python3 -I - \
+        "${snap_root}/scripts/plugin_catalog_metadata.py" \
         "${snap_root}/cmd/voicego-engine-espeak/espeak.example.toml" \
         "${snap_root}/configs/engines/espeak.toml" \
         "${snap_root}/examples/engines.d/espeak.toml" <<'PY'
-import importlib.util, json, pathlib, re, sys
+import json, pathlib, re, sys
 
 try:
     import tomllib
@@ -650,13 +652,10 @@ def _loads_toml(text):
 
 
 sys.dont_write_bytecode = True
-wrapper_path, tpl_path, cfg_path, dropin_path = map(pathlib.Path, sys.argv[1:5])
-spec = importlib.util.spec_from_file_location("espeak_w6_bundle_release_check", wrapper_path)
-if spec is None or spec.loader is None:
-    raise SystemExit(f"cannot load classic bundle wrapper: {wrapper_path}")
-wrapper = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(wrapper)
-schema = wrapper.classic_config_schema()
+metadata_path, tpl_path, cfg_path, dropin_path = map(pathlib.Path, sys.argv[1:5])
+sys.path.insert(0, str(metadata_path.parent))
+import plugin_catalog_metadata as metadata
+schema = metadata.config_schema("espeak")
 if schema.get("schema") != 1:
     raise SystemExit(f"classic config schema={schema.get('schema')!r}, want 1")
 fields = {f.get("key"): f for f in schema.get("fields", [])}
@@ -691,10 +690,10 @@ want = {
 }
 if entries[0] != want:
     raise SystemExit(f"examples/engines.d/espeak.toml entry={entries[0]!r}, want {want!r}")
-print(f"ok:   classic espeak wrapper/template/drop-in: schema fields={len(fields)}")
+print(f"ok:   classic espeak metadata/template/drop-in: schema fields={len(fields)}")
 PY
     then
-        die "source snapshot classic espeak wrapper/template validation failed"
+        die "source snapshot classic espeak template/schema validation failed"
     fi
     local aur_backup release_conf
     aur_backup="$(sed -n '/^backup=(/,/^)/p' "${aur_pkgbuild}" | \

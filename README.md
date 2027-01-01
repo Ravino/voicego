@@ -472,8 +472,9 @@ declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`, and
 piper-streaming stages `libonnxruntime.so`, `libespeak-ng.so.1`,
 `libstdc++.so.6` and `libgcc_s.so.1`) and installed
 with `voicego plugin install`, which writes a managed user drop-in under
-`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the
-pre-1.1.0/pre-1.2.0 bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or
+`$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config. Older published
+pre-1.1.0/pre-1.2.0 bundles remain installable from the immutable catalog;
+their obsolete in-repo helpers were removed in ADR-0024 Phase 5. An enabled engine whose binary, data asset or
 model directory is missing is excluded with a warning at startup and the
 daemon keeps serving the rest (boot fails only with zero available engines; if
 the configured default engine is excluded, voicego falls back to the first
@@ -533,24 +534,23 @@ the recommended set. Use `--no-assets` for the engine only,
 `--language`/`--voice`/`--recommended` or `--asset`/`--all-assets`/
 `--asset-kind` for explicit choices; `plugin list`/`search`/`info` and
 `plugin asset list` show host compatibility, sizes, licenses/provenance and
-apt-style asset detail. The per-engine `build_bundle.py` builders and legacy
-`install-linux.sh` scripts use schema-2 `plugin.json` bundles for espeak-ng;
-classic espeak 1.1.0, RHVoice 1.1.0 and piper 1.2.0 are built from normalized
-external engine inputs, and their pre-1.1.0/pre-1.2.0 bundled-library helpers
-remain frozen for older versions. Each installer stages the engine under its
-own private `plugins/<engine>/` directory with a private `lib/` and a flat
-activation symlink, so the engines coexist without overwriting a shared
-`plugins/lib/`. Classic espeak 1.1.0 and RHVoice 1.1.0 need no bundled shared
-library (static wrappers), piper 1.2.0 stages its five declared runtime
-libraries, and voice/model data is still required. Newfon no longer has a local
-source installer: it is built via `build_native.sh`/`build_bundle.py` like the
-other external engines. The catalog assembles schema-2 bundles for piper,
-RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
-`vesper`, `zarya`, `kadet` 1.0.0, `largo` and `tremola` 1.0.1; piper model
-assets 1.1.0 stay hosted on the engine repository `voicepacks-v1` release. `make
-plugin-coexistence-test` checks side-by-side installation of the schema-2
-legacy bundles, and `make espeak-install-test`, `rhvoice-install-test` and
-`piper-install-test` run each installer contract test in scratch trees. The distributed piper template leaves `default_voice`
+apt-style asset detail. The per-engine `build_bundle.py` builders emit
+schema-2 `plugin.json` bundles for espeak-ng; classic espeak 1.1.0, RHVoice
+1.1.0 and piper 1.2.0 are built from normalized external engine inputs. The
+obsolete pre-1.1.0/pre-1.2.0 in-repo recipes, `build_bundle_legacy.py` helpers
+and `install-linux.sh` installers were removed in ADR-0024 Phase 5; older
+published bundles remain installable from the immutable catalog. Each catalog
+install stages the engine under its own private `plugins/<engine>/` directory
+with a private `lib/` and a flat activation symlink, so the engines coexist
+without overwriting a shared `plugins/lib/`. Classic espeak 1.1.0 and RHVoice
+1.1.0 need no bundled shared library (static wrappers), piper 1.2.0 stages its
+five declared runtime libraries, and voice/model data is still required.
+Newfon no longer has a local source installer: it is built via
+`build_native.sh`/`build_bundle.py` like the other external engines. The
+catalog assembles schema-2 bundles for piper, RHVoice, classic espeak,
+`espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`, `vesper`, `zarya`, `kadet`
+1.0.0, `largo` and `tremola` 1.0.1; piper model assets 1.1.0 stay hosted on the
+engine repository `voicepacks-v1` release. The distributed piper template leaves `default_voice`
 and `default_language` commented out so catalog asset installs can seed them
 once for the installed model. See [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
 [`docs/ENGINES.md`](docs/ENGINES.md) for piper details.
@@ -649,22 +649,21 @@ catalog with `voicego plugin install <name>` (for example `espeak`,
 `espeak-ng`, `rhvoice`, `piper`, `newfon`, `kadet`, `tremola`; recommended compatible
 assets are installed by default; see the install flow above), or from local
 bundles with `voicego plugin install --file ... --trust-key ...`. Classic
-espeak can also be built into a signed bundle with `make espeak-plugin-bundle`;
-RHVoice, piper, newfon, kadet and tremola have `make rhvoice-bundle`,
-`make piper-bundle`, `make newfon-bundle`, `make kadet-bundle` and
-`make tremola-bundle` (external
+espeak, RHVoice, piper, newfon, kadet and tremola have `make espeak-bundle`,
+`make rhvoice-bundle`, `make piper-bundle`, `make newfon-bundle`,
+`make kadet-bundle` and `make tremola-bundle` (external
 engines use `make <name>-engine-input` plus `make <name>-bundle` or
 `<name>-bundle-arm64`; `NATIVE_BUNDLE_ARCH` selects `amd64` or `arm64`;
 `NATIVE_BUNDLE_MODE=local` keeps host builds for development). The catalog
 workflow builds the `espeak-ng` bundle through
 `scripts/build_native_bundles_container.sh` directly (there is no
 `espeak-ng-bundle` Makefile target).
-Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain frozen for older
-bundles: schema-2 installers for espeak-ng and the pre-1.1.0/pre-1.2.0 classic
-espeak, RHVoice and piper bundles (private per-engine layout, activated by a
-flat symlink); espeak 1.1.0+, RHVoice 1.1.0+, piper 1.2.0+, Newfon and the
-other external engines build from normalized engine inputs and have no new
-local source installer (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
+Per-engine `install-linux.sh` scripts were removed in ADR-0024 Phase 5 for
+classic espeak, RHVoice and piper together with the other legacy helpers;
+published older bundles remain installable with
+`voicego plugin install`, and espeak-ng, Newfon and the other external engines
+build from normalized engine inputs with no local source installer (see
+[`docs/INSTALL.md`](docs/INSTALL.md) §5).
 
 ### Building pieces individually
 
@@ -673,7 +672,6 @@ make voicegod-real            # the daemon (alsa_real,jack_real,pipewire_real ta
 make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
 make espeak-bundle            # optional out-of-core classic espeak bundle (normalized input)
-make espeak-plugin-bundle     # frozen pre-1.1.0 legacy bundle + sign/catalog
 make rhvoice-bundle           # optional out-of-core RHVoice bundle (normalized input)
 make piper-bundle             # optional out-of-core piper bundle (normalized input)
 make newfon-engine-input      # pin/resolve external Newfon release input

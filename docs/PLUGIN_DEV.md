@@ -428,35 +428,25 @@ For the complete operator and publisher reference see
   produced by `scripts/build_espeak_voice_assets.py` /
   `scripts/build_rhvoice_voice_assets.py` /
   `scripts/build_piper_voice_assets.py` /
-  `scripts/build_piper_streaming_voice_assets.py`, alongside the legacy
-  `espeak-classic-data-build-v1` / `rhvoice-data-build-v1` /
-  `split-streaming-bundle-v1` dual-accept; the piper and piper-streaming
-  manifests point data URLs at their engine repository `voicepacks-v1`
-  releases and stage no local archives); the external
+  `scripts/build_piper_streaming_voice_assets.py`; the piper and
+  piper-streaming manifests point data URLs at their engine repository
+  `voicepacks-v1` releases and stage no local archives). The
   `cmd/voicego-engine-espeak/build_bundle.py`,
   `cmd/voicego-engine-rhvoice/build_bundle.py`,
-  `cmd/voicego-engine-piper/build_bundle.py` and
-  `cmd/voicego-engine-piper-streaming/build_bundle.py` emit schema-2 bundles
-  (espeak and RHVoice static wrappers without bundled shared libraries; piper
-  with its five and piper-streaming with its four declared runtime libraries),
-  while the frozen `scripts/build_espeak_plugin_bundle.py`,
-  `scripts/build_rhvoice_native.sh`, `build_bundle_legacy.py`,
-  `scripts/build_piper_streaming_native.sh` and `install-linux.sh` remain for
-  older bundled-library versions. The legacy per-engine `build_bundle.py` and
-  `install-linux.sh` scripts for espeak-ng use schema-2 `plugin.json` (Newfon
-  and the other external engines use the `build_native.sh`/`build_bundle.py`
-  flow). Their installers stage each engine into its own
-  private `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/<engine>/`
-  directory with bundled libraries in `plugins/<engine>/lib/` and a relative
-  flat activation symlink `plugins/voicego-engine-<engine> ->
-  <engine>/voicego-engine-<engine>`; they verify bundled libraries resolve via
-  the plugin RUNPATH from that private directory (no shared `plugins/lib`, no
-  `LD_LIBRARY_PATH`). `make plugin-coexistence-test` installs schema-2 classic
-  espeak, RHVoice and piper bundles in several orders into one scratch XDG tree
-  and checks their private lib digests and resolution; `make
-  espeak-install-test`, `make rhvoice-install-test` and `make piper-install-test`
-  run the per-engine installer contract tests.
-  All are scratch-only and outside `make gate`.
+  `cmd/voicego-engine-piper/build_bundle.py`,
+  `cmd/voicego-engine-piper-streaming/build_bundle.py` and espeak-ng/newfon
+  builders emit schema-2 bundles (espeak and RHVoice static wrappers without
+  bundled shared libraries; piper with its five and piper-streaming with its
+  four declared runtime libraries). The obsolete legacy in-repo recipes,
+  `build_bundle_legacy.py`, `install-linux.sh` and installer-contract helpers
+  were removed in ADR-0024 Phase 5; already-published older bundles remain
+  installable from the immutable catalog. Catalog/plugin install stages each
+  engine into its own private
+  `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/<engine>/` directory with
+  bundled libraries in `plugins/<engine>/lib/` and a relative flat activation
+  symlink `plugins/voicego-engine-<engine> -> <engine>/voicego-engine-<engine>`;
+  bundled libraries resolve via the plugin RUNPATH from that private directory
+  (no shared `plugins/lib`, no `LD_LIBRARY_PATH`).
 - **Requirements, host compatibility and licenses.**
   `runtime.requirements` entries (`id`, `kind` = `library`/`data_dir`/
   `model_dir`, and `voice_data`/`data` in schema 2; `provided_by` =

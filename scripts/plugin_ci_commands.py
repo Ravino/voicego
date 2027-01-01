@@ -41,7 +41,6 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "resolver": ("engine", "rhvoice"),
         "packages": [],
         "commands": [
-            ["make", "rhvoice-install-test"],
             ["go", "test", "-count=1", "./cmd/voicego-engine-rhvoice"],
         ],
         "smoke": [],
@@ -50,7 +49,6 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "resolver": ("engine", "espeak"),
         "packages": [],
         "commands": [
-            ["make", "espeak-install-test"],
             ["go", "test", "-count=1", "./cmd/voicego-engine-espeak"],
         ],
         "smoke": [],
@@ -68,7 +66,6 @@ ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
         "resolver": ("engine", "piper"),
         "packages": [],
         "commands": [
-            ["make", "piper-install-test"],
             ["go", "test", "-count=1", "./cmd/voicego-engine-piper"],
         ],
         "smoke": [],

@@ -124,213 +124,6 @@ class FakeDownloads:
 
 
 class ResolveInputsTest(unittest.TestCase):
-    def _rhvoice_data_lock(self, root: Path) -> tuple[dict[str, object], FakeDownloads]:
-        lang = _write_tar(
-            root / "lang.tar.gz",
-            {
-                "language.info": b"name=Russian\n",
-                "phonemes.xml": b"<phonemes/>\n",
-            },
-            prefix="Russian-1111111/",
-        )
-        voice = _write_tar(
-            root / "voice.tar.gz",
-            {
-                "voice.info": b"name=Irina\n",
-                "voice.params": b"params\n",
-            },
-            prefix="irina-rus-2222222/",
-        )
-        entries = _entry(
-            "rhvoice-data",
-            "data",
-            [
-                _archive_input("rhvoice-lang-ru", lang, "languages/Russian"),
-                _archive_input(
-                    "rhvoice-voice-irina",
-                    voice,
-                    "voices/irina",
-                    repo="RHVoice/irina-rus",
-                    commit="2" * 40,
-                ),
-            ],
-        )
-        files = {
-            str(entries["inputs"][0]["url"]): lang.read_bytes(),
-            str(entries["inputs"][1]["url"]): voice.read_bytes(),
-        }
-        return _lock(entries), FakeDownloads(files)
-
-    def test_resolves_data_tree_deterministically_and_uses_cache(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
-            root = Path(raw)
-            lock, downloads = self._rhvoice_data_lock(root)
-            self.assertEqual(pu.validate_lock(lock), [])
-            cache = root / "cache"
-            out1 = root / "out1"
-            meta1 = resolver.resolve_entry(
-                lock=lock,
-                kind="data",
-                engine="rhvoice",
-                out_dir=out1,
-                cache_dir=cache,
-                download_fn=downloads,
-            )
-            self.assertEqual(len(downloads.calls), 2)
-            self.assertEqual(
-                (out1 / "languages" / "Russian" / "language.info").read_bytes(),
-                b"name=Russian\n",
-            )
-            self.assertEqual(
-                (out1 / "voices" / "irina" / "voice.info").read_bytes(),
-                b"name=Irina\n",
-            )
-            self.assertEqual(meta1["schema_version"], 1)
-            self.assertEqual(meta1["kind"], "data")
-            self.assertEqual(meta1["engine"], "rhvoice")
-            self.assertEqual(meta1["entry"], "rhvoice-data")
-            self.assertEqual(meta1["source_revision"], "1.0.0")
-            self.assertEqual(meta1["input_root"], str(out1.resolve()))
-            self.assertEqual(
-                [item["id"] for item in meta1["inputs"]],
-                ["rhvoice-lang-ru", "rhvoice-voice-irina"],
-            )
-            for item in meta1["inputs"]:
-                self.assertEqual(item["files"], 2)
-            # Second resolution uses the content-addressed cache only.
-            out2 = root / "out2"
-            meta2 = resolver.resolve_entry(
-                lock=lock,
-                kind="data",
-                engine="rhvoice",
-                out_dir=out2,
-                cache_dir=cache,
-                download_fn=downloads,
-                no_network=True,
-            )
-            self.assertEqual(len(downloads.calls), 2)
-            self.assertEqual(meta1["inputs"], meta2["inputs"])
-            self.assertEqual(
-                sorted(p.relative_to(out1) for p in out1.rglob("*") if p.is_file()),
-                sorted(p.relative_to(out2) for p in out2.rglob("*") if p.is_file()),
-            )
-
-    def test_resolves_espeak_data_and_native_layouts(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
-            root = Path(raw)
-            orig = _write_tar(
-                root / "orig.tar.xz",
-                {
-                    "src/Makefile": b"all:\n",
-                    "src/speak_lib.h": b"int espeak_Initialize();\n",
-                    "espeak-data/phondata": b"data",
-                    "espeak-data/voices/en": b"name english\n",
-                },
-                prefix="espeak-1.48.04+dfsg/",
-            )
-            debian = _write_tar(
-                root / "debian.tar.xz",
-                {"changelog": b"espeak (1.48.04+dfsg-9)\n", "rules": b"#!/usr/bin/make\n"},
-                prefix="debian/",
-            )
-            orig_bytes = orig.read_bytes()
-            debian_bytes = debian.read_bytes()
-
-            def lock_for(target_prefix: str) -> dict[str, object]:
-                entry = _entry(
-                    "espeak-native-source",
-                    "source",
-                    [
-                        _archive_input(
-                            "espeak-debian",
-                            debian,
-                            f"{target_prefix}/debian",
-                            repo="debian/espeak",
-                            commit="3" * 40,
-                        ),
-                        _archive_input(
-                            "espeak-orig",
-                            orig,
-                            target_prefix,
-                            repo="debian/espeak",
-                        ),
-                    ],
-                    repo="debian/espeak",
-                )
-                return _lock(entry)
-
-            files = {
-                str(entry_input["url"]): (
-                    debian_bytes if entry_input["id"] == "espeak-debian" else orig_bytes
-                )
-                for entry_input in lock_for("espeak")["entries"][0]["inputs"]
-            }
-            native_lock = lock_for("espeak")
-            native_downloads = FakeDownloads(files)
-            self.assertEqual(pu.validate_lock(native_lock), [])
-            native_out = root / "native"
-            resolver.resolve_entry(
-                lock=native_lock,
-                kind="native",
-                engine="espeak",
-                out_dir=native_out,
-                cache_dir=root / "cache",
-                download_fn=native_downloads,
-            )
-            self.assertTrue((native_out / "espeak" / "src" / "Makefile").is_file())
-            self.assertTrue((native_out / "espeak" / "debian" / "changelog").is_file())
-
-            data_entry = _entry(
-                "espeak-data",
-                "data",
-                [
-                    _archive_input(
-                        "espeak-debian",
-                        debian,
-                        "source/debian",
-                        repo="debian/espeak",
-                        commit="3" * 40,
-                        url=str(
-                            next(
-                                item["url"]
-                                for item in native_lock["entries"][0]["inputs"]
-                                if item["id"] == "espeak-debian"
-                            )
-                        ),
-                    ),
-                    _archive_input(
-                        "espeak-orig",
-                        orig,
-                        "source",
-                        repo="debian/espeak",
-                        url=str(
-                            next(
-                                item["url"]
-                                for item in native_lock["entries"][0]["inputs"]
-                                if item["id"] == "espeak-orig"
-                            )
-                        ),
-                    ),
-                ],
-                repo="debian/espeak",
-            )
-            data_out = root / "data"
-            resolver.resolve_entry(
-                lock=_lock(data_entry),
-                kind="data",
-                engine="espeak",
-                out_dir=data_out,
-                cache_dir=root / "cache",
-                download_fn=native_downloads,
-                no_network=True,
-            )
-            self.assertTrue(
-                (data_out / "source" / "espeak-data" / "phondata").is_file()
-            )
-            self.assertTrue(
-                (data_out / "source" / "debian" / "changelog").is_file()
-            )
-
     def _espeak_ng_source_tar(
         self,
         root: Path,
@@ -742,79 +535,10 @@ class ResolveInputsTest(unittest.TestCase):
             self.assertEqual(resolver.validate_expected_artifacts_pinned(upstream), [])
             self.assertEqual(artifact["id"], "espeak-ng-data")
 
-    def test_resolves_rhvoice_native_submodules(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
-            root = Path(raw)
-            source = _write_tar(
-                root / "rhvoice.tar.gz",
-                {
-                    "CMakeLists.txt": b"project(RHVoice)\n",
-                    "src/CMakeLists.txt": b"add_library(RHVoice)\n",
-                },
-                prefix="RHVoice-abc/",
-            )
-            ccache = _write_tar(
-                root / "ccache.tar.gz",
-                {"CMakeLists.txt": b"# ccache module\n"},
-                prefix="Ccache-111/",
-            )
-            sanitizers = _write_tar(
-                root / "sanitizers.tar.gz",
-                {"README.md": b"sanitizers module\n"},
-                prefix="sanitizers-222/",
-            )
-            entry = _entry(
-                "rhvoice-source",
-                "source",
-                [
-                    _archive_input(
-                        "ccache-cmake",
-                        ccache,
-                        "RHVoice/cmake/thirdParty/CCache",
-                        repo="TheLartians/Ccache.cmake",
-                        commit="4" * 40,
-                    ),
-                    _archive_input("rhvoice-source", source, "RHVoice"),
-                    _archive_input(
-                        "sanitizers-cmake",
-                        sanitizers,
-                        "RHVoice/cmake/thirdParty/sanitizers",
-                        repo="arsenm/sanitizers-cmake",
-                        commit="5" * 40,
-                    ),
-                ],
-            )
-            lock = _lock(entry)
-            files = {
-                str(item["url"]): {
-                    "ccache-cmake": ccache,
-                    "rhvoice-source": source,
-                    "sanitizers-cmake": sanitizers,
-                }[str(item["id"])].read_bytes()
-                for item in entry["inputs"]
-            }
-            self.assertEqual(pu.validate_lock(lock), [])
-            out = root / "native"
-            meta = resolver.resolve_entry(
-                lock=lock,
-                kind="native",
-                engine="rhvoice",
-                out_dir=out,
-                cache_dir=root / "cache",
-                download_fn=FakeDownloads(files),
-            )
-            self.assertEqual(meta["entry"], "rhvoice-source")
-            self.assertTrue(
-                (out / "RHVoice" / "cmake" / "thirdParty" / "CCache" / "CMakeLists.txt").is_file()
-            )
-            self.assertTrue(
-                (out / "RHVoice" / "cmake" / "thirdParty" / "sanitizers" / "README.md").is_file()
-            )
-
     def test_rejects_tampered_missing_and_wrong_downloads(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
             root = Path(raw)
-            lock, downloads = self._rhvoice_data_lock(root)
+            lock, downloads = self._espeak_ng_lock(root)
             cache = root / "cache"
             cache.mkdir()
             first = lock["entries"][0]["inputs"][0]
@@ -825,7 +549,7 @@ class ResolveInputsTest(unittest.TestCase):
                 resolver.resolve_entry(
                     lock=lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=root / "out1",
                     cache_dir=cache,
                     download_fn=downloads,
@@ -835,7 +559,7 @@ class ResolveInputsTest(unittest.TestCase):
                 resolver.resolve_entry(
                     lock=lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=root / "out2",
                     cache_dir=cache,
                     download_fn=downloads,
@@ -845,7 +569,7 @@ class ResolveInputsTest(unittest.TestCase):
                 resolver.resolve_entry(
                     lock=lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=root / "out3",
                     cache_dir=root / "empty-cache",
                     no_network=True,
@@ -853,13 +577,13 @@ class ResolveInputsTest(unittest.TestCase):
             # A downloader producing the wrong bytes must not populate cache.
             bad_root = root / "bad-download"
             bad_root.mkdir()
-            bad_lock, _ = self._rhvoice_data_lock(bad_root)
+            bad_lock, _ = self._espeak_ng_lock(bad_root)
             bad_cache = bad_root / "cache"
             with self.assertRaisesRegex(resolver.ResolveError, "size mismatch|sha256 mismatch"):
                 resolver.resolve_entry(
                     lock=bad_lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=bad_root / "out",
                     cache_dir=bad_cache,
                     download_fn=lambda url, dest: dest.write_bytes(b"wrong"),
@@ -869,7 +593,7 @@ class ResolveInputsTest(unittest.TestCase):
     def test_rejects_unpinned_and_unsafe_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
             root = Path(raw)
-            lock, _ = self._rhvoice_data_lock(root)
+            lock, _ = self._espeak_ng_lock(root)
             entry = lock["entries"][0]
             self.assertIsInstance(entry, dict)
             input_item = dict(entry["inputs"][0])
@@ -897,26 +621,13 @@ class ResolveInputsTest(unittest.TestCase):
             with self.assertRaisesRegex(resolver.ResolveError, "no pinned inputs"):
                 resolver.validate_inputs_pinned({**entry, "inputs": []})
             # Tampered SHA in a structurally valid lock is rejected by resolver.
-            bad_lock = _lock(
-                _entry(
-                    "rhvoice-data",
-                    "data",
-                    [
-                        _archive_input(
-                            "rhvoice-lang-ru",
-                            root / "lang.tar.gz",
-                            "languages/Russian",
-                        )
-                    ],
-                )
-            )
-            # lang.tar.gz already exists from fixture setup.
+            bad_lock, _ = self._espeak_ng_lock(root)
             bad_lock["entries"][0]["inputs"][0]["sha256"] = "0" * 64
             with self.assertRaises(resolver.ResolveError):
                 resolver.resolve_entry(
                     lock=bad_lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=root / "out",
                     cache_dir=root / "cache",
                     no_network=True,
@@ -979,7 +690,7 @@ class ResolveInputsTest(unittest.TestCase):
     def test_rejects_existing_output_and_non_empty_directory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
             root = Path(raw)
-            lock, downloads = self._rhvoice_data_lock(root)
+            lock, downloads = self._espeak_ng_lock(root)
             out = root / "out"
             out.mkdir()
             (out / "keep").write_text("x", encoding="utf-8")
@@ -987,7 +698,7 @@ class ResolveInputsTest(unittest.TestCase):
                 resolver.resolve_entry(
                     lock=lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=out,
                     cache_dir=root / "cache",
                     download_fn=downloads,
@@ -999,7 +710,7 @@ class ResolveInputsTest(unittest.TestCase):
                 resolver.resolve_entry(
                     lock=lock,
                     kind="data",
-                    engine="rhvoice",
+                    engine="espeak-ng",
                     out_dir=link,
                     cache_dir=root / "cache",
                     download_fn=downloads,
@@ -1008,27 +719,17 @@ class ResolveInputsTest(unittest.TestCase):
     def test_cli_writes_metadata_and_fails_closed_without_cache(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voicego-resolve-test-") as raw:
             root = Path(raw)
-            lock, _ = self._rhvoice_data_lock(root)
+            lock, downloads = self._espeak_ng_lock(root)
             lock_path = root / "lock.json"
             lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True), encoding="utf-8")
             # Populate the cache via an in-process resolution using a separate out.
             resolver.resolve_entry(
                 lock=lock,
                 kind="data",
-                engine="rhvoice",
+                engine="espeak-ng",
                 out_dir=root / "seed",
                 cache_dir=root / "cache",
-                download_fn=FakeDownloads(
-                    {
-                        str(item["url"]): Path(
-                            {
-                                "rhvoice-lang-ru": root / "lang.tar.gz",
-                                "rhvoice-voice-irina": root / "voice.tar.gz",
-                            }[str(item["id"])]
-                        ).read_bytes()
-                        for item in lock["entries"][0]["inputs"]
-                    }
-                ),
+                download_fn=downloads,
             )
             metadata_path = root / "resolution.json"
             out = root / "out"
@@ -1041,7 +742,7 @@ class ResolveInputsTest(unittest.TestCase):
                     "--lock",
                     str(lock_path),
                     "--engine",
-                    "rhvoice",
+                    "espeak-ng",
                     "--out",
                     str(out),
                     "--cache-dir",
@@ -1059,7 +760,7 @@ class ResolveInputsTest(unittest.TestCase):
             written = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(printed, written)
             self.assertEqual(written["input_root"], str(out.resolve()))
-            self.assertTrue((out / "languages" / "Russian" / "language.info").is_file())
+            self.assertTrue((out / "source" / "src" / "espeak-ng.c").is_file())
             # Missing cache entry with --no-network exits 2 without creating out.
             failed_out = root / "failed"
             proc = subprocess.run(
@@ -1071,7 +772,7 @@ class ResolveInputsTest(unittest.TestCase):
                     "--lock",
                     str(lock_path),
                     "--engine",
-                    "rhvoice",
+                    "espeak-ng",
                     "--out",
                     str(failed_out),
                     "--cache-dir",

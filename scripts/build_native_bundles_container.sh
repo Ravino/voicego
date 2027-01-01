@@ -314,48 +314,11 @@ find_espeak_ng_source() {
     done < <(find /work/inputs -maxdepth 7 -type f -name configure.ac | sort)
     return 1
 }
-find_sherpa_lib_dir() {
-    local f d
-    while IFS= read -r f; do
-        d="$(dirname "$f")"
-        if [ -f "$d/libsherpa-onnx-c-api.so" ] && [ -f "$d/libsherpa-onnx-cxx-api.so" ] && [ -f "$d/libonnxruntime.so" ]; then
-            printf '%s\n' "$d"; return 0
-        fi
-    done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
-    return 1
-}
-find_piper_streaming_ort_lib_dir() {
-    local triple f d
-    case "$ARCH" in
-        amd64|x86_64) triple="x86_64-unknown-linux-gnu" ;;
-        arm64|aarch64) triple="aarch64-unknown-linux-gnu" ;;
-        *) return 1 ;;
-    esac
-    while IFS= read -r f; do
-        d="$(dirname "$f")"
-        if [ "$(basename "$d")" = "$triple" ]; then
-            printf '%s\n' "$d"; return 0
-        fi
-    done < <(find /work/inputs -maxdepth 8 -type f -name libonnxruntime.so | sort)
-    return 1
-}
 contract_field() {
     python3 /work/repo/scripts/engine_contracts.py --engine "$1" --field "$2"
 }
 contract_list() {
     python3 /work/repo/scripts/engine_contracts.py --engine "$1" --field "$2"
-}
-has_engine_release_entry() {
-    python3 - /work/repo/plugins/upstreams.lock.json "$1" <<'PY_ENGINE_ENTRY'
-import json, sys
-try:
-    lock = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    raise SystemExit(1)
-engine = sys.argv[2]
-matches = [e for e in lock.get("entries", []) if e.get("kind") == "engine" and (e.get("engine") or {}).get("name") == engine]
-raise SystemExit(0 if len(matches) == 1 else 1)
-PY_ENGINE_ENTRY
 }
 find_external_engine_dir() {
     local engine="$1" header h d lib
@@ -626,46 +589,7 @@ case "$ENGINE" in
         [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
         python3 /work/repo/scripts/build_espeak_ng_plugin_bundle.py "${build_args[@]}"
         ;;
-    piper)
-        if has_engine_release_entry piper && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-piper/build_bundle.py; then
-            build_external_engine_release piper
-        else
-        LIB_DIR="$(find_sherpa_lib_dir)" || FAIL "sherpa-onnx/onnxruntime libraries not found under /work/inputs"
-        LOG "sherpa-onnx library dir: $LIB_DIR"
-        build_args=(
-            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
-            --sherpa-lib-dir "$LIB_DIR"
-            --arch "$ARCH" --revision "$REVISION"
-            --sidecar-out "$ART/piper.host-requirements.json"
-            --report "$ART/piper.elf-report.json"
-        )
-        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
-        python3 /work/repo/cmd/voicego-engine-piper/build_bundle.py "${build_args[@]}"
-        fi
-        ;;
-    piper-streaming)
-        if has_engine_release_entry piper-streaming && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-piper-streaming/build_bundle.py; then
-            build_external_engine_release piper-streaming
-        else
-        SRC="$(find_espeak_ng_source)" || FAIL "patched eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
-        LIB_DIR="$(find_piper_streaming_ort_lib_dir)" || FAIL "onnxruntime library for arch ${ARCH} not found under /work/inputs (need */lib/*-unknown-linux-gnu/libonnxruntime.so)"
-        LOG "eSpeak NG source: $SRC"
-        LOG "onnxruntime library dir: $LIB_DIR"
-        rm -rf /work/work/piper-streaming-native
-        streaming_args=(
-            --out "$BUNDLE" --force --go "$GO_BIN"
-            --espeak-source "$SRC" --ort-lib-dir "$LIB_DIR"
-            --work-dir /work/work/piper-streaming-native
-            --source-date-epoch "$EPOCH" --jobs "$JOBS"
-            --arch "$ARCH" --revision "$REVISION"
-            --sidecar-out "$ART/piper-streaming.host-requirements.json"
-            --report "$ART/piper-streaming.elf-report.json"
-        )
-        [ -z "$PLUGIN_VERSION" ] || streaming_args+=(--version "$PLUGIN_VERSION")
-        bash /work/repo/scripts/build_piper_streaming_native.sh "${streaming_args[@]}"
-        fi
-        ;;
-    espeak|rhvoice|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+    espeak|rhvoice|piper|piper-streaming|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
         build_external_engine_release "$ENGINE"
         ;;
 esac
