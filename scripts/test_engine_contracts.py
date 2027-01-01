@@ -177,6 +177,13 @@ class ContractTableTest(unittest.TestCase):
             ("libpiper_streaming_tts.a", "lib/libpiper_streaming_tts.a"),
         )
         self.assertEqual(ec.c_prefix_for("piper-streaming"), "PIPER_STREAMING_TTS")
+        rhvoice = ec.contract_for("rhvoice")
+        self.assertEqual(rhvoice["header"], "include/rhvoice_tts.h")
+        self.assertEqual(rhvoice["staticlib_out"], "libRHVoice_tts.a")
+        self.assertEqual(
+            rhvoice["staticlib_candidates"],
+            ("libRHVoice_tts.a", "lib/libRHVoice_tts.a"),
+        )
         for name in ("rhvoice", "espeak", "piper", "piper-streaming"):
             self.assertIn(name, ec.ENGINE_CONTRACTS)
             contract = ec.ENGINE_CONTRACTS[name]
@@ -277,6 +284,7 @@ class ContractTableTest(unittest.TestCase):
     def test_build_bundle_templates_use_contract_helpers(self) -> None:
         for engine in (
             "espeak",
+            "rhvoice",
             "granit",
             "newfon",
             "lumen",
@@ -699,7 +707,7 @@ class NativeBundleHelpersTest(unittest.TestCase):
         for name in ec.runtime_libs_for("piper"):
             self.assertIn(f"-l:{name}", flags)
         self.assertIn("-Wl,--no-as-needed", flags)
-        cxx = native.engine_cgo_ldflags("rhvoice", root, root / "librhvoice_tts.a")
+        cxx = native.engine_cgo_ldflags("rhvoice", root, root / "libRHVoice_tts.a")
         self.assertNotIn("-L", cxx)
         self.assertIn("-Wl,--push-state,-Bstatic", cxx)
         self.assertIn("-lstdc++", cxx)

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# FROZEN LEGACY (pre-1.1.0): RHVoice 1.1.0+ links the external static C ABI
+# wrapper (include/rhvoice_tts.h + libRHVoice_tts.a) from
+# Ravino/voicego-engine-rhvoice via cmd/voicego-engine-rhvoice/build_native.sh.
+#
 # Build the minimal RHVoice native runtime (RHVoice + RHVoice_core) from a
 # staged source tree into a prefix containing include/ and lib/.
 #

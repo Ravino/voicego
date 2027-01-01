@@ -35,9 +35,7 @@ REPORT_SCHEMA_VERSION = 1
 SUPPORTED_ARCHES = ("amd64", "arm64")
 
 # engine -> (requirement id, soname, bundle-relative path)
-BUNDLED_REQUIREMENTS: dict[str, tuple[str, str, str]] = {
-    "rhvoice": ("rhvoice_library", "libRHVoice.so.5", "lib/libRHVoice.so.5"),
-}
+BUNDLED_REQUIREMENTS: dict[str, tuple[str, str, str]] = {}
 
 MANIFEST_NAME_SCHEMA2 = "plugin.json"
 MANIFEST_NAME_SCHEMA1 = "manifest.json"

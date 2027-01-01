@@ -38,7 +38,7 @@ CI_SIGNING_KEY_ID = "voicego-local-2026"
 # engine -> {resolver, packages, commands, smoke}
 ENGINE_COMMANDS: dict[str, dict[str, Any]] = {
     "rhvoice": {
-        "resolver": ("native", "rhvoice"),
+        "resolver": ("engine", "rhvoice"),
         "packages": [],
         "commands": [
             ["make", "rhvoice-install-test"],

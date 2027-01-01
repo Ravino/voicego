@@ -19,10 +19,10 @@
 # Every key is optional with a documented default; an empty/absent file yields a
 # working engine on RHVoice's built-in data location.
 
-# RHVoice data directory, passed to RHVoice_new_tts_engine. It is the dir holding
-# voices/ and languages/. On Debian 13 (this host) the non-free rhvoice-* voice
-# packages install data under /usr/share/RHVoice. Leave empty/unset to use
-# librhvoice's compiled-in default location.
+# RHVoice voice-pack root (the dir holding voices/ and languages/), passed to
+# the RHVoice TTS engine config. The catalog voice assets install under the
+# plugin data directory; on Debian 13 the packaged voices live under
+# /usr/share/RHVoice. Leave empty/unset to use the default location.
 data_path = "/usr/share/RHVoice"
 
 # RHVoice voice-profile name loaded when a SPEAK request carries no voice.

@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Build deterministic RHVoice data assets (ADR-0019 Phase 2 Stream C).
 
+FROZEN LEGACY (pre-1.1.0): the new catalog path verifies the external
+Ravino/voicego-engine-rhvoice ``voicepacks-vN`` release with
+``scripts/build_rhvoice_voice_assets.py`` (recipe
+``rhvoice-voice-pack-release-v1``). This builder and its
+``rhvoice-data-build-v1`` recipe stay available for already-published legacy
+versions and dual-accept tests.
+
 Reads a pinned RHVoice data source tree (input directory or tar archive shaped
 like a DESTDIR install with ``languages/`` + ``voices/``) and emits catalog-
 ready deterministic ``.tar.gz`` archives for the shared Russian language

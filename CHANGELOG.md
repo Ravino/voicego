@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **ADR-0024 Phase 2: external RHVoice engine 1.1.0.** Replaced the in-tree
+  cgo `libRHVoice.so.5`/callback/ringbuffer backend in
+  `cmd/voicego-engine-rhvoice` (plugin version 1.1.0) with a thin plugin
+  linking the pinned external static C ABI wrapper (`include/rhvoice_tts.h`,
+  `libRHVoice_tts.a`) from `Ravino/voicego-engine-rhvoice` `v0.1.0` (commit
+  `b216c73628e90ec2245b00ac7f595a9918db9796`); removed the bundled RHVoice
+  runtime library requirement and shared library, kept the stub backend,
+  config schema, voice catalogue, params/mark/cancel conformance coverage and
+  the native real integration suite against the full catalog voice data.
+  Added `rhvoice-engine` and `rhvoice-voice-packs` lock entries, the
+  `rhvoice-engine-release-v1`/`rhvoice-voice-pack-release-v1` recipes, the
+  thin `scripts/build_rhvoice_voice_assets.py` verifier for the immutable
+  19-archive `voicepacks-v1` release (Russian language + 18 voices, version
+  1.0.0, unchanged bytes/digests), catalog metadata/provenance (engine release
+  URLs/revisions), planner/data-asset mappings, assemble/verify/stage
+  dual-accept, and frozen legacy pre-1.1.0 recipes/scripts
+  (`rhvoice-source`/`rhvoice-data` entries, `build_bundle_legacy.py`,
+  `install-linux.sh`, `scripts/build_rhvoice_native.sh`,
+  `scripts/build_rhvoice_data_assets.py`). `voicegod` still links no TTS
+  library. Engine contract validation now allows explicit staticlib
+  capitalization (`libRHVoice_tts.a`).
 - **ADR-0024 Phase 1: external classic eSpeak engine 1.1.0.** Replaced the
   in-tree cgo `libespeak.so.1`/callback/ringbuffer backend in
   `cmd/voicego-engine-espeak` (plugin version 1.1.0) with a thin plugin linking

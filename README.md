@@ -342,8 +342,9 @@ host sends engine `Cancel` best-effort and always cancels the stream context.
   voicego-engine-espeak-ng              voicego-engine-espeak (optional)
    (libespeak-ng)                        (static libespeak_tts.a)
 
-  optional per-user plugins: rhvoice, piper, piper-streaming, newfon, granit,
-  lumen, vesper, zarya, kadet, largo, tremola (separate subprocesses)
+  optional per-user plugins: rhvoice (static libRHVoice_tts.a), piper,
+  piper-streaming, newfon, granit, lumen, vesper, zarya, kadet, largo,
+  tremola (separate subprocesses)
 ```
 
 - **`voicegod`** is the daemon. It terminates SSIP, routes requests, supervises
@@ -462,10 +463,11 @@ largo and tremola are **optional out-of-core plugins** installed per user (no ro
 from native plugin bundles, and their binaries, configs and libraries are not
 in release packages. In 2.8 native bundles carry private libraries under `$ORIGIN/lib`
 (so no system TTS library is needed), and catalog voice/data assets are
-installed alongside the engine. Classic espeak ships as a signed schema-2 plugin
-bundle (`espeak-<version>-linux-<arch>.tar.gz`) linked against the pinned
-external static C ABI wrapper (no bundled `libespeak.so.1`) and installed with
-`voicego plugin install`, which writes a managed user drop-in under
+installed alongside the engine. Classic espeak 1.1.0 and RHVoice 1.1.0 ship as
+signed schema-2 plugin bundles (`<engine>-<version>-linux-<arch>.tar.gz`)
+linked against pinned external static C ABI wrappers (`libespeak_tts.a`,
+`libRHVoice_tts.a`; no bundled `libespeak.so.1`/`libRHVoice.so.5`) and installed
+with `voicego plugin install`, which writes a managed user drop-in under
 `$XDG_CONFIG_HOME/voicego/engines.d/` and seeds its config; the pre-1.1.0
 bundled-library helpers remain frozen for older versions. An enabled engine whose binary, data asset or
 model directory is missing is excluded with a warning at startup and the
@@ -528,9 +530,9 @@ apt-style asset detail. The per-engine `build_bundle.py` builders and legacy
 classic espeak and espeak-ng; each installer stages the engine under its own private
 `plugins/<engine>/` directory with a private `lib/` and a flat activation
 symlink, so the engines coexist without overwriting a shared `plugins/lib/`.
-Bundled libraries replace the system runtime dependencies (`librhvoice5`,
-`libonnxruntime`); classic espeak 1.1.0 needs no bundled shared library, and
-voice data is still required. Newfon no longer has a local
+Bundled libraries replace the system runtime dependencies (`libonnxruntime`,
+piper); classic espeak 1.1.0 and RHVoice 1.1.0 need no bundled shared library
+(static wrappers), and voice data is still required. Newfon no longer has a local
 source installer: it is built via `build_native.sh`/`build_bundle.py` like the
 other external engines. The catalog assembles schema-2 bundles for piper,
 RHVoice, classic espeak, `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`,
@@ -581,9 +583,12 @@ variant, or unpack a packed binary with `upx -d`.
     `libespeak-ng.so.1` and recommended `espeak-ng-data` asset; local source
     builds need `libespeak-ng-dev` (headers/libs) plus Go, a C compiler and
     `readelf`
-  - RHVoice: catalog install brings bundled libraries and the recommended
-    Russian language + Irina voice assets; local source builds need
-    `librhvoice-dev` (headers/libs) plus Go, a C compiler and `readelf`
+  - RHVoice: catalog install brings the static-wrapper plugin (no bundled
+    shared library) and the recommended Russian language + Irina voice assets;
+    local source builds need a normalized external engine release input
+    (`include/rhvoice_tts.h` + `libRHVoice_tts.a`, resolved by
+    `scripts/resolve_plugin_inputs.py engine`) plus Go, a C/C++ compiler and
+    `readelf`
   - piper: catalog bundles `sherpa-onnx`/ONNX Runtime libraries and
     `voicego plugin install piper` provisions the recommended VITS model from
     the signed catalog (five curated models); you can also supply models under
@@ -640,10 +645,10 @@ workflow builds the `espeak-ng` bundle through
 `scripts/build_native_bundles_container.sh` directly (there is no
 `espeak-ng-bundle` Makefile target).
 Legacy `cmd/voicego-engine-*/install-linux.sh` scripts remain for the local
-source flow: schema-2 installers for piper, RHVoice, classic espeak and
-espeak-ng (private per-engine layout, activated by a flat symlink); Newfon is
-now built as an external engine and has no local source installer (see
-[`docs/INSTALL.md`](docs/INSTALL.md) §5).
+source flow: schema-2 installers for piper, espeak-ng and the frozen pre-1.1.0
+classic espeak/RHVoice bundles (private per-engine layout, activated by a flat
+symlink); Newfon is now built as an external engine and has no local source
+installer (see [`docs/INSTALL.md`](docs/INSTALL.md) §5).
 
 ### Building pieces individually
 
@@ -653,7 +658,7 @@ make voicego-cli              # the pure-Go control/plugin CLI (CGO_ENABLED=0)
 make engine-espeak-ng-real    # core espeak-ng plugin (espeak_ng_real tag)
 make espeak-bundle            # optional out-of-core classic espeak bundle (normalized input)
 make espeak-plugin-bundle     # frozen pre-1.1.0 legacy bundle + sign/catalog
-make rhvoice-bundle           # optional out-of-core RHVoice bundle
+make rhvoice-bundle           # optional out-of-core RHVoice bundle (normalized input)
 make piper-bundle             # optional out-of-core piper bundle
 make newfon-engine-input      # pin/resolve external Newfon release input
 make newfon-bundle            # optional out-of-core Newfon bundle
@@ -880,8 +885,9 @@ backward-compatibility shim; piper models are assets. Asset state lives in
 and not implemented.
 
 Runtime prerequisites in 2.8 are mostly handled by the bundles and catalog
-assets: classic espeak, espeak-ng and RHVoice bundles carry their own libraries
-and the recommended data/voice assets; Piper downloads the recommended catalog
+assets: espeak-ng bundles carry their own libraries, classic espeak 1.1.0 and
+RHVoice 1.1.0 link static wrappers with no bundled shared library, and the
+recommended data/voice assets are installed separately; Piper downloads the recommended catalog
 VITS model (or you can supply your own under `models_path`, default
 `~/.local/share/voicego/models`); Newfon 0.6.0 links the pinned external
 `libnewfon_tts.a` staticlib and keeps the optional `newfon-rulex-data` asset

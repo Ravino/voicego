@@ -53,6 +53,7 @@ EXPECTED_PINS = {
         "1.0.2": "69ac1312e7c4439f3ad8ca4412f615c2e62ed05d",
         "1.0.3": "7c62bb4885d45ed9efb0161732760cfa56598f2e",
         "1.0.4": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+        "1.1.0": "b216c73628e90ec2245b00ac7f595a9918db9796",
     },
     "newfon": {
         "0.5.0": "571f5c578cf86a5f8d97cfd328d7399008f0400c",
@@ -94,7 +95,7 @@ EXPECTED_RESOLVED = {
     "espeak": "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15",
     "piper": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "piper-streaming": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
-    "rhvoice": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
+    "rhvoice": "b216c73628e90ec2245b00ac7f595a9918db9796",
     "newfon": "bdc5a3540bcd99b09a39d8b45ffab6f4781098f0",
     "espeak-ng": "a9d2d8ad8e9423da1cd6e7657b5d2495b1b6d701",
     "granit": "8a58f03158e6bef11410dc337468bc3546e8bc45",
@@ -105,7 +106,7 @@ EXPECTED_RESOLVED = {
     "largo": "285745170c286ed3b9139e0d6b5a76e2552a0161",
     "tremola": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
 }
-EXTERNAL_PIN_ENGINES = {"espeak", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
+EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
 PIN_NEW = EXPECTED_PINS["newfon"]["0.5.0"]
 
@@ -232,6 +233,7 @@ class PinsFileTest(unittest.TestCase):
             (REPO_ROOT / "plugins" / "upstreams.lock.json").read_text(encoding="utf-8")
         )
         revisions.check_engine_lock(lock, "espeak", pins["espeak"]["1.1.0"])
+        revisions.check_engine_lock(lock, "rhvoice", pins["rhvoice"]["1.1.0"])
         revisions.check_engine_lock(lock, "granit", pins["granit"]["1.0.0"])
         with self.assertRaisesRegex(revisions.BuildRevisionError, "does not match"):
             revisions.check_engine_lock(lock, "granit", PIN_NEW)
@@ -265,7 +267,7 @@ class PinsFileTest(unittest.TestCase):
                 root, "piper-streaming", 'const pluginVersion = "1.0.2"\n'
             )
             write_engine_source(
-                root, "rhvoice", 'const pluginVersion = "1.0.4"\n'
+                root, "rhvoice", 'const pluginVersion = "1.1.0"\n'
             )
             write_engine_source(
                 root, "espeak-ng", 'const pluginVersion = "1.0.2"\n'

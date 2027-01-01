@@ -55,13 +55,14 @@ require Go 1.26+ (`go.mod` pins `toolchain go1.26.12`).
 
 The core release engine is espeak-ng; classic espeak, RHVoice and piper are
 optional out-of-core plugins installed per user (no root, XDG paths only; see
-[`docs/INSTALL.md`](INSTALL.md) §5). Classic espeak's release path is a
-signed schema-2 plugin bundle plus the `espeak-data` data asset installed with
+[`docs/INSTALL.md`](INSTALL.md) §5). Classic espeak 1.1.0 and RHVoice 1.1.0
+ship as signed schema-2 plugin bundles linked against pinned external static
+C ABI wrappers, plus their data assets, installed with
 `voicego plugin install` (seeded config plus managed `engines.d/` drop-in);
-the pre-1.1.0 bundled-libespeak helpers remain frozen for older versions.
-RHVoice and piper keep local `build_bundle.py` + `install-linux.sh`. Run the
-full four-engine acceptance only after installing all three optional plugins;
-otherwise drop their stanzas/tests.
+the pre-1.1.0 bundled-library helpers remain frozen for older versions. Piper
+keeps local `build_bundle.py` + `install-linux.sh`. Run the full four-engine
+acceptance only after installing all three optional plugins; otherwise drop
+their stanzas/tests.
 
 ```bash
 cd voicego/
@@ -73,13 +74,11 @@ sudo make install PREFIX=/usr
 # For this runbook's build/voicegod invocation:
 go build -tags alsa_real,jack_real,pipewire_real -o build/voicegod ./cmd/voicegod
 
-# Optional out-of-core classic espeak, per user from the catalog (installs the
-# 1.1.0 static-wrapper bundle and recommended espeak-data asset; see INSTALL.md §5):
+# Optional out-of-core classic espeak and RHVoice, per user from the catalog
+# (installs the 1.1.0 static-wrapper bundles and recommended data/voice assets;
+# see INSTALL.md §5):
 voicego plugin install espeak
-python3 cmd/voicego-engine-rhvoice/build_bundle.py \
-  --out build/rhvoice-bundle --force
-bash cmd/voicego-engine-rhvoice/install-linux.sh \
-  --bundle build/rhvoice-bundle --data-path /usr/share/RHVoice
+voicego plugin install rhvoice
 python3 cmd/voicego-engine-piper/build_bundle.py \
   --out build/piper-bundle --force
 bash cmd/voicego-engine-piper/install-linux.sh \
@@ -100,9 +99,10 @@ Production install paths: see `docs/DEPLOYMENT.md §1`.
 
 - espeak-ng data: `/usr/lib/x86_64-linux-gnu/espeak-ng-data` (Debian `libespeak-ng1`).
 - classic espeak data: `/usr/lib/x86_64-linux-gnu` (Debian `libespeak1`; the parent of `espeak-data`).
-- RHVoice data: `/usr/share/RHVoice`, with `librhvoice5` plus a voice package
-  such as `rhvoice-russian` or `rhvoice-english` (Debian non-free / Ubuntu
-  multiverse). Voice names are case-sensitive.
+- RHVoice data: the catalog language/voice assets or `/usr/share/RHVoice`
+  from a voice package such as `rhvoice-russian` or `rhvoice-english` (Debian
+  non-free / Ubuntu multiverse; plugin 1.1.0 links the static wrapper and
+  needs no `librhvoice5`). Voice names are case-sensitive.
 - piper VITS models: one subdirectory per voice (e.g.
   `vits-piper-en_US-amy-low/`) under the configured `models_path`; the piper
   installer defaults to `$HOME/.local/share/voicego/models` (see its

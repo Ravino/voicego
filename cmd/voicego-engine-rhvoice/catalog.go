@@ -24,6 +24,17 @@ import (
 // set_sample_rate callback has reported the real per-synth rate; the wire is
 // authoritative per chunk (§2.1), so the value RHVoice reports at synth time —
 // surfaced via synthHandle.sampleRate — overrides this on every PCM chunk.
+// voiceInfo is the backend-shape view of one RHVoice voice. Name is the RHVoice
+// voice-profile name (handed straight to RHVoice_synth_params.voice_profile);
+// Language is the WIRE code RHVoice reports directly ("ru", "en"); Country is
+// the optional region code ("RU", "US").
+type voiceInfo struct {
+	Name     string
+	Language string
+	Country  string
+	Gender   string
+}
+
 type catalog struct {
 	languages         []*enginev1.Language
 	voicesByLang      map[string][]*enginev1.Voice

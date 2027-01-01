@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// defaultBackend selects the stub at build time. The rhvoice_real build replaces
-// this with the librhvoice-backed backend (backend_real.go).
+// defaultBackend selects the stub at build time. The rhvoice_real build uses the
+// static libRHVoice_tts C ABI bridge instead (native.go, engine_native.go).
 func defaultBackend(logger *slog.Logger) backend {
 	return newStubBackend(logger)
 }

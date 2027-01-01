@@ -52,8 +52,6 @@ def _files(engine: str) -> dict[str, dict[str, object]]:
         f"{engine}.example.toml": {"sha256": "2" * 64, "size": 1, "mode": "0644"},
         "LICENSE.txt": {"sha256": "3" * 64, "size": 1, "mode": "0644"},
     }
-    if engine == "rhvoice":
-        files["lib/libRHVoice.so.5"] = {"sha256": "4" * 64, "size": 1, "mode": "0644"}
     if engine == "espeak":
         files["lib/libespeak.so.1"] = {"sha256": "5" * 64, "size": 1, "mode": "0644"}
     if engine == "newfon":
@@ -356,14 +354,8 @@ class RhvoiceMetadataTest(unittest.TestCase):
         for field in runtime_config["fields"]:
             self.assertNotIn("default", field)
         reqs = {req["id"]: req for req in manifest["runtime"]["requirements"]}
-        self.assertEqual(set(reqs), {"rhvoice_library", "rhvoice_data"})
-        library = reqs["rhvoice_library"]
-        self.assertEqual(library["kind"], "library")
-        self.assertEqual(library["soname"], "libRHVoice.so.5")
-        self.assertEqual(library["provided_by"], ["bundled"])
-        self.assertEqual(library["bundled_path"], "lib/libRHVoice.so.5")
-        self.assertEqual(library["optional"], False)
-        self.assertNotIn("system_packages", library)
+        self.assertEqual(set(reqs), {"rhvoice_data"})
+        self.assertNotIn("bundled_libs", manifest["runtime"])
         data = reqs["rhvoice_data"]
         self.assertEqual(data["kind"], "voice_data")
         self.assertEqual(data["config_key"], "data_path")
@@ -511,7 +503,7 @@ class RhvoiceMetadataTest(unittest.TestCase):
             if expected_license is None:
                 self.assertEqual(
                     voice["license"],
-                    "Unknown (see pinned RHVoice 1.18.5 voice metadata)",
+                    "Unknown (see RHVoice voicepack release metadata)",
                 )
                 self.assertEqual(voice["license_class"], "unknown")
             else:
@@ -672,13 +664,13 @@ class RhvoiceMetadataTest(unittest.TestCase):
         base = _manifest("rhvoice")
         mutations = [
             # voice_data requirement rules
-            lambda m: m["runtime"]["requirements"][1].pop("config_key"),
-            lambda m: m["runtime"]["requirements"][1].__setitem__("default", []),
-            lambda m: m["runtime"]["requirements"][1].__setitem__("kind", "library"),
-            lambda m: m["runtime"]["requirements"][1].__setitem__(
+            lambda m: m["runtime"]["requirements"][0].pop("config_key"),
+            lambda m: m["runtime"]["requirements"][0].__setitem__("default", []),
+            lambda m: m["runtime"]["requirements"][0].__setitem__("kind", "library"),
+            lambda m: m["runtime"]["requirements"][0].__setitem__(
                 "provided_by", ["system", "user"]
             ),
-            lambda m: m["runtime"]["requirements"][1].__setitem__(
+            lambda m: m["runtime"]["requirements"][0].__setitem__(
                 "config_key", "other_key"
             ),
             # binding rules

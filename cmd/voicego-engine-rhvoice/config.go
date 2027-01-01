@@ -13,10 +13,10 @@ import (
 // documented default so an empty/absent file yields a working engine on the
 // default RHVoice data location.
 type Config struct {
-	// DataPath is the RHVoice data directory passed to RHVoice_new_tts_engine
-	// (the dir holding voices/ + languages/). On Debian 13 this is
-	// /usr/share/RHVoice. Empty selects librhvoice's compiled-in default
-	// location.
+	// DataPath is the RHVoice voice-pack root (the dir holding voices/ +
+	// languages/), passed to the RHVoice TTS engine config. The catalog data
+	// asset installs it under the plugin data directory; on Debian it is
+	// /usr/share/RHVoice. Empty selects the wrapper's default location.
 	DataPath string `toml:"data_path"`
 
 	// DefaultVoice is the RHVoice voice-profile name loaded when a SynthRequest

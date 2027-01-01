@@ -813,10 +813,10 @@ class DualAcceptTest(unittest.TestCase):
         script = (SCRIPTS_DIR / "build_native_bundles_container.sh").read_text(
             encoding="utf-8"
         )
-        for engine in ("rhvoice", "piper", "piper-streaming"):
+        for engine in ("piper", "piper-streaming"):
             self.assertIn(f"has_engine_release_entry {engine}", script)
         self.assertIn("has_engine_release_entry", script)
-        self.assertRegex(script, r"espeak\|granit\|lumen")
+        self.assertRegex(script, r"espeak\|rhvoice\|granit\|lumen")
         self.assertIn("build_external_engine_release", script)
         # New external data configs reject a missing allowlist instead of
         # silently inheriting legacy metadata defaults.

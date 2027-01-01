@@ -1,11 +1,13 @@
+//go:build !rhvoice_real
+
 package main
 
 // backend is the narrow FFI seam separating the engine's goroutine topology
 // (the serializer + the per-request consumer that pushes to the gRPC Sink) from
-// the librhvoice C API. The real backend (backend_real.go) drives librhvoice
+// the RHVoice C ABI. The real backend (native.go / engine_native.go, built with
 // under the rhvoice_real build tag; the default backend (backend_stub.go) is a
 // pure-Go fake satisfying the same contract so the binary builds + tests on CI
-// hosts without librhvoice-dev. The EngineService impl (engine.go) is IDENTICAL
+// hosts without the staticlib. The EngineService impl is IDENTICAL
 // for both — only the backend differs.
 //
 // DIVERGENCE FROM espeak-ng (cmd/voicego-engine-espeak-ng/backend.go): RHVoice
@@ -20,8 +22,8 @@ package main
 // Threading contract: all methods are called from the SINGLE serializer
 // goroutine EXCEPT cancel(), which fires from the Synthesize/control goroutine.
 // The backend implementation makes cancel() safe to call from a non-serializer
-// thread (the real backend uses a ringbuffer cancel flag, NOT a cross-thread
-// RHVoice mutation — see backend_real.go).
+// thread (the native bridge cancels the RHVoice stream handle, NOT a
+// cross-thread RHVoice mutation — see native.go and engine_native.go).
 type backend interface {
 	// init performs one-shot engine setup: RHVoice_new_tts_engine with the
 	// configured data_path and the registered C callbacks (set_sample_rate /
@@ -132,17 +134,6 @@ type markEvent struct {
 	// OffsetBytes is the PCM byte offset within the utterance where the mark
 	// fires (bytes produced so far at the instant RHVoice reported the mark).
 	OffsetBytes int
-}
-
-// voiceInfo is the backend-shape view of one RHVoice voice. Name is the RHVoice
-// voice-profile name (handed straight to RHVoice_synth_params.voice_profile);
-// Language is the WIRE code RHVoice reports directly ("ru", "en"); Country is
-// the optional region code ("RU", "US").
-type voiceInfo struct {
-	Name     string
-	Language string
-	Country  string
-	Gender   string
 }
 
 // defaultRingbufferCap is the per-request ringbuffer size in bytes. 16 KiB ≈

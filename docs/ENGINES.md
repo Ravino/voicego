@@ -134,26 +134,42 @@ tags).
 
 - **Binary:** `${XDG_DATA_HOME:-~/.local/share}/voicego/plugins/rhvoice/<version>/voicego-engine-rhvoice`
   with flat activation symlink `.../plugins/voicego-engine-rhvoice` (managed
-  catalog install); the legacy schema-2 installer stages
+  catalog install); the frozen legacy pre-1.1.0 installer stages
   `.../plugins/rhvoice/voicego-engine-rhvoice` with private libs in
   `.../plugins/rhvoice/lib/` and the same flat activation symlink (not in core
   release packages)
-- **Build tag:** `rhvoice_real` (default build links a stub for CI)
-- **Links:** `libRHVoice.so.5` is bundled privately in schema-2 catalog and
-  legacy bundles (no system `librhvoice5` runtime requirement); voice data is
-  still required — at least one `rhvoice-*` voice package (Debian non-free /
-  Ubuntu multiverse) or catalog language/voice assets, with data under
-  `/usr/share/RHVoice` or `--data-path`
-- **Source:** `cmd/voicego-engine-rhvoice/`, doc-comment `doc.go`
+- **Build tag:** `linux && rhvoice_real && cgo` (default build links a pure-Go
+  stub for CI). Plugin version 1.1.0 links the pinned external static C ABI
+  wrapper (`include/rhvoice_tts.h`, `libRHVoice_tts.a`) from
+  `Ravino/voicego-engine-rhvoice` release `v0.1.0` (pin
+  `b216c73628e90ec2245b00ac7f595a9918db9796`) via
+  `cmd/voicego-engine-rhvoice/build_bundle.py` / `build_native.sh` against a
+  normalized resolver input; the builder runs inside the Debian 11 builder
+  with static C++ runtime link flags. Both are optional outside `make gate`.
+- **Links:** no bundled shared library (`bundled_libs: []`, no
+  `libRHVoice.so.5` runtime requirement); only glibc/libm/libpthread are
+  needed at runtime. Voice data is still required: the catalog language and
+  voice assets (1.0.0: Russian language pack + 18 Russian voices, verified
+  from the immutable `voicepacks-v1` release by
+  `scripts/build_rhvoice_voice_assets.py`, recipe
+  `rhvoice-voice-pack-release-v1`), `rhvoice-*` voice packages (Debian
+  non-free / Ubuntu multiverse) or user data under `/usr/share/RHVoice` /
+  `--data-path`. The old native source / data recipes (`rhvoice-source-build-v1`,
+  `rhvoice-data-build-v1`) and `build_bundle_legacy.py`, `install-linux.sh`,
+  `install_contract_test.sh`, `scripts/build_rhvoice_native.sh` and
+  `scripts/build_rhvoice_data_assets.py` stay frozen for already-published
+  pre-1.1.0 versions.
+- **Source:** `cmd/voicego-engine-rhvoice/` (thin plugin), doc-comment
+  `doc.go`; external engine repo `Ravino/voicego-engine-rhvoice`
 - **Reference example config:** `cmd/voicego-engine-rhvoice/rhvoice.example.toml`
-  (installer generates `~/.config/voicego/engines/rhvoice.toml`)
+  (catalog install seeds `~/.config/voicego/engines/rhvoice.toml`)
 
 ### Latency
 
 | Phase | Value | Source |
 |---|---|---|
-| Steady-state first-chunk | ~5 ms | `TestReal_FirstChunkTiming_PerRun` (`cmd/voicego-engine-rhvoice/backend_real_test.go`) |
-| Cold-load on first SPEAK after spawn | ~192 ms | `rhvoice.example.toml` header |
+| Steady-state first-chunk | ~2–5 ms | `TestReal_FirstChunkTiming_PerRun` (`cmd/voicego-engine-rhvoice/backend_real_test.go`) |
+| Cold-load on first SPEAK after spawn | ~58 ms (measured in tests; older host notes ~192 ms) | `TestReal_FirstChunkTiming` |
 
 ### Tier positioning
 

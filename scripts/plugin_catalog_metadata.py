@@ -28,12 +28,15 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "rhvoice": {
         "display_name": "RHVoice",
         "description": (
-            "Optional RHVoice speech engine with Russian and English voices "
-            "(system librhvoice and voice data required)."
+            "Optional RHVoice speech engine linked against the external static "
+            "C ABI wrapper (libRHVoice_tts.a, no bundled RHVoice runtime) with "
+            "Russian and English voices; RHVoice voice data is supplied by the "
+            "system, the user or catalog data assets."
         ),
         "tags": ["rhvoice", "rhvoice_real"],
         "catalog_tags": ["rhvoice"],
         "group": "main",
+        "source_repo": "https://github.com/Ravino/voicego-engine-rhvoice",
     },
     "piper": {
         "display_name": "Piper (sherpa-onnx)",
@@ -584,6 +587,12 @@ ESPEAK_ENGINE_SOURCE_URL = (
 )
 ESPEAK_ENGINE_SOURCE_REVISION = "9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15"
 ESPEAK_ENGINE_BUILD_RECIPE = "espeak-engine-release-v1"
+# External engine release consumed by cmd/voicego-engine-rhvoice 1.1.0+.
+RHVOICE_ENGINE_SOURCE_URL = (
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/v0.1.0"
+)
+RHVOICE_ENGINE_SOURCE_REVISION = "b216c73628e90ec2245b00ac7f595a9918db9796"
+RHVOICE_ENGINE_BUILD_RECIPE = "rhvoice-engine-release-v1"
 RHVOICE_SOURCE_PINNED_URL = (
     "https://github.com/RHVoice/RHVoice/archive/"
     "6929324d2f0486dc889aebe4e0a630d9ea30b143.tar.gz"
@@ -618,9 +627,9 @@ ENGINE_VERSION_PROVENANCE: dict[str, dict[str, str]] = {
         "license": "GPL-2.0-only",
         "license_url": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
         "license_class": "free",
-        "source_url": RHVOICE_SOURCE_PINNED_URL,
-        "source_revision": RHVOICE_SOURCE_COMMIT,
-        "build_recipe": RHVOICE_NATIVE_BUILD_RECIPE,
+        "source_url": RHVOICE_ENGINE_SOURCE_URL,
+        "source_revision": RHVOICE_ENGINE_SOURCE_REVISION,
+        "build_recipe": RHVOICE_ENGINE_BUILD_RECIPE,
     },
     "espeak": {
         "license": "GPL-3.0-or-later",
@@ -902,7 +911,7 @@ CONFIG_SCHEMA_FIELDS: dict[str, list[dict[str, Any]]] = {
         _field(
             "data_path",
             "path",
-            "RHVoice voice-data directory; empty uses librhvoice's compiled-in default.",
+            "RHVoice voice-data directory holding voices/ and languages/; empty uses the engine default.",
             "data",
         ),
         _field(
@@ -2404,9 +2413,6 @@ def _bundled_library(req_id: str, soname: str, rel: str) -> dict[str, Any]:
 
 REQUIREMENT_SPECS: dict[str, list[dict[str, Any]]] = {
     "rhvoice": [
-        {"entry": _bundled_library(
-            "rhvoice_library", RHVOICE_LIBRARY_SONAME, f"lib/{RHVOICE_LIBRARY_SONAME}"
-        )},
         {"entry": {
             "id": "rhvoice_data",
             "kind": "voice_data",
@@ -2624,7 +2630,7 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
         _data_asset_common(
             asset_id=RHVOICE_LANGUAGE_ID,
             kind="language",
-            asset_version=RHVOICE_ASSET_VERSION,
+            asset_version=RHVOICE_VOICE_ASSET_VERSION,
             requires_plugin=RHVOICE_REQUIRES_PLUGIN,
             display_name="RHVoice Russian language data",
             description=(
@@ -2635,9 +2641,9 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
             license_info=RHVOICE_LANGUAGE_LICENSE,
             tags=["data", "language", "rhvoice", "ru"],
             install_path=RHVOICE_LANGUAGE_INSTALL_PATH,
-            source_url=RHVOICE_SOURCE_URL,
-            source_revision=RHVOICE_SOURCE_REVISION,
-            build_recipe=RHVOICE_DATA_BUILD_RECIPE,
+            source_url=RHVOICE_VOICE_SOURCE_URL,
+            source_revision=RHVOICE_VOICE_SOURCE_REVISION,
+            build_recipe=RHVOICE_VOICE_DATA_BUILD_RECIPE,
             recommended=True,
             language="ru",
         )
@@ -2646,7 +2652,7 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
         license_info = RHVOICE_VOICE_LICENSES.get(
             slug,
             {
-                "license": "Unknown (see pinned RHVoice 1.18.5 voice metadata)",
+                "license": "Unknown (see RHVoice voicepack release metadata)",
                 "license_class": "unknown",
                 "license_url": RHVOICE_SOURCE_URL,
             },
@@ -2655,7 +2661,7 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
             _data_asset_common(
                 asset_id=f"rhvoice-voice-{slug}",
                 kind="voice",
-                asset_version=RHVOICE_ASSET_VERSION,
+                asset_version=RHVOICE_VOICE_ASSET_VERSION,
                 requires_plugin=RHVOICE_REQUIRES_PLUGIN,
                 display_name=f"RHVoice Russian voice: {profile_name}",
                 description=(
@@ -2666,9 +2672,9 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
                 license_info=license_info,
                 tags=["data", "voice", "rhvoice", "ru", slug],
                 install_path=f"voices/{slug}",
-                source_url=RHVOICE_SOURCE_URL,
-                source_revision=RHVOICE_SOURCE_REVISION,
-                build_recipe=RHVOICE_DATA_BUILD_RECIPE,
+                source_url=RHVOICE_VOICE_SOURCE_URL,
+                source_revision=RHVOICE_VOICE_SOURCE_REVISION,
+                build_recipe=RHVOICE_VOICE_DATA_BUILD_RECIPE,
                 requires=[RHVOICE_LANGUAGE_ID],
                 recommended=(slug == "irina"),
                 language="ru",

@@ -304,16 +304,6 @@ readelf --version | sed -n '1p'
 patchelf --version
 sha256sum --version | sed -n '1p'
 
-find_rhvoice_source() {
-    local f d
-    while IFS= read -r f; do
-        d="$(dirname "$f")"
-        if [ -d "$d/src" ] && grep -qiE 'project[[:space:]]*\([^)]*RHVoice' "$f" 2>/dev/null; then
-            printf '%s\n' "$d"; return 0
-        fi
-    done < <(find /work/inputs -maxdepth 6 -type f -name CMakeLists.txt | sort)
-    return 1
-}
 find_espeak_ng_source() {
     local cf d
     while IFS= read -r cf; do
@@ -617,30 +607,6 @@ BUNDLE="/work/workout/${ENGINE}-bundle"
 ART="/work/artifacts"
 
 case "$ENGINE" in
-    rhvoice)
-        if has_engine_release_entry rhvoice && grep -q -- '--engine-dir' /work/repo/cmd/voicego-engine-rhvoice/build_bundle.py; then
-            build_external_engine_release rhvoice
-        else
-        SRC="$(find_rhvoice_source)" || FAIL "RHVoice source not found under /work/inputs (need CMakeLists.txt with project(RHVoice))"
-        LOG "RHVoice source: $SRC"
-        rm -rf /work/stage/rhvoice /work/work/rhvoice-native
-        bash /work/repo/scripts/build_rhvoice_native.sh \
-            --source "$SRC" --stage /work/stage/rhvoice \
-            --work-dir /work/work/rhvoice-native \
-            --source-date-epoch "$EPOCH" --jobs "$JOBS"
-        build_args=(
-            --repo /work/repo --out "$BUNDLE" --force --go "$GO_BIN"
-            --include-dir /work/stage/rhvoice/include
-            --lib-dir /work/stage/rhvoice/lib
-            --license /work/repo/cmd/voicego-engine-rhvoice/RHVoice-LICENSE.txt
-            --arch "$ARCH" --revision "$REVISION"
-            --sidecar-out "$ART/rhvoice.host-requirements.json"
-            --report "$ART/rhvoice.elf-report.json"
-        )
-        [ -z "$PLUGIN_VERSION" ] || build_args+=(--version "$PLUGIN_VERSION")
-        python3 /work/repo/cmd/voicego-engine-rhvoice/build_bundle.py "${build_args[@]}"
-        fi
-        ;;
     espeak-ng)
         SRC="$(find_espeak_ng_source)" || FAIL "eSpeak NG source not found under /work/inputs (need configure.ac, Makefile.am, src/libespeak-ng/compiledata.c)"
         LOG "eSpeak NG source: $SRC"
@@ -699,7 +665,7 @@ case "$ENGINE" in
         bash /work/repo/scripts/build_piper_streaming_native.sh "${streaming_args[@]}"
         fi
         ;;
-    espeak|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
+    espeak|rhvoice|granit|lumen|vesper|zarya|kadet|newfon|largo|tremola)
         build_external_engine_release "$ENGINE"
         ;;
 esac
@@ -822,7 +788,6 @@ glibc_allow = {
     "libresolv.so.2", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
 }
 required = {
-    "rhvoice": ["libRHVoice.so.5", "libRHVoice_core.so.10"],
     "espeak-ng": ["libespeak-ng.so.1"],
     "piper": ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
     "piper-streaming": ["libespeak-ng.so.1", "libonnxruntime.so"],

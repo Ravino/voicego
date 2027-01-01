@@ -1916,7 +1916,7 @@ jobs:
                   json.loads(plan_path.read_text(encoding="utf-8")).get("data_manifest_engines") or []
               )
           for engine, name, recipes in (
-              ("rhvoice", "rhvoice-data-manifest.json", ("rhvoice-data-build-v1",)),
+              ("rhvoice", "rhvoice-data-manifest.json", ("rhvoice-voice-pack-release-v1", "rhvoice-data-build-v1")),
               ("espeak", "espeak-data-manifest.json", ("espeak-voice-pack-release-v1", "espeak-classic-data-build-v1")),
               ("espeak-ng", "espeak-ng-data-manifest.json", ("espeak-ng-data-build-v1",)),
               ("newfon", "newfon-rulex-data-manifest.json", ("newfon-rulex-data-build-v1",)),

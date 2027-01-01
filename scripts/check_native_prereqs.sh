@@ -20,7 +20,9 @@
 #   espeak-ng  libespeak-ng: <espeak-ng/speak_lib.h> + -lespeak-ng
 #   espeak     (optional out-of-core plugin) normalized external engine
 #              input in ESPEAK_ENGINE_DIR: include/espeak_tts.h + libespeak_tts.a
-#   rhvoice    (optional out-of-core plugin) RHVoice: <RHVoice.h> + -lRHVoice
+#   rhvoice    (optional out-of-core plugin) normalized external engine
+#              input in RHVOICE_ENGINE_DIR: include/rhvoice_tts.h +
+#              libRHVoice_tts.a
 #   piper      (optional out-of-core plugin) piper_real:
 #              github.com/k2-fsa/sherpa-onnx-go-linux in the module cache
 #
@@ -175,18 +177,19 @@ check_espeak_ng() {
 }
 
 check_rhvoice() {
-    if ! have_cc; then
-        echo "MISSING: rhvoice_real (optional out-of-core plugin): C compiler not found (set CC) (install librhvoice-dev)"
+    local dir="${RHVOICE_ENGINE_DIR:-}"
+    if [ -z "${dir}" ]; then
+        echo "MISSING: rhvoice_real: RHVOICE_ENGINE_DIR not set (normalized external engine release input)"
         return 3
     fi
     local missing=()
-    check_header 'RHVoice.h' || missing+=("header <RHVoice.h>")
-    check_link '-lRHVoice' || missing+=("library -lRHVoice")
+    [ -f "${dir}/include/rhvoice_tts.h" ] || missing+=("header include/rhvoice_tts.h")
+    [ -f "${dir}/libRHVoice_tts.a" ] || [ -f "${dir}/lib/libRHVoice_tts.a" ] || missing+=("staticlib libRHVoice_tts.a")
     if [ "${#missing[@]}" -eq 0 ]; then
-        echo "ok:      rhvoice_real (optional out-of-core plugin): header <RHVoice.h> + -lRHVoice present"
+        echo "ok:      rhvoice_real: normalized external engine input present (${dir})"
         return 0
     fi
-    echo "MISSING: rhvoice_real (optional out-of-core plugin): $(join_semi "${missing[@]}") not found (install librhvoice-dev)"
+    echo "MISSING: rhvoice_real: $(join_semi "${missing[@]}") in ${dir} (run scripts/resolve_plugin_inputs.py engine --engine rhvoice)"
     return 3
 }
 

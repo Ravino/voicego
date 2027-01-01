@@ -21,7 +21,8 @@ ENGINE=PATH``.  The manifest JSON contract is::
       "engine": "rhvoice" | "espeak" | "espeak-ng" | "newfon" | "granit" |
                 "lumen" | "vesper" | "zarya" | "kadet" | "largo" |
                 "tremola" | "piper-streaming",
-      "recipe": "rhvoice-data-build-v1" | "espeak-classic-data-build-v1" |
+      "recipe": "rhvoice-voice-pack-release-v1" | "rhvoice-data-build-v1" |
+                "espeak-voice-pack-release-v1" | "espeak-classic-data-build-v1" |
                 "espeak-ng-data-build-v1" | "newfon-rulex-data-build-v1" |
                 "granit-voice-pack-release-v1" | "lumen-voice-pack-release-v1" |
                 "vesper-voice-pack-release-v1" | "zarya-voice-pack-release-v1" |
@@ -153,6 +154,7 @@ from plugin_catalog_metadata import (  # noqa: E402
     NEWFON_DATA_BUILD_RECIPE,
     PIPER_STREAMING_BUILD_RECIPE,
     RHVOICE_DATA_BUILD_RECIPE,
+    RHVOICE_VOICE_DATA_BUILD_RECIPE,
     TREMOLA_VOICE_DATA_BUILD_RECIPE,
     VESPER_VOICE_DATA_BUILD_RECIPE,
     ZARYA_VOICE_DATA_BUILD_RECIPE,
@@ -523,7 +525,7 @@ def parse_engines(args: argparse.Namespace) -> list[str]:
 
 
 DATA_MANIFEST_RECIPES = {
-    "rhvoice": RHVOICE_DATA_BUILD_RECIPE,
+    "rhvoice": RHVOICE_VOICE_DATA_BUILD_RECIPE,
     "espeak": ESPEAK_VOICE_DATA_BUILD_RECIPE,
     "espeak-ng": ESPEAK_NG_DATA_BUILD_RECIPE,
     "newfon": NEWFON_DATA_BUILD_RECIPE,
@@ -540,6 +542,7 @@ DATA_MANIFEST_RECIPES = {
 # already-published versions (dual-accept deprecation window).
 LEGACY_DATA_MANIFEST_RECIPES = {
     "espeak": (ESPEAK_DATA_BUILD_RECIPE,),
+    "rhvoice": (RHVOICE_DATA_BUILD_RECIPE,),
 }
 DATA_ARTIFACT_OVERRIDE_FIELDS = (
     "license",

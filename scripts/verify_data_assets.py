@@ -19,8 +19,13 @@ DATA_ROOT = Path("build/data-assets")
 LOCK = Path("plugins/upstreams.lock.json")
 SPECS = {
     "rhvoice": {
-        "recipe": "rhvoice-data-build-v1",
+        "recipe": "rhvoice-voice-pack-release-v1",
+        "recipes": (
+            "rhvoice-voice-pack-release-v1",
+            "rhvoice-data-build-v1",
+        ),
         "manifest": "rhvoice-data-manifest.json",
+        "sidecars_recipes": ("rhvoice-voice-pack-release-v1",),
         "required": "rhvoice-lang-ru",
         "pattern": re.compile(
             r"^(?:rhvoice-lang-[a-z][a-z0-9-]*|rhvoice-voice-[a-z0-9][a-z0-9._-]*)$"
@@ -372,6 +377,7 @@ lock_entry_ids = {
 # production pins.
 LEGACY_ENTRIES_REPLACED_BY = {
     "espeak-data": "espeak-voice-packs",
+    "rhvoice-data": "rhvoice-voice-packs",
 }
 seen_outputs = {engine: set() for engine in SPECS}
 for entry in lock_doc.get("entries", []):

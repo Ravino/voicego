@@ -1848,9 +1848,9 @@ DATA_ASSET_MANIFEST_FIXTURES = (
     (
         "rhvoice",
         "rhvoice-data-manifest.json",
-        "rhvoice-data-build-v1",
+        "rhvoice-voice-pack-release-v1",
         (("rhvoice-lang-ru", "1.0.0"), ("rhvoice-voice-anna", "1.0.0")),
-        False,
+        True,
     ),
     (
         "espeak",

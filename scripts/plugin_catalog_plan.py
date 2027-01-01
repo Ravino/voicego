@@ -76,14 +76,14 @@ ARCH_RUNNERS = {"amd64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
 # staged by the thin build_<engine>_voice_assets.py verifiers.
 DATA_GROUPS: dict[str, dict[str, Any]] = {
     "core": {
-        "engines": ("rhvoice", "espeak-ng", "newfon"),
+        "engines": ("espeak-ng", "newfon"),
         "recipes": (
-            "rhvoice-data-build-v1",
             "espeak-ng-data-build-v1",
             "newfon-rulex-data-build-v1",
         ),
     },
     "espeak": {"engines": ("espeak",), "recipes": ("espeak-voice-pack-release-v1",)},
+    "rhvoice": {"engines": ("rhvoice",), "recipes": ("rhvoice-voice-pack-release-v1",)},
     "granit": {"engines": ("granit",), "recipes": ("granit-voice-pack-release-v1",)},
     "lumen": {"engines": ("lumen",), "recipes": ("lumen-voice-pack-release-v1",)},
     "vesper": {"engines": ("vesper",), "recipes": ("vesper-voice-pack-release-v1",)},
@@ -98,7 +98,7 @@ DATA_GROUPS: dict[str, dict[str, Any]] = {
 }
 
 DATA_ENTRY_BY_ENGINE: dict[str, str] = {
-    "rhvoice": "rhvoice-data",
+    "rhvoice": "rhvoice-voice-packs",
     "espeak": "espeak-voice-packs",
     "espeak-ng": "espeak-ng-data",
     "newfon": "newfon-rulex-data",

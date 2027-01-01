@@ -66,8 +66,9 @@ jobs:
                   target = os.environ["TARGET"]
                   engines = [e.strip() for e in os.environ["ENGINES"].split(",") if e.strip()]
                   groups = {
-                      "core": {"rhvoice", "espeak-ng", "newfon"},
+                      "core": {"espeak-ng", "newfon"},
                       "espeak": {"espeak"},
+                      "rhvoice": {"rhvoice"},
                       "granit": {"granit"},
                       "lumen": {"lumen"},
                       "vesper": {"vesper"},
@@ -134,7 +135,7 @@ jobs:
                   case "${TARGET}" in
                     core)
                       mkdir -p build/data-inputs
-                      for engine in rhvoice espeak-ng newfon; do
+                      for engine in espeak-ng newfon; do
                         python3 -B scripts/resolve_plugin_inputs.py data \
                           --lock plugins/upstreams.lock.json \
                           --engine "${engine}" \
@@ -143,7 +144,6 @@ jobs:
                           --metadata-out "build/data-inputs/${engine}.resolution.json"
                       done
                       python3 -B contrib/build/smoke/write_selection_env.py \
-                        --metadata rhvoice=build/data-inputs/rhvoice.resolution.json \
                         --metadata espeak-ng=build/data-inputs/espeak-ng.resolution.json \
                         --metadata newfon=build/data-inputs/newfon.resolution.json \
                         --out build/data-inputs/selection.env
@@ -166,6 +166,12 @@ jobs:
                         --lock plugins/upstreams.lock.json \
                         --cache-dir build/pins/cache \
                         --out build/data-assets/espeak
+                      ;;
+                    rhvoice)
+                      python3 -B scripts/build_rhvoice_voice_assets.py build-catalog \
+                        --lock plugins/upstreams.lock.json \
+                        --cache-dir build/pins/cache \
+                        --out build/data-assets/rhvoice
                       ;;
                     granit)
                       mkdir -p build/data-assets/granit

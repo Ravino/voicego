@@ -165,8 +165,9 @@ without compiling anything: pkg-config `alsa`/`jack`/`samplerate` for the
 `libpipewire-0.3.so.0` is dlopened at runtime, so no `-lpipewire` link library
 is required at build); the combined `voicegod` target (`sinks` + `pipewire`);
 header + link probe for core `espeak-ng` (`espeak-ng/speak_lib.h`,
-`-lespeak-ng`) and the optional out-of-core classic `espeak`
-(`espeak/speak_lib.h`, `-lespeak`), `rhvoice` (`RHVoice.h`, `-lRHVoice`); and
+`-lespeak-ng`); optional out-of-core classic `espeak` and `rhvoice` check the
+normalized external engine inputs (`ESPEAK_ENGINE_DIR` /
+`RHVOICE_ENGINE_DIR`: `include/<engine>_tts.h` + `lib<engine>_tts.a`); and
 presence of the sherpa-onnx Go module in the module cache for the optional
 out-of-core `piper`.
 
@@ -251,8 +252,9 @@ linkage via `build_verify_ldd.sh`.
 The host-dependent `TestRealPrereq_*` checks in
 `cmd/voicego-engine-{espeak,rhvoice,piper}/native_prereq_test.go` are gated
 behind the explicit `voicego_real_prereq` build tag. They cover the optional
-out-of-core classic espeak, RHVoice and piper backends; the tests skip when
-their packages, module or voice data are absent. Default `make test` and `make race` never compile them, so the
+out-of-core classic espeak and RHVoice normalized engine inputs
+(`ESPEAK_ENGINE_DIR` / `RHVOICE_ENGINE_DIR`) and piper's module cache; the
+tests skip when their inputs, module or voice data are absent. Default `make test` and `make race` never compile them, so the
 stub-only lane stays portable on `CGO_ENABLED=0` or compiler-less hosts. Run
 them explicitly:
 
@@ -825,18 +827,20 @@ make bench-baseline BENCH_BASELINE_SRC=build/bench/runs/<UTC ts> \
 These scripts are for core release packaging (not the `/live-test` test
 daemon); they never touch live paths (`~/.local/bin/voicegod`, `/etc/voicego`,
 the running systemd user unit or the audio stack). All temporary output lives
-under `build/`. Core releases ship only espeak-ng. Classic espeak 1.1.0 is an
-optional out-of-core plugin built from the pinned external static C ABI
-wrapper (`resolve_plugin_inputs.py engine --engine espeak` +
-`cmd/voicego-engine-espeak/build_bundle.py`/`build_native.sh`, or
-`build_native_bundles_container.sh --engine espeak`, Make target
-`espeak-bundle`); its release path is the signed schema-2 catalog bundle and
-separate `espeak-data` asset verified by `build_espeak_voice_assets.py`. The
-pre-1.1.0 helpers (`build_bundle_legacy.py`, `install-linux.sh`,
-`scripts/build_espeak_plugin_bundle.py`, Make targets `espeak-plugin-bundle`,
-`espeak-install-test`) remain frozen for older bundled-libespeak bundles;
-RHVoice and piper keep their local `build_bundle.py` + `install-linux.sh`
-installers (`rhvoice-bundle`, `piper-bundle` and their install tests).
+under `build/`. Core releases ship only espeak-ng. Classic espeak 1.1.0 and
+RHVoice 1.1.0 are optional out-of-core plugins built from pinned external
+static C ABI wrappers (`resolve_plugin_inputs.py engine --engine espeak|rhvoice`
++ `cmd/voicego-engine-<engine>/build_bundle.py`/`build_native.sh`, or
+`build_native_bundles_container.sh --engine <engine>`, Make targets
+`espeak-bundle`/`rhvoice-bundle`); their release path is the signed schema-2
+catalog bundles and separate data assets verified by
+`build_espeak_voice_assets.py`/`build_rhvoice_voice_assets.py`. The pre-1.1.0
+helpers (`build_bundle_legacy.py`, `install-linux.sh`,
+`scripts/build_espeak_plugin_bundle.py`, `scripts/build_rhvoice_native.sh`,
+`scripts/build_rhvoice_data_assets.py`, Make targets `espeak-plugin-bundle`,
+`espeak-install-test`, `rhvoice-install-test`) remain frozen for older
+bundled-library versions; piper keeps its local `build_bundle.py` +
+`install-linux.sh` installer (`piper-bundle`, `piper-install-test`).
 
 ### `install_release.sh`
 
@@ -1266,7 +1270,7 @@ supplied.
   the lock baseline. Used by `resolve_plugin_inputs.py engine`, the container
   `build_bundle.py` and local `build_native.sh` flows; exits 0 pass, 1
   violations, 2 usage/I-O.
-- **`resolve_plugin_inputs.py engine --engine espeak|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
+- **`resolve_plugin_inputs.py engine --engine espeak|rhvoice|granit|lumen|vesper|zarya|kadet|largo|tremola|newfon --arch amd64|arm64`** —
   resolves the pinned engine artifact from the lock, verifies cache
   SHA-256/size, safely extracts only the header, staticlib, dictionaries,
   top-level licenses and (for Newfon) `licenses/*.txt` (ignoring upstream CLI
@@ -1279,6 +1283,13 @@ supplied.
   pinned digest/size and writes the archive, `.sha256` sidecar and
   `espeak-data-manifest.json` (recipe `espeak-voice-pack-release-v1`). The
   legacy `build_espeak_data_asset.py` remains frozen for pre-1.1.0 versions.
+- **`build_rhvoice_voice_assets.py build-catalog`** — thin verifier for the
+  pinned external RHVoice `voicepacks-vN` release (`rhvoice-lang-ru` + 18
+  `rhvoice-voice-*` archives): validates the immutable archives/layouts,
+  deterministically repacks them to the pinned digests/sizes and writes the
+  archives, `.sha256` sidecars and `rhvoice-data-manifest.json` (recipe
+  `rhvoice-voice-pack-release-v1`). The legacy
+  `build_rhvoice_data_assets.py` remains frozen for pre-1.1.0 versions.
 - **`build_granit_voice_assets.py` / `build_engine_voice_assets.py` / `build_zarya_voice_assets.py` / `build_kadet_voice_assets.py` / `build_largo_voice_assets.py` / `build_tremola_voice_assets.py pack-release|build-catalog`** —
   validates clean-room metadata and archive layout for Granit VGV1, Lumen
   VGTTSIX1, Vesper VSPK1, Zarya pack, Kadet Egor (`meta.tsv`/`pack.json`/`units.pcm`),

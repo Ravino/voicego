@@ -325,7 +325,10 @@ def verify_cli(stage: Path, arches: list[str]) -> None:
 def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {}
     expected_recipes = {
-        "rhvoice": ("rhvoice-data-build-v1", "rhvoice-data-manifest.json"),
+        "rhvoice": (
+            ("rhvoice-voice-pack-release-v1", "rhvoice-data-build-v1"),
+            "rhvoice-data-manifest.json",
+        ),
         "espeak": (
             ("espeak-voice-pack-release-v1", "espeak-classic-data-build-v1"),
             "espeak-data-manifest.json",
@@ -399,6 +402,8 @@ def verify_data_assets(stage: Path) -> dict[str, list[dict[str, Any]]]:
             allowed.add(archive)
             if engine in ("piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola") or (
                 engine == "espeak" and actual_recipe == "espeak-voice-pack-release-v1"
+            ) or (
+                engine == "rhvoice" and actual_recipe == "rhvoice-voice-pack-release-v1"
             ):
                 sidecar = archive + ".sha256"
                 sidecar_path = root / sidecar

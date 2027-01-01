@@ -150,26 +150,69 @@ func prereqAnyDir(paths ...string) bool {
 }
 
 // TestRealPrereq_RHVoice is the prerequisite-guarded compile/run check for the
-// RHVoice real backend. Skips clearly when cgo/librhvoice-dev is absent; when
-// the headers/lib and /usr/share/RHVoice voices are present it compiles and
-// runs the real catalogue test. It never opens an audio device.
+// external RHVoice staticlib engine. Set RHVOICE_ENGINE_DIR to the normalized
+// release directory (include/rhvoice_tts.h + libRHVoice_tts.a); when absent
+// the test skips with an actionable message. It never opens an audio device.
 func TestRealPrereq_RHVoice(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real compile/run prerequisite test skipped in -short")
 	}
 	prereqRequireCGO(t)
-	if missing := prereqProbeCC(t, "RHVoice.h", "-lRHVoice"); len(missing) > 0 {
-		t.Skipf("RHVoice prerequisites absent: %s; install librhvoice-dev (skipping compile/run test)",
-			strings.Join(missing, "; "))
+	engineDir := strings.TrimSpace(os.Getenv("RHVOICE_ENGINE_DIR"))
+	if engineDir == "" {
+		t.Skip("RHVOICE_ENGINE_DIR not set (normalized RHVoice engine input); skipping compile/run test")
 	}
+	header := filepath.Join(engineDir, "include", "rhvoice_tts.h")
+	staticlib := filepath.Join(engineDir, "libRHVoice_tts.a")
+	if _, err := os.Stat(staticlib); err != nil {
+		staticlib = filepath.Join(engineDir, "lib", "libRHVoice_tts.a")
+	}
+	for label, path := range map[string]string{
+		"header":    header,
+		"staticlib": staticlib,
+	} {
+		st, err := os.Stat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			t.Skipf("normalized RHVoice %s missing at %s; run resolve_plugin_inputs.py engine (skipping compile/run test)", label, path)
+		}
+	}
+	goEnv := append(os.Environ(),
+		"CGO_ENABLED=1",
+		"CGO_CFLAGS=-I"+filepath.Join(engineDir, "include"),
+		"CGO_LDFLAGS="+strings.Join([]string{
+			staticlib,
+			"-Wl,--push-state,-Bstatic",
+			"-lstdc++",
+			"-lgcc",
+			"-lgcc_eh",
+			"-Wl,--pop-state",
+			"-lm",
+			"-lpthread",
+			"-ldl",
+		}, " "),
+	)
 	exe := filepath.Join(t.TempDir(), "voicego-engine-rhvoice")
-	if out, err := prereqRunGo(t, "build", "-tags", "rhvoice_real", "-o", exe, "."); err != nil {
-		t.Fatalf("go build -tags rhvoice_real failed despite prerequisites: %v\n%s", err, out)
+	if out, err := prereqRunGoWith(t, 2*time.Minute, goEnv, "build", "-tags", "rhvoice_real", "-o", exe, "."); err != nil {
+		t.Fatalf("go build -tags rhvoice_real failed despite normalized engine input: %v\n%s", err, out)
 	}
-	if !prereqAnyDir("/usr/share/RHVoice") {
-		t.Skip("RHVoice binary compiled OK, but /usr/share/RHVoice voice data is absent; skipping real run (install rhvoice voices)")
+	dataParents := []string{}
+	if p := strings.TrimSpace(os.Getenv("RHVOICE_TEST_VOICE_DATA_PATH")); p != "" {
+		dataParents = append(dataParents, p)
 	}
-	out, err := prereqRunGo(t, "test", "-count=1", "-tags", "rhvoice_real", "-run", "^TestReal_Catalogue$", ".")
+	dataParents = append(dataParents, "/usr/share/RHVoice", "/usr/local/share/RHVoice")
+	foundData := false
+	for _, path := range dataParents {
+		v, err1 := os.Stat(filepath.Join(path, "voices"))
+		l, err2 := os.Stat(filepath.Join(path, "languages"))
+		if err1 == nil && v.IsDir() && err2 == nil && l.IsDir() {
+			foundData = true
+			break
+		}
+	}
+	if !foundData {
+		t.Skip("RHVoice binary compiled OK, but voices/+languages/ data is absent; set RHVOICE_TEST_VOICE_DATA_PATH or install the voice pack")
+	}
+	out, err := prereqRunGoWith(t, 2*time.Minute, goEnv, "test", "-count=1", "-tags", "rhvoice_real", "-run", "^TestReal_Catalogue$", ".")
 	if err != nil {
 		t.Fatalf("RHVoice real test failed: %v\n%s", err, out)
 	}

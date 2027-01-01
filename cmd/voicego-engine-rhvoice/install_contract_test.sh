@@ -1431,6 +1431,12 @@ EOF
 }
 
 test_actual_source_build_and_install() {
+  if [[ ! -f $REPO_ROOT/cmd/voicego-engine-rhvoice/backend_real.go \
+        || ! -f $REPO_ROOT/cmd/voicego-engine-rhvoice/callback.c ]]; then
+    skip "actual_source_build_and_install" "legacy pre-1.1.0 RHVoice backend sources are frozen in history; bundle tests cover the installed legacy path"
+    SKIPPED=$((SKIPPED + 1))
+    return 0
+  fi
   local rh_root=${RHVOICE_TEST_ROOT:-}
   if [[ -z $rh_root ]]; then
     local cand

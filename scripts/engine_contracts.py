@@ -15,8 +15,11 @@ allowlist.  Adding an engine requires an explicit reviewed entry here.
 
 Contract fields:
 
-* ``c_name``: C identifier (``[a-z][a-z0-9_]*``), also the header/staticlib
-  prefix (``include/<c_name>_tts.h``, ``lib<c_name>_tts.a``).
+* ``c_name``: C identifier (``[a-z][a-z0-9_]*``), also the header and
+  symbol/macro prefix (``include/<c_name>_tts.h``, ``<C_NAME>_TTS_*``).  The
+  static library file name normally follows it (``lib<c_name>_tts.a``); the
+  RHVoice release keeps upstream capitalization (``libRHVoice_tts.a``) and
+  declares that name explicitly via ``_static_contract(staticlib_name=...)``.
 * ``header`` / ``staticlib_candidates`` / ``staticlib_out``: normalized input
   layout.
 * ``dicts_prefix`` / ``dicts_suffix`` and optional ``extra_prefixes``:
@@ -97,12 +100,13 @@ def _static_contract(
     engine: str,
     *,
     c_name: Optional[str] = None,
+    staticlib_name: Optional[str] = None,
     link_flags: tuple[str, ...] = STATIC_C_LINK_FLAGS,
     runtime_libs: tuple[str, ...] = (),
     extra: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     cname = c_name or engine
-    lib = f"lib{cname}_tts.a"
+    lib = staticlib_name or f"lib{cname}_tts.a"
     contract: dict[str, Any] = {
         "c_name": cname,
         "header": f"include/{cname}_tts.h",
@@ -206,6 +210,7 @@ ENGINE_CONTRACTS: dict[str, dict[str, Any]] = {
     # ADR-0024 external standard engines (released from their own repos).
     "rhvoice": _static_contract(
         "rhvoice",
+        staticlib_name="libRHVoice_tts.a",
         link_flags=STATIC_CXX_LINK_FLAGS,
     ),
     "espeak": _static_contract(
@@ -297,11 +302,19 @@ def validate_contracts() -> None:
             raise EngineContractError(f"{engine}: invalid c_name {cname!r}")
         if contract.get("header") != f"include/{cname}_tts.h":
             raise EngineContractError(f"{engine}: header must match c_name")
-        lib = f"lib{cname}_tts.a"
-        if contract.get("staticlib_out") != lib:
-            raise EngineContractError(f"{engine}: staticlib_out must match c_name")
-        if lib not in contract.get("staticlib_candidates", ()):
-            raise EngineContractError(f"{engine}: staticlib_candidates miss {lib}")
+        lib = contract.get("staticlib_out")
+        if (
+            not isinstance(lib, str)
+            or not lib.startswith("lib")
+            or not lib.endswith("_tts.a")
+            or "/" in lib
+        ):
+            raise EngineContractError(f"{engine}: invalid staticlib_out {lib!r}")
+        candidates = contract.get("staticlib_candidates", ())
+        if candidates != (lib, f"lib/{lib}"):
+            raise EngineContractError(
+                f"{engine}: staticlib_candidates must be ({lib!r}, {'lib/' + lib!r})"
+            )
         runtime = contract.get("runtime_libs", ())
         if not isinstance(runtime, tuple) or len(runtime) != len(set(runtime)):
             raise EngineContractError(f"{engine}: runtime_libs must be unique names")

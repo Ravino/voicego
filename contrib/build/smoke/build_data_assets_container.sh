@@ -15,7 +15,6 @@
 # (image preparation uses the host network, the asset build never does).
 #
 # Outputs match the catalog builder's expected layout:
-#   <out>/rhvoice/<asset>-<version>.tar.gz (+ .sha256) + manifest
 #   <out>/espeak-ng/...
 #   <out>/newfon/...
 set -Eeuo pipefail
@@ -57,12 +56,11 @@ case "$JOBS" in ''|*[!0-9]*|0) die "--jobs must be a positive integer" ;; esac
 if [ "$INSIDE" = 1 ]; then
     # Container side.  Paths are fixed by the host-side bind mounts.
     [ -d /repo/scripts ] || die "container missing /repo mount"
-    for engine in rhvoice espeak-ng newfon; do
+    for engine in espeak-ng newfon; do
         [ -d "/inputs/${engine}" ] || die "container missing /inputs/${engine}"
     done
     [ -d /out ] || die "container missing /out"
-    for var in RHVOICE_SOURCE_URL RHVOICE_SOURCE_REVISION \
-               ESPEAK_NG_SOURCE_URL ESPEAK_NG_SOURCE_REVISION \
+    for var in ESPEAK_NG_SOURCE_URL ESPEAK_NG_SOURCE_REVISION \
                NEWFON_SOURCE_URL NEWFON_SOURCE_REVISION; do
         [ -n "${!var:-}" ] || die "container missing ${var}"
     done
@@ -71,14 +69,8 @@ if [ "$INSIDE" = 1 ]; then
         PYTHONDONTWRITEBYTECODE=1
     mkdir -p "$HOME" "$TMPDIR" "$XDG_CACHE_HOME" \
         /work/espeak-ng-stage /work/espeak-ng-work \
-        /out/rhvoice /out/espeak-ng /out/newfon
+        /out/espeak-ng /out/newfon
 
-    python3 -B /repo/scripts/build_rhvoice_data_assets.py \
-        --input /inputs/rhvoice \
-        --source-url "${RHVOICE_SOURCE_URL}" \
-        --source-revision "${RHVOICE_SOURCE_REVISION}" \
-        --out-dir /out/rhvoice \
-        --manifest-out /out/rhvoice/rhvoice-data-manifest.json
     bash /repo/scripts/build_espeak_ng_native.sh \
         --source /inputs/espeak-ng \
         --stage /work/espeak-ng-stage \
@@ -103,7 +95,6 @@ if [ "$INSIDE" = 1 ]; then
         --out-dir /out/newfon \
         --manifest-out /out/newfon/newfon-rulex-data-manifest.json
     for manifest in \
-        /out/rhvoice/rhvoice-data-manifest.json \
         /out/espeak-ng/espeak-ng-data-manifest.json \
         /out/newfon/newfon-rulex-data-manifest.json; do
         test -s "${manifest}"
@@ -135,7 +126,7 @@ set -a
 # shellcheck disable=SC1090
 . "$SELECTION_ENV"
 set +a
-for engine in rhvoice espeak-ng newfon; do
+for engine in espeak-ng newfon; do
     prefix="$(printf '%s' "$engine" | tr 'a-z-' 'A-Z_')"
     input_var="${prefix}_DATA_INPUT"
     input_dir="${!input_var:-}"
@@ -324,7 +315,6 @@ add_mount() {
     dir="${!var}"
     MOUNT_DIRS+=(--mount "type=bind,src=${dir},dst=/inputs/${dst},readonly")
 }
-add_mount MOUNT_INPUT_RHVOICE rhvoice
 add_mount MOUNT_INPUT_ESPEAK_NG espeak-ng
 add_mount MOUNT_INPUT_NEWFON newfon
 
@@ -341,8 +331,6 @@ docker run --rm --network none --read-only --cap-drop ALL \
     -e LC_ALL=C.UTF-8 -e LANG=C.UTF-8 -e TZ=UTC -e SOURCE_DATE_EPOCH=0 \
     -e PYTHONDONTWRITEBYTECODE=1 \
     -e "JOBS=$JOBS" \
-    -e "RHVOICE_SOURCE_URL=${RHVOICE_SOURCE_URL}" \
-    -e "RHVOICE_SOURCE_REVISION=${RHVOICE_SOURCE_REVISION}" \
     -e "ESPEAK_NG_SOURCE_URL=${ESPEAK_NG_SOURCE_URL}" \
     -e "ESPEAK_NG_SOURCE_REVISION=${ESPEAK_NG_SOURCE_REVISION}" \
     -e "NEWFON_SOURCE_URL=${NEWFON_SOURCE_URL}" \
@@ -350,7 +338,6 @@ docker run --rm --network none --read-only --cap-drop ALL \
     "$IMAGE" bash /repo/contrib/build/smoke/build_data_assets_container.sh --inside --jobs "$JOBS"
 
 for manifest in \
-    "$OUT/rhvoice/rhvoice-data-manifest.json" \
     "$OUT/espeak-ng/espeak-ng-data-manifest.json" \
     "$OUT/newfon/newfon-rulex-data-manifest.json"; do
     [ -s "$manifest" ] || die "missing data asset manifest: $manifest"

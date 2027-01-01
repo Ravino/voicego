@@ -967,13 +967,15 @@ espeak-install-test:
 	fi
 
 ## rhvoice-bundle: optional out-of-core RHVoice plugin bundle (NOT in gate).
-## Default NATIVE_BUNDLE_MODE=container builds RHVoice + plugin inside the
-## digest-pinned Debian 11 image (RHVOICE_INPUTS = staged RHVoice source with
-## submodules), bundles libRHVoice*/libstdc++/libgcc_s, audits ELF and writes
-## schema-2 bundle + sidecar/report/archive via the container runner. Set
-## NATIVE_BUNDLE_MODE=local to run cmd/voicego-engine-rhvoice/build_bundle.py
-## directly against host (or user-supplied) RHVoice headers/libs (RHVOICE_FLAGS
-## forwarded; RHVOICE_OUT must be absent/empty unless --force is passed).
+## Default NATIVE_BUNDLE_MODE=container builds the thin staticlib wrapper inside
+## the digest-pinned Debian 11 image (RHVOICE_INPUTS = normalized external
+## RHVoice engine input directory with include/rhvoice_tts.h and static
+## libRHVoice_tts.a) and emits schema-2 bundle + sidecar/report/archive via the
+## container runner. Set NATIVE_BUNDLE_MODE=local to run
+## cmd/voicego-engine-rhvoice/build_bundle.py directly against a normalized
+## engine input (RHVOICE_FLAGS forwarded; use --engine-dir; legacy pre-1.1
+## flags are routed to the frozen build_bundle_legacy.py; RHVOICE_OUT must be
+## absent/empty unless --force is in RHVOICE_FLAGS).
 rhvoice-bundle:
 	$(call require_native_mode)
 	$(call require_container_input,$(RHVOICE_INPUTS),RHVOICE_INPUTS)
