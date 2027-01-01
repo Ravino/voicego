@@ -179,7 +179,6 @@ jobs:
                         --out "build/data-assets/${TARGET}"
                       ;;
                     piper-streaming)
-                      mkdir -p build/data-assets/piper-streaming
                       python3 -B scripts/build_piper_streaming_voice_assets.py build-catalog \
                         --lock plugins/upstreams.lock.json \
                         --cache-dir build/pins/cache \
