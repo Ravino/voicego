@@ -1792,6 +1792,10 @@ jobs:
           TAG = os.environ.get("CATALOG_RELEASE_TAG", "")
           EXPECTED_REPO = os.environ.get("CATALOG_RELEASE_REPO", "")
           REPO = os.environ.get("GH_REPO", "")
+          CATALOG_URL_BASE = os.environ.get(
+              "CATALOG_URL_BASE",
+              "https://github.com/Ravino/voicego/releases/download/plugin-catalog/",
+          )
 
           def fail(message: str) -> None:
               print(f"publish preflight failed: {message}", file=sys.stderr)
@@ -2091,6 +2095,7 @@ jobs:
               fail(f"SHA256SUMS is not ASCII: {exc}")
           index_doc = json.loads(files["plugin-index-v2.json"].read_text(encoding="utf-8"))
           referenced: set[str] = set()
+          external_base_data: set[str] = set()
           for plugin in (index_doc.get("plugins") or {}).values():
               if not isinstance(plugin, dict):
                   fail("merged catalog plugin entry is not an object")
@@ -2113,7 +2118,13 @@ jobs:
                           and art.get("variant") == "data"
                           and isinstance(art.get("url"), str)
                       ):
-                          referenced.add(art["url"].rsplit("/", 1)[-1])
+                          archive = art["url"].rsplit("/", 1)[-1]
+                          referenced.add(archive)
+                          # External engine-release data assets (piper,
+                          # piper-streaming) are listed in SHA256SUMS but are
+                          # not hosted on the plugin-catalog release.
+                          if not art["url"].startswith(CATALOG_URL_BASE):
+                              external_base_data.add(archive)
           expected_union = {"plugin-index-v2.json", "plugin-index-v2.json.sig"}
           for name in referenced:
               expected_union.add(name)
@@ -2298,6 +2309,13 @@ jobs:
           base_referenced: dict[str, dict] = {}
           for name in sorted(referenced):
               if name in local_info or name in external_data or name.endswith(".sha256"):
+                  continue
+              if name in external_base_data:
+                  if name not in base_sums:
+                      fail(
+                          "external base data asset is missing from base "
+                          f"SHA256SUMS: {name}"
+                      )
                   continue
               if name not in before:
                   fail(f"reused base asset is missing from release: {name}")

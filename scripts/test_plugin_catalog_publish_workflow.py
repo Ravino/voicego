@@ -1779,6 +1779,47 @@ def test_first_schema2_publish(workflow: dict, tmp_root: Path) -> None:
     )
 
 
+def test_reused_external_base_data_preflight(workflow: dict, tmp_root: Path) -> None:
+    preflight_script = extract_heredoc(
+        find_step(workflow, "sign-publish", "Preflight publish and verify signed inputs")["run"]
+    )
+    fixture = build_fixture(tmp_root / "reused-external-data")
+    workspace = fixture["workspace"]
+    data_stage = workspace / "build" / "plugin-catalog-build" / "data-assets"
+    engines = sorted(
+        child.name
+        for child in data_stage.iterdir()
+        if child.is_dir() and child.name != "piper"
+    )
+    plan_dir = workspace / "build" / "catalog-contract"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    (plan_dir / "plan.json").write_text(
+        json.dumps({"data_manifest_engines": engines}) + "\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(data_stage / "piper")
+    base_trio = workspace / "build" / "base-trio"
+    base_trio.mkdir(parents=True, exist_ok=True)
+    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
+        shutil.copy2(fixture["signed"] / name, base_trio / name)
+    proc = run_workflow_python(fixture, preflight_script)
+    expect_success(proc, "reused external base data preflight", "publish preflight passed")
+    state = json.loads(
+        (workspace / "build" / "publish-state.json").read_text(encoding="utf-8")
+    )
+    piper_archive = "de_DE-thorsten-medium-1.1.0.tar.gz"
+    if piper_archive in state["local"]:
+        raise AssertionError("preflight treated external piper model as a local catalog asset")
+    if piper_archive in state["base_referenced"]:
+        raise AssertionError("preflight required external piper model on the catalog release")
+    if read_release(fixture)["uploads"]:
+        raise AssertionError("external data preflight performed uploads")
+    print(
+        "reused external base data: piper voicepacks remain SHA256SUMS-only and are "
+        "not required on the catalog release"
+    )
+
+
 def test_negative_cases(workflow: dict, tmp_root: Path) -> None:
     preflight_script = extract_heredoc(
         find_step(workflow, "sign-publish", "Preflight publish and verify signed inputs")["run"]
@@ -2390,6 +2431,7 @@ def main() -> int:
         test_artifact_handoff(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)
+        test_reused_external_base_data_preflight(workflow, tmp_root)
         test_negative_cases(workflow, tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
