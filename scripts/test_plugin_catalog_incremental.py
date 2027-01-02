@@ -443,6 +443,68 @@ class IncrementalHelpersTest(unittest.TestCase):
         self.assertTrue((staged / "catalog" / data_name).is_file())
         self.assertFalse((staged / "cli").exists())
 
+    def test_split_arch_smoke_catalog(self) -> None:
+        smoke_catalog = self.root / "split-smoke-catalog"
+        smoke_catalog.mkdir()
+        for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
+            (smoke_catalog / name).write_text("{}\n", encoding="utf-8")
+        for arch in ("amd64", "arm64"):
+            for engine in ("piper", "espeak"):
+                archive = smoke_catalog / f"{engine}-1.0.0-linux-{arch}.tar.gz"
+                archive.write_bytes(f"{engine}-{arch}\n".encode("ascii"))
+                (smoke_catalog / (archive.name + ".sha256")).write_text(
+                    f"{'0' * 64}  {archive.name}\n", encoding="ascii"
+                )
+        for arch in ("amd64", "arm64"):
+            out = self.root / f"split-smoke-{arch}"
+            info = smoke_stage.split_arch_catalog(
+                smoke_catalog=smoke_catalog, out=out, arch=arch
+            )
+            other = "arm64" if arch == "amd64" else "amd64"
+            self.assertEqual(info["arch"], arch)
+            self.assertEqual(info["pruned"], 4)
+            self.assertEqual(info["kept"], 7)
+            for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
+                self.assertTrue((out / name).is_file())
+            self.assertTrue((out / f"piper-1.0.0-linux-{arch}.tar.gz").is_file())
+            self.assertTrue(
+                (out / f"espeak-1.0.0-linux-{arch}.tar.gz.sha256").is_file()
+            )
+            self.assertEqual(list(out.glob(f"*-linux-{other}.tar.gz*")), [])
+        cli_out = self.root / "split-smoke-cli"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "plugin_catalog_smoke_stage.py"),
+                "split-arch",
+                "--smoke-catalog",
+                str(smoke_catalog),
+                "--out",
+                str(cli_out),
+                "--arch",
+                "arm64",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        info = json.loads(proc.stdout)
+        self.assertEqual(info["arch"], "arm64")
+        self.assertFalse((cli_out / "piper-1.0.0-linux-amd64.tar.gz").exists())
+        missing = self.root / "split-smoke-missing"
+        with self.assertRaises(smoke_stage.StageError):
+            smoke_stage.split_arch_catalog(
+                smoke_catalog=missing, out=self.root / "split-bad", arch="amd64"
+            )
+        incomplete = self.root / "split-incomplete"
+        incomplete.mkdir()
+        (incomplete / "plugin-index-v2.json").write_text("{}\n", encoding="utf-8")
+        with self.assertRaises(smoke_stage.StageError):
+            smoke_stage.split_arch_catalog(
+                smoke_catalog=incomplete, out=self.root / "split-bad", arch="amd64"
+            )
+
     def test_smoke_piper_limit_matches_stage(self) -> None:
         ephemeral = make_key(self.root / "piper-smoke-key.pem", "piper-smoke-key")
         base_signer = make_key(self.root / "piper-base-key.pem", "base-key")

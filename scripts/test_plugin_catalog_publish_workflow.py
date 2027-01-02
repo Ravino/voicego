@@ -233,6 +233,280 @@ def find_step(workflow: dict, job: str, name: str) -> dict:
     raise AssertionError(f"workflow step {name!r} not found in job {job!r}")
 
 
+def _split_top_level(text: str, operator: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    quote = False
+    start = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "'":
+            quote = not quote
+            index += 1
+            continue
+        if not quote:
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            elif depth == 0 and text.startswith(operator, index):
+                parts.append(text[start:index].strip())
+                index += len(operator)
+                start = index
+                continue
+        index += 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _strip_outer_parens(text: str) -> str:
+    if not (text.startswith("(") and text.endswith(")")):
+        return text
+    depth = 0
+    quote = False
+    for index, char in enumerate(text):
+        if char == "'":
+            quote = not quote
+            continue
+        if quote:
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and index != len(text) - 1:
+                return text
+    return text[1:-1]
+
+
+def eval_condition(
+    expr: str,
+    *,
+    results: dict[str, str] | None = None,
+    outputs: dict[str, dict[str, str]] | None = None,
+    matrix: dict[str, str] | None = None,
+) -> bool:
+    """Evaluate the subset of GitHub Actions expressions used by publish jobs."""
+    results = results or {}
+    outputs = outputs or {}
+    matrix = matrix or {}
+    text = " ".join(str(expr).split())
+    text = text.replace(
+        "format('refs/heads/{0}', github.event.repository.default_branch)",
+        "'refs/heads/main'",
+    )
+
+    def resolve(name: str) -> str:
+        name = name.strip()
+        if name == "github.repository":
+            return "Ravino/voicego"
+        if name == "github.ref":
+            return "refs/heads/main"
+        if name == "github.event.repository.default_branch":
+            return "main"
+        match = re.fullmatch(r"needs\.([A-Za-z0-9_-]+)\.result", name)
+        if match:
+            job = match.group(1)
+            if job not in results:
+                raise AssertionError(f"condition references unknown job result {job!r}")
+            return results[job]
+        match = re.fullmatch(r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_]+)", name)
+        if match:
+            job, key = match.groups()
+            if job not in outputs or key not in outputs[job]:
+                raise AssertionError(f"condition references unknown output {job}.{key}")
+            return outputs[job][key]
+        match = re.fullmatch(r"matrix\.([A-Za-z0-9_]+)", name)
+        if match:
+            return matrix.get(match.group(1), "")
+        raise AssertionError(f"unsupported condition reference: {name!r}")
+
+    def evaluate(part: str) -> bool:
+        part = part.strip()
+        or_parts = _split_top_level(part, "||")
+        if len(or_parts) > 1:
+            return any(evaluate(item) for item in or_parts)
+        and_parts = _split_top_level(part, "&&")
+        if len(and_parts) > 1:
+            return all(evaluate(item) for item in and_parts)
+        inner = _strip_outer_parens(part)
+        if inner != part:
+            return evaluate(inner)
+        if part == "always()":
+            return True
+        match = re.fullmatch(r"(.+?)\s*(==|!=)\s*'([^']*)'", part)
+        if not match:
+            raise AssertionError(f"unsupported workflow condition atom: {part!r}")
+        name, op, expected = match.groups()
+        actual = resolve(name)
+        return actual == expected if op == "==" else actual != expected
+
+    return evaluate(text)
+
+
+def test_parallel_gate_and_split_artifacts(workflow: dict) -> None:
+    jobs = workflow["jobs"]
+    assemble = jobs["assemble-catalog"]
+    smoke = jobs["smoke"]
+    sign = jobs["sign-publish"]
+    tools = jobs["catalog-tools"]
+    gate = jobs["quality-gate"]
+
+    assemble_needs = set(assemble.get("needs", []))
+    if "quality-gate" in assemble_needs:
+        raise AssertionError("assemble-catalog still waits for quality-gate")
+    if "catalog-tools" in assemble_needs:
+        raise AssertionError("assemble-catalog must not wait for catalog-tools")
+    smoke_needs = set(smoke.get("needs", []))
+    for dep in ("verify-lock", "plan", "assemble-catalog", "catalog-tools"):
+        if dep not in smoke_needs:
+            raise AssertionError(f"smoke must need {dep}")
+    if "quality-gate" in smoke_needs:
+        raise AssertionError("smoke must not serialize behind quality-gate")
+    for dep in ("catalog-tools", "quality-gate"):
+        if dep not in set(sign.get("needs", [])):
+            raise AssertionError(f"sign-publish must need {dep}")
+
+    if tools.get("needs") != ["verify-lock", "plan"]:
+        raise AssertionError(f"catalog-tools needs changed: {tools.get('needs')!r}")
+    if "quality-gate" in str(tools.get("if", "")):
+        raise AssertionError("catalog-tools must run parallel to quality-gate")
+    if tools.get("strategy", {}).get("matrix", {}).get("arch") != ["amd64", "arm64"]:
+        raise AssertionError("catalog-tools must build both arches in a matrix")
+    tools_runs = "\n".join(
+        step.get("run", "") for step in tools.get("steps", []) if step.get("run")
+    )
+    for needle in (
+        "make voicego-cli",
+        "./cmd/voicegod",
+        "ssip_probe",
+        "asset_server",
+        "elfcheck",
+        "runtime_check",
+        "catalog-tools-${TOOLS_ARCH}.tar",
+    ):
+        if needle not in tools_runs:
+            raise AssertionError(f"catalog-tools build missing {needle!r}")
+    if tools.get("permissions") != {"contents": "read"}:
+        raise AssertionError("catalog-tools must stay read-only")
+
+    uploads = {
+        step.get("with", {}).get("name"): step
+        for job in jobs.values()
+        for step in job.get("steps", []) or []
+        if str(step.get("uses", "")).startswith("actions/upload-artifact")
+    }
+    if uploads["catalog-tools-${{ matrix.arch }}"]["with"]["path"] != (
+        "build/artifact-tars/catalog-tools-${{ matrix.arch }}.tar"
+    ):
+        raise AssertionError("per-arch catalog-tools artifact path changed")
+    for arch in ("amd64", "arm64"):
+        upload = uploads[f"smoke-catalog-{arch}"]
+        expected = f"contains(format(',{{0}},', needs.plan.outputs.arches), ',{arch},')"
+        if upload.get("if") != expected:
+            raise AssertionError(f"smoke-catalog-{arch} arch guard changed: {upload.get('if')!r}")
+
+    smoke_assets_download = next(
+        step
+        for step in smoke.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/download-artifact")
+        and step.get("with", {}).get("name") == "smoke-assets"
+    )
+    if smoke_assets_download.get("if") != "matrix.role == 'positive'":
+        raise AssertionError("smoke-assets download must be positive-row only")
+    if not eval_condition(
+        smoke_assets_download["if"], matrix={"role": "positive"}
+    ):
+        raise AssertionError("positive smoke row must download smoke-assets")
+    if eval_condition(smoke_assets_download["if"], matrix={"role": "negative"}):
+        raise AssertionError("negative smoke row must skip smoke-assets")
+    extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
+    if extract.get("env", {}).get("SMOKE_ROLE") != "${{ matrix.role }}":
+        raise AssertionError("smoke extraction does not forward matrix.role")
+    extract_run = extract["run"]
+    for needle in (
+        'if [ "${SMOKE_ROLE}" = "positive" ]',
+        "test ! -e build/plugin-catalog-build/smoke-assets",
+        'smoke-catalog/smoke-catalog-${SMOKE_ARCH}.tar',
+        'catalog-tools/catalog-tools-${SMOKE_ARCH}.tar',
+    ):
+        if needle not in extract_run:
+            raise AssertionError(f"smoke extraction missing {needle!r}")
+    run_step = find_step(workflow, "smoke", "Run isolated smoke container")
+    if 'if [ "${SMOKE_ROLE}" = "positive" ]' not in run_step["run"]:
+        raise AssertionError("negative smoke rows must not mount piper model dirs")
+
+    # Gate barrier truth table: gate failure cancels publish; skipped is only
+    # allowed when the plan says the core gate is not required.
+    sign_if = sign["if"]
+    base_results = {
+        "verify-lock": "success",
+        "plan": "success",
+        "assemble-catalog": "success",
+        "verify-reproduce": "success",
+        "smoke": "success",
+        "catalog-tools": "success",
+        "quality-gate": "success",
+    }
+    outputs = {
+        "plan": {
+            "mode": "publish",
+            "has_changes": "true",
+            "core_gate": "true",
+        }
+    }
+    for core_gate, gate_result, expected in (
+        ("true", "success", True),
+        ("true", "failure", False),
+        ("true", "cancelled", False),
+        ("true", "skipped", False),
+        ("false", "skipped", True),
+        ("false", "success", True),
+        ("false", "failure", False),
+    ):
+        results = dict(base_results, **{"quality-gate": gate_result})
+        plan_outputs = dict(outputs["plan"], core_gate=core_gate)
+        actual = eval_condition(
+            sign_if, results=results, outputs={"plan": plan_outputs}
+        )
+        if actual is not expected:
+            raise AssertionError(
+                f"sign gate barrier wrong for core_gate={core_gate} "
+                f"gate={gate_result}: got {actual}, want {expected}"
+            )
+    for dep in ("smoke", "verify-reproduce", "assemble-catalog", "catalog-tools"):
+        results = dict(base_results, **{dep: "failure"})
+        if eval_condition(sign_if, results=results, outputs=outputs):
+            raise AssertionError(f"sign-publish must not run when {dep} failed")
+    assemble_results = {
+        "verify-lock": "success",
+        "plan": "success",
+        "build-native": "success",
+        "data-assets": "success",
+        "piper-streaming-tests": "success",
+        "quality-gate": "failure",
+    }
+    if not eval_condition(assemble["if"], results=assemble_results, outputs=outputs):
+        raise AssertionError("assemble must start when only quality-gate failed")
+    smoke_results = dict(
+        assemble_results,
+        **{"assemble-catalog": "success", "catalog-tools": "success"},
+    )
+    if not eval_condition(smoke["if"], results=smoke_results, outputs=outputs):
+        raise AssertionError("smoke must start when only quality-gate failed")
+    gate_failed_results = dict(base_results, **{"quality-gate": "failure"})
+    if eval_condition(sign_if, results=gate_failed_results, outputs=outputs):
+        raise AssertionError("failed quality-gate must block sign-publish")
+    if gate.get("permissions") != {"contents": "read"}:
+        raise AssertionError("quality-gate permissions changed")
+    print(
+        "parallel gate/artifacts: quality-gate blocks only sign-publish; "
+        "assemble+smoke parallel; per-arch tools/smoke-catalog; negative rows "
+        "skip smoke-assets and models"
+    )
+
+
 def make_legacy_assets() -> list[dict]:
     assets = []
     next_id = 930000001
@@ -969,6 +1243,8 @@ def test_protected_environment_order(workflow: dict) -> None:
         "assemble-catalog",
         "verify-reproduce",
         "smoke",
+        "catalog-tools",
+        "quality-gate",
     ]:
         raise AssertionError(f"sign-publish needs changed: {job.get('needs')!r}")
     repro = workflow["jobs"].get("verify-reproduce")
@@ -1398,11 +1674,14 @@ def test_piper_streaming_ci_tests(workflow: dict) -> None:
         "plan",
         "build-native",
         "data-assets",
-        "quality-gate",
         "piper-streaming-tests",
     ):
         if dep not in assemble_needs:
             raise AssertionError(f"assemble job must need {dep}")
+    if "quality-gate" in assemble_needs:
+        raise AssertionError("assemble-catalog must not serialize behind quality-gate")
+    if "needs.quality-gate" in str(assemble.get("if", "")):
+        raise AssertionError("assemble-catalog condition must not depend on quality-gate")
 
     bundle = "build/native-artifacts/native-piper-streaming-amd64/piper-streaming-bundle"
     archive = "build/piper-streaming-model/piper-streaming-en_US-amy-low-1.0.0.tar.gz"
@@ -1538,17 +1817,58 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     if (data_file.stat().st_mode & 0o777) != 0o644:
         raise AssertionError("native extraction changed data mode")
 
-    # Split contract/smoke-assets/tools pack, then smoke extraction.
+    # Split contract/smoke-catalog/smoke-assets/per-arch tools pack, then smoke
+    # extraction for positive and negative rows.
     contract = workspace / "build" / "contract-pack" / "catalog-contract"
     contract.mkdir(parents=True)
     (contract / "plan.json").write_text('{"build_matrix":[]}\n', encoding="utf-8")
-    smoke_stage = workspace / "build" / "smoke-pack" / "plugin-catalog-build"
-    (smoke_stage / "smoke-catalog").mkdir(parents=True)
-    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
-        (smoke_stage / "smoke-catalog" / name).write_text("{}\n", encoding="utf-8")
-    (smoke_stage / "catalog").mkdir(parents=True)
-    tools = workspace / "build" / "catalog-tools"
+    tars = workspace / "build" / "artifact-tars"
+    tars.mkdir(parents=True)
+
+    def pack_member(
+        src_root: Path,
+        member: str,
+        artifact_name: str,
+        dest_file: Path | None = None,
+    ) -> None:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(handoff),
+                "pack",
+                str(src_root),
+                member,
+                str(tars / f"{artifact_name}.tar"),
+            ],
+            cwd=workspace,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"pack {artifact_name} failed: {proc.stderr}")
+        dest = dest_file or (downloads / artifact_name / f"{artifact_name}.tar")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest.unlink()
+        shutil.copyfile(tars / f"{artifact_name}.tar", dest)
+
+    pack_member(workspace / "build" / "contract-pack", "catalog-contract", "catalog-contract")
     for arch in ("amd64", "arm64"):
+        catalog_root = workspace / "build" / f"smoke-catalog-pack-{arch}"
+        catalog_stage = catalog_root / "plugin-catalog-build"
+        (catalog_stage / "smoke-catalog").mkdir(parents=True)
+        for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
+            (catalog_stage / "smoke-catalog" / name).write_text("{}\n", encoding="utf-8")
+        (catalog_stage / "catalog").mkdir()
+        pack_member(
+            catalog_root,
+            "plugin-catalog-build",
+            f"smoke-catalog-{arch}",
+            downloads / "smoke-catalog" / f"smoke-catalog-{arch}.tar",
+        )
+        tools_root = workspace / "build" / f"catalog-tools-pack-{arch}"
+        tools = tools_root / "catalog-tools"
         cli = tools / "cli" / arch / "voicego"
         cli.parent.mkdir(parents=True, exist_ok=True)
         cli.write_bytes(b"#!/bin/sh\nexit 0\n")
@@ -1565,47 +1885,64 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
-    tars = workspace / "build" / "artifact-tars"
-    tars.mkdir(parents=True)
-    for src_root, member, name in (
-        (workspace / "build" / "contract-pack", "catalog-contract", "catalog-contract"),
-        (workspace / "build" / "smoke-pack", "plugin-catalog-build", "smoke-assets"),
-        (workspace / "build", "catalog-tools", "catalog-tools"),
-    ):
-        proc = subprocess.run(
-            [
-                "bash",
-                str(handoff),
-                "pack",
-                str(src_root),
-                member,
-                str(tars / f"{name}.tar"),
-            ],
-            cwd=workspace,
-            text=True,
-            capture_output=True,
-            check=False,
+        pack_member(
+            tools_root,
+            "catalog-tools",
+            f"catalog-tools-{arch}",
+            downloads / "catalog-tools" / f"catalog-tools-{arch}.tar",
         )
-        if proc.returncode != 0:
-            raise AssertionError(f"pack {name} failed: {proc.stderr}")
-        dest = downloads / name / f"{name}.tar"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(tars / f"{name}.tar", dest)
+    smoke_assets_root = workspace / "build" / "smoke-assets-pack"
+    smoke_assets_stage = smoke_assets_root / "plugin-catalog-build"
+    (smoke_assets_stage / "catalog").mkdir(parents=True)
+    (smoke_assets_stage / "catalog" / "espeak-data.tar.gz").write_bytes(b"data\n")
+    for engine in ("piper", "piper-streaming"):
+        model_dir = smoke_assets_stage / "smoke-assets" / engine
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.tar.gz").write_bytes(b"model\n")
+    pack_member(smoke_assets_root, "plugin-catalog-build", "smoke-assets")
     smoke_extract = find_step(workflow, "smoke", "Extract catalog staging and smoke tools")
     expect_success(
-        run_shell_step(smoke_extract, workspace, extra_env={"SMOKE_ARCH": "amd64"}),
-        "extract smoke artifacts",
+        run_shell_step(
+            smoke_extract,
+            workspace,
+            extra_env={"SMOKE_ARCH": "amd64", "SMOKE_ROLE": "positive"},
+        ),
+        "extract positive smoke artifacts",
     )
     for rel in (
         "build/plugin-catalog-build/cli/amd64/voicego",
         "build/plugin-catalog-build/cli/amd64/voicegod",
         "build/smoke-tools/amd64/bin/smoke-elfcheck",
+        "build/plugin-catalog-build/catalog/espeak-data.tar.gz",
+        "build/plugin-catalog-build/smoke-assets/piper/model.tar.gz",
+        "build/plugin-catalog-build/smoke-catalog/trust-key.json",
     ):
         path = workspace / rel
-        if not path.is_file() or (path.stat().st_mode & 0o777) != 0o755:
-            raise AssertionError(f"smoke extraction did not preserve mode for {rel}")
-    if not (workspace / "build/plugin-catalog-build/smoke-catalog/trust-key.json").is_file():
-        raise AssertionError("smoke extraction missing trust key")
+        if not path.is_file():
+            raise AssertionError(f"positive smoke extraction missing {rel}")
+        if rel.endswith(("voicego", "voicegod", "smoke-elfcheck")):
+            if (path.stat().st_mode & 0o777) != 0o755:
+                raise AssertionError(f"smoke extraction did not preserve mode for {rel}")
+    # Negative rows must not need the positive smoke-assets artifact or models.
+    shutil.rmtree(downloads / "smoke-assets")
+    expect_success(
+        run_shell_step(
+            smoke_extract,
+            workspace,
+            extra_env={"SMOKE_ARCH": "amd64", "SMOKE_ROLE": "negative"},
+        ),
+        "extract negative smoke artifacts",
+    )
+    if (workspace / "build/plugin-catalog-build/smoke-assets").exists():
+        raise AssertionError("negative smoke extraction staged unused smoke-assets")
+    for rel in (
+        "build/plugin-catalog-build/cli/amd64/voicego",
+        "build/smoke-tools/amd64/bin/smoke-elfcheck",
+        "build/plugin-catalog-build/smoke-catalog/trust-key.json",
+        "build/plugin-catalog-build/catalog",
+    ):
+        if not (workspace / rel).exists():
+            raise AssertionError(f"negative smoke extraction missing {rel}")
 
     # Rollback artifact captures only the previous mutable trio.
     base_trio = workspace / "build" / "base-trio"
@@ -1681,6 +2018,107 @@ def test_artifact_handoff(workflow: dict, tmp_root: Path) -> None:
     print(
         "artifact handoff: deterministic tar wrapping preserves exec modes, split "
         "contract/smoke/tools handoff works, rollback trio archived, traversal rejected"
+    )
+
+
+def test_assemble_pack_split_step(workflow: dict, tmp_root: Path) -> None:
+    workspace = tmp_root / "assemble-pack-split"
+    workspace.mkdir()
+    handoff = workspace / "contrib" / "build" / "smoke" / "artifact_handoff.sh"
+    handoff.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "contrib" / "build" / "smoke" / "artifact_handoff.sh", handoff)
+    shutil.copytree(SCRIPTS_DIR, workspace / "scripts")
+    plan_dir = workspace / "build" / "publish-plan"
+    (plan_dir / "base-trio").mkdir(parents=True)
+    plan_dir.joinpath("plan.json").write_text(
+        json.dumps(
+            {
+                "data_manifest_engines": [],
+                "smoke_catalog_engines": "piper,espeak",
+                "smoke_matrix": [{"id": "debian-12", "arch": "amd64"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    plan_dir.joinpath("base-assets.json").write_text("{}\n", encoding="utf-8")
+    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "SHA256SUMS"):
+        plan_dir.joinpath("base-trio", name).write_text(f"base {name}\n", encoding="utf-8")
+    stage = workspace / "build" / "plugin-catalog-build"
+    (stage / "catalog").mkdir(parents=True)
+    (stage / "data-assets").mkdir()
+    (stage / "catalog" / "plugin-index-v2.json").write_text("{}\n", encoding="utf-8")
+    smoke_pack = workspace / "build" / "smoke-pack" / "plugin-catalog-build"
+    smoke_catalog = smoke_pack / "smoke-catalog"
+    smoke_catalog.mkdir(parents=True)
+    for name in ("plugin-index-v2.json", "plugin-index-v2.json.sig", "trust-key.json"):
+        smoke_catalog.joinpath(name).write_text("{}\n", encoding="utf-8")
+    for arch in ("amd64", "arm64"):
+        for engine in ("piper", "espeak"):
+            archive = smoke_catalog / f"{engine}-1.0.0-linux-{arch}.tar.gz"
+            archive.write_bytes(f"{engine}-{arch}\n".encode("ascii"))
+            (smoke_catalog / (archive.name + ".sha256")).write_text(
+                f"{'0' * 64}  {archive.name}\n", encoding="ascii"
+            )
+    (smoke_pack / "catalog").mkdir()
+    (smoke_pack / "catalog" / "espeak-data.tar.gz").write_bytes(b"data\n")
+    for engine in ("piper", "piper-streaming"):
+        model_dir = smoke_pack / "smoke-assets" / engine
+        model_dir.mkdir(parents=True)
+        (model_dir / "model.tar.gz").write_bytes(b"model\n")
+    step = find_step(
+        workflow, "assemble-catalog", "Pack catalog contract and split smoke assets"
+    )
+    for arches in ("amd64,arm64", "arm64"):
+        expect_success(
+            run_shell_step(step, workspace, extra_env={"PLAN_ARCHES": arches}),
+            f"pack and split smoke assets for {arches}",
+        )
+        tars = workspace / "build" / "artifact-tars"
+        contract_tar = tars / "catalog-contract.tar"
+        with tarfile.open(contract_tar, "r") as tf:
+            contract_names = {name.rstrip("/") for name in tf.getnames()}
+        for expected in (
+            "catalog-contract/plan.json",
+            "catalog-contract/base-assets.json",
+            "catalog-contract/base-trio/plugin-index-v2.json",
+            "catalog-contract/merged-index/plugin-index-v2.json",
+            "catalog-contract/smoke-manifest.json",
+        ):
+            if expected not in contract_names:
+                raise AssertionError(f"catalog-contract missing {expected}")
+        assets_tar = tars / "smoke-assets.tar"
+        with tarfile.open(assets_tar, "r") as tf:
+            asset_names = {name.rstrip("/") for name in tf.getnames()}
+        if not any(name.endswith("catalog/espeak-data.tar.gz") for name in asset_names):
+            raise AssertionError("smoke-assets missing data archive")
+        if not any(name.endswith("smoke-assets/piper/model.tar.gz") for name in asset_names):
+            raise AssertionError("smoke-assets missing piper model")
+        if any("smoke-catalog" in name for name in asset_names):
+            raise AssertionError("smoke-assets must not carry the smoke catalog")
+        expected_arches = arches.split(",")
+        for arch in ("amd64", "arm64"):
+            tar_path = tars / f"smoke-catalog-{arch}.tar"
+            if arch not in expected_arches:
+                if tar_path.exists():
+                    raise AssertionError(f"unexpected smoke catalog artifact for {arch}")
+                continue
+            if not tar_path.is_file():
+                raise AssertionError(f"missing smoke-catalog-{arch}.tar")
+            with tarfile.open(tar_path, "r") as tf:
+                names = {name.rstrip("/") for name in tf.getnames()}
+            if "plugin-catalog-build/catalog" not in names:
+                raise AssertionError(f"smoke-catalog-{arch} missing empty catalog dir")
+            if "plugin-catalog-build/smoke-catalog/trust-key.json" not in names:
+                raise AssertionError(f"smoke-catalog-{arch} missing metadata")
+            other = "arm64" if arch == "amd64" else "amd64"
+            if any(f"-linux-{other}.tar.gz" in name for name in names):
+                raise AssertionError(f"smoke-catalog-{arch} kept {other} archives")
+            if not any(f"piper-1.0.0-linux-{arch}.tar.gz" in name for name in names):
+                raise AssertionError(f"smoke-catalog-{arch} missing {arch} archive")
+    print(
+        "assemble pack: contract, positive smoke-assets and per-arch smoke "
+        "catalogs split cleanly"
     )
 
 
@@ -2135,7 +2573,9 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
         "publish-plan",
         "catalog-contract",
         "smoke-assets",
-        "catalog-tools",
+        "smoke-catalog-amd64",
+        "smoke-catalog-arm64",
+        "catalog-tools-${{ matrix.arch }}",
         "plugin-catalog-previous",
     ):
         if required not in uploads:
@@ -2145,6 +2585,7 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
         "plugin-smoke-stage",
         "plugin-smoke-tools",
         "plugin-catalog-signed",
+        "catalog-tools",
     ):
         if removed in uploads:
             raise AssertionError(f"legacy heavy artifact still uploaded: {removed!r}")
@@ -2160,23 +2601,39 @@ def test_slim_smoke_stage_real_assets(workflow: dict, tmp_root: Path) -> None:
         "--catalog-url-base",
         "--base-key-id",
         "plugin_catalog_smoke_stage.py prepare",
+        "plugin_catalog_smoke_stage.py split-arch",
         "smoke-manifest.json",
     ):
         if needle not in assemble_runs:
             raise AssertionError(f"assemble-catalog missing {needle!r}")
+    if "make voicego-cli" in assemble_runs or "go build" in assemble_runs:
+        raise AssertionError("assemble-catalog must not build catalog tools")
+    assemble_steps = [step.get("name") for step in assemble.get("steps", [])]
+    if "Build catalog CLI and smoke tools" in assemble_steps:
+        raise AssertionError("assemble-catalog still builds catalog tools")
     smoke_downloads = [
-        step.get("with", {}).get("name")
+        (step.get("with", {}).get("name"), step.get("if"))
         for step in smoke.get("steps", []) or []
         if str(step.get("uses", "")).startswith("actions/download-artifact")
     ]
-    if smoke_downloads != ["catalog-contract", "smoke-assets", "catalog-tools"]:
+    if smoke_downloads != [
+        ("catalog-contract", None),
+        ("smoke-catalog-${{ matrix.arch }}", None),
+        ("catalog-tools-${{ matrix.arch }}", None),
+        ("smoke-assets", "matrix.role == 'positive'"),
+    ]:
         raise AssertionError(f"smoke downloads changed: {smoke_downloads!r}")
     sign_downloads = [
         step.get("with", {}).get("name") or step.get("with", {}).get("pattern")
         for step in sign.get("steps", []) or []
         if str(step.get("uses", "")).startswith("actions/download-artifact")
     ]
-    if sign_downloads != ["catalog-contract", "catalog-tools", "native-*", "data-*"]:
+    if sign_downloads != [
+        "catalog-contract",
+        "catalog-tools-amd64",
+        "native-*",
+        "data-*",
+    ]:
         raise AssertionError(f"sign downloads changed: {sign_downloads!r}")
     # Split artifacts: contract/tools do not carry engine archives, smoke assets
     # do not carry CLI binaries, and sign never downloads the full build stage.
@@ -2415,6 +2872,7 @@ def main() -> int:
         workflow = load_workflow()
         test_yaml_and_shell_syntax(workflow, tmp_root)
         test_protected_environment_order(workflow)
+        test_parallel_gate_and_split_artifacts(workflow)
         test_pinned_build_revisions(workflow)
         test_smoke_matrix_dynamic(workflow, tmp_root)
         test_smoke_arch_forwarding(workflow)
@@ -2424,6 +2882,7 @@ def main() -> int:
         test_slim_smoke_stage_real_assets(workflow, tmp_root)
         test_data_asset_sidecar_verification(workflow, tmp_root)
         test_artifact_handoff(workflow, tmp_root)
+        test_assemble_pack_split_step(workflow, tmp_root)
         test_inventory_and_helper_fail_closed(tmp_root)
         test_first_schema2_publish(workflow, tmp_root)
         test_reused_external_base_data_preflight(workflow, tmp_root)
