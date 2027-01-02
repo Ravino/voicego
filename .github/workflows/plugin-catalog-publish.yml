@@ -580,6 +580,92 @@ jobs:
           make gate TEST_TMP_ROOT=/tmp/vg
 
 
+  catalog-tools:
+    name: catalog tools / ${{ matrix.arch }}
+    needs: [verify-lock, plan]
+    if: >-
+      github.repository == 'Ravino/voicego' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'publish' &&
+      needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare CI scratch root
+        run: |
+          set -euo pipefail
+          root="${VOICEGO_TEST_TMP_ROOT:-${TEST_TMP_ROOT:-/tmp/vg}}"
+          mkdir -p "$root"
+          chmod 700 "$root"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+          cache: true
+
+      - name: Download Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+
+      - name: Build catalog CLI and smoke tools
+        env:
+          TOOLS_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rm -rf build/catalog-tools
+          mkdir -p "build/catalog-tools/cli/${TOOLS_ARCH}" \
+            "build/catalog-tools/smoke-tools/${TOOLS_ARCH}/bin"
+          rm -f voicego
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 make voicego-cli \
+            PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
+            PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
+            CLI_VERSION="${GITHUB_SHA}"
+          install -m 0755 voicego "build/catalog-tools/cli/${TOOLS_ARCH}/voicego"
+          rm -f voicego
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "build/catalog-tools/cli/${TOOLS_ARCH}/voicegod" ./cmd/voicegod
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "build/catalog-tools/smoke-tools/${TOOLS_ARCH}/bin/ssip-probe" ./contrib/build/smoke/ssip_probe
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "build/catalog-tools/smoke-tools/${TOOLS_ARCH}/bin/smoke-asset-server" ./contrib/build/smoke/asset_server
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "build/catalog-tools/smoke-tools/${TOOLS_ARCH}/bin/smoke-elfcheck" ./contrib/build/smoke/elfcheck
+          GOOS=linux GOARCH="${TOOLS_ARCH}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "build/catalog-tools/smoke-tools/${TOOLS_ARCH}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
+
+      - name: Pack catalog tools
+        env:
+          TOOLS_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rm -rf build/artifact-tars
+          mkdir -p build/artifact-tars
+          bash contrib/build/smoke/artifact_handoff.sh pack \
+            build catalog-tools \
+            "build/artifact-tars/catalog-tools-${TOOLS_ARCH}.tar"
+
+      - name: Upload catalog tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-tools-${{ matrix.arch }}
+          path: build/artifact-tars/catalog-tools-${{ matrix.arch }}.tar
+          retention-days: 14
+          if-no-files-found: error
+
+
   piper-streaming-tests:
     name: piper-streaming tests
     needs: [verify-lock, plan, build-native, data-assets]
@@ -746,7 +832,7 @@ jobs:
 
   assemble-catalog:
     name: assemble merged catalog contract
-    needs: [verify-lock, plan, build-native, data-assets, quality-gate, piper-streaming-tests]
+    needs: [verify-lock, plan, build-native, data-assets, piper-streaming-tests]
     if: >-
       always() &&
       github.repository == 'Ravino/voicego' &&
@@ -756,7 +842,6 @@ jobs:
       needs.plan.outputs.has_changes == 'true' &&
       (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') &&
       (needs.data-assets.result == 'success' || needs.data-assets.result == 'skipped') &&
-      (needs.quality-gate.result == 'success' || needs.quality-gate.result == 'skipped') &&
       (needs.piper-streaming-tests.result == 'success' || needs.piper-streaming-tests.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -864,46 +949,9 @@ jobs:
             --lock plugins/upstreams.lock.json \
             --engines "${engines}"
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.12"
-          cache: true
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.5"
-
-      - name: Download Go modules
-        run: |
-          set -euo pipefail
-          go mod download
-          go mod verify
-
-      - name: Build catalog CLI and smoke tools
-        run: |
-          set -euo pipefail
-          rm -rf build/catalog-tools
-          mkdir -p build/catalog-tools
-          for arch in amd64 arm64; do
-            mkdir -p "build/catalog-tools/cli/${arch}" "build/catalog-tools/smoke-tools/${arch}/bin"
-            rm -f voicego
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 make voicego-cli \
-              PLUGIN_TRUST_KEY_ID="${CATALOG_KEY_ID}" \
-              PLUGIN_TRUST_KEY_B64="${CATALOG_PUBLIC_KEY_B64}" \
-              CLI_VERSION="${GITHUB_SHA}"
-            install -m 0755 voicego "build/catalog-tools/cli/${arch}/voicego"
-            rm -f voicego
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/catalog-tools/cli/${arch}/voicegod" ./cmd/voicegod
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/catalog-tools/smoke-tools/${arch}/bin/ssip-probe" ./contrib/build/smoke/ssip_probe
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-asset-server" ./contrib/build/smoke/asset_server
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-elfcheck" ./contrib/build/smoke/elfcheck
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-              -o "build/catalog-tools/smoke-tools/${arch}/bin/smoke-runtime-check" ./contrib/build/smoke/runtime_check
-          done
 
       - name: Build merged unsigned catalog
         run: |
@@ -1077,14 +1125,18 @@ jobs:
           test -d build/smoke-pack/plugin-catalog-build/smoke-assets/piper
           test -d build/smoke-pack/plugin-catalog-build/smoke-assets/piper-streaming
 
-      - name: Pack catalog contract, smoke assets and tools
+      - name: Pack catalog contract and split smoke assets
+        env:
+          PLAN_ARCHES: ${{ needs.plan.outputs.arches }}
         run: |
           set -euo pipefail
           stage="build/plugin-catalog-build"
-          rm -rf build/contract-pack build/artifact-tars
+          rm -rf build/contract-pack build/smoke-assets-pack build/smoke-catalog-packs \
+            build/artifact-tars
           mkdir -p build/contract-pack/catalog-contract/base-trio \
             build/contract-pack/catalog-contract/merged-index \
             build/contract-pack/catalog-contract/data-manifests \
+            build/smoke-assets-pack/plugin-catalog-build \
             build/artifact-tars
           cp -a build/publish-plan/plan.json build/contract-pack/catalog-contract/plan.json
           cp -a build/publish-plan/base-assets.json build/contract-pack/catalog-contract/base-assets.json
@@ -1122,11 +1174,26 @@ jobs:
           bash contrib/build/smoke/artifact_handoff.sh pack \
             build/contract-pack catalog-contract \
             build/artifact-tars/catalog-contract.tar
+          cp -al build/smoke-pack/plugin-catalog-build/catalog \
+            build/smoke-assets-pack/plugin-catalog-build/catalog
+          cp -al build/smoke-pack/plugin-catalog-build/smoke-assets \
+            build/smoke-assets-pack/plugin-catalog-build/smoke-assets
           bash contrib/build/smoke/artifact_handoff.sh pack \
-            build/smoke-pack plugin-catalog-build \
+            build/smoke-assets-pack plugin-catalog-build \
             build/artifact-tars/smoke-assets.tar
-          bash contrib/build/smoke/artifact_handoff.sh pack \
-            build catalog-tools build/artifact-tars/catalog-tools.tar
+          IFS=',' read -r -a arches <<< "${PLAN_ARCHES}"
+          test "${#arches[@]}" -gt 0
+          for arch in "${arches[@]}"; do
+            pack_root="build/smoke-catalog-packs/${arch}"
+            mkdir -p "${pack_root}/plugin-catalog-build/catalog"
+            python3 -B scripts/plugin_catalog_smoke_stage.py split-arch \
+              --smoke-catalog build/smoke-pack/plugin-catalog-build/smoke-catalog \
+              --out "${pack_root}/plugin-catalog-build/smoke-catalog" \
+              --arch "${arch}"
+            bash contrib/build/smoke/artifact_handoff.sh pack \
+              "${pack_root}" plugin-catalog-build \
+              "build/artifact-tars/smoke-catalog-${arch}.tar"
+          done
 
       - name: Upload catalog contract
         uses: actions/upload-artifact@v4
@@ -1136,7 +1203,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Upload smoke assets
+      - name: Upload positive smoke assets
         uses: actions/upload-artifact@v4
         with:
           name: smoke-assets
@@ -1144,11 +1211,21 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Upload catalog tools
+      - name: Upload smoke catalog amd64
+        if: contains(format(',{0},', needs.plan.outputs.arches), ',amd64,')
         uses: actions/upload-artifact@v4
         with:
-          name: catalog-tools
-          path: build/artifact-tars/catalog-tools.tar
+          name: smoke-catalog-amd64
+          path: build/artifact-tars/smoke-catalog-amd64.tar
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload smoke catalog arm64
+        if: contains(format(',{0},', needs.plan.outputs.arches), ',arm64,')
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-catalog-arm64
+          path: build/artifact-tars/smoke-catalog-arm64.tar
           retention-days: 14
           if-no-files-found: error
 
@@ -1352,7 +1429,7 @@ jobs:
 
   smoke:
     name: smoke / ${{ matrix.id }} / ${{ matrix.arch }}
-    needs: [verify-lock, plan, assemble-catalog]
+    needs: [verify-lock, plan, assemble-catalog, catalog-tools]
     if: >-
       always() &&
       github.repository == 'Ravino/voicego' &&
@@ -1360,7 +1437,8 @@ jobs:
       needs.plan.result == 'success' &&
       needs.plan.outputs.mode == 'publish' &&
       needs.plan.outputs.has_changes == 'true' &&
-      needs.assemble-catalog.result == 'success'
+      needs.assemble-catalog.result == 'success' &&
+      needs.catalog-tools.result == 'success'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -1387,32 +1465,52 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: smoke-assets
-          path: build/artifact-downloads/smoke-assets
+          name: smoke-catalog-${{ matrix.arch }}
+          path: build/artifact-downloads/smoke-catalog
 
       - uses: actions/download-artifact@v4
         with:
-          name: catalog-tools
+          name: catalog-tools-${{ matrix.arch }}
           path: build/artifact-downloads/catalog-tools
+
+      - uses: actions/download-artifact@v4
+        if: matrix.role == 'positive'
+        with:
+          name: smoke-assets
+          path: build/artifact-downloads/smoke-assets
 
       - name: Extract catalog staging and smoke tools
         env:
           SMOKE_ARCH: ${{ matrix.arch }}
+          SMOKE_ROLE: ${{ matrix.role }}
         run: |
           set -euo pipefail
-          rm -rf build/plugin-catalog-build build/smoke-tools build/catalog-tools build/catalog-contract
+          rm -rf build/plugin-catalog-build build/smoke-assets-extract \
+            build/smoke-tools build/catalog-tools build/catalog-contract
           mkdir -p build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
             build/artifact-downloads/catalog-contract/catalog-contract.tar \
             build catalog-contract
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/smoke-assets/smoke-assets.tar \
+            "build/artifact-downloads/smoke-catalog/smoke-catalog-${SMOKE_ARCH}.tar" \
             build plugin-catalog-build
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/catalog-tools/catalog-tools.tar \
+            "build/artifact-downloads/catalog-tools/catalog-tools-${SMOKE_ARCH}.tar" \
             build catalog-tools
           cp -al build/catalog-tools/cli build/plugin-catalog-build/cli
           cp -al build/catalog-tools/smoke-tools build/smoke-tools
+          if [ "${SMOKE_ROLE}" = "positive" ]; then
+            mkdir -p build/smoke-assets-extract
+            bash contrib/build/smoke/artifact_handoff.sh unpack \
+              build/artifact-downloads/smoke-assets/smoke-assets.tar \
+              build/smoke-assets-extract plugin-catalog-build
+            cp -al build/smoke-assets-extract/plugin-catalog-build/catalog/. \
+              build/plugin-catalog-build/catalog/
+            cp -al build/smoke-assets-extract/plugin-catalog-build/smoke-assets \
+              build/plugin-catalog-build/smoke-assets
+          else
+            test ! -e build/plugin-catalog-build/smoke-assets
+          fi
           test -f build/catalog-contract/plan.json
           test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicego"
           test -x "build/plugin-catalog-build/cli/${SMOKE_ARCH}/voicegod"
@@ -1490,7 +1588,14 @@ jobs:
 
   sign-publish:
     name: sign / verify / publish
-    needs: [verify-lock, plan, assemble-catalog, verify-reproduce, smoke]
+    needs:
+      - verify-lock
+      - plan
+      - assemble-catalog
+      - verify-reproduce
+      - smoke
+      - catalog-tools
+      - quality-gate
     if: >-
       always() &&
       github.repository == 'Ravino/voicego' &&
@@ -1500,7 +1605,10 @@ jobs:
       needs.plan.outputs.has_changes == 'true' &&
       needs.assemble-catalog.result == 'success' &&
       needs.verify-reproduce.result == 'success' &&
-      needs.smoke.result == 'success'
+      needs.smoke.result == 'success' &&
+      needs.catalog-tools.result == 'success' &&
+      (needs.quality-gate.result == 'success' ||
+      (needs.quality-gate.result == 'skipped' && needs.plan.outputs.core_gate == 'false'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: plugin-catalog
@@ -1530,7 +1638,7 @@ jobs:
       - name: Download catalog tools
         uses: actions/download-artifact@v4
         with:
-          name: catalog-tools
+          name: catalog-tools-amd64
           path: build/artifact-downloads/catalog-tools
       - name: Download target native artifacts
         if: needs.plan.outputs.has_native == 'true'
@@ -1558,7 +1666,7 @@ jobs:
             build/artifact-downloads/catalog-contract/catalog-contract.tar \
             build catalog-contract
           bash contrib/build/smoke/artifact_handoff.sh unpack \
-            build/artifact-downloads/catalog-tools/catalog-tools.tar \
+            build/artifact-downloads/catalog-tools/catalog-tools-amd64.tar \
             build catalog-tools
           test -f build/catalog-contract/plan.json
           test -x build/catalog-tools/cli/amd64/voicego

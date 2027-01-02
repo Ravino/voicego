@@ -636,14 +636,26 @@ version paths, guarded on the canonical repository and default branch. The
 `plan` job verifies the published signed catalog/trio and remote asset metadata
 via `scripts/plugin_catalog_base_release.py`/`plugin_catalog_plan.py`; reusable
 `engine-build.yml` and `data-assets.yml` build only changed targets;
-`assemble-catalog` merges untouched entries verbatim onto the verified base and
-publishes a small `catalog-contract` plus slim `smoke-assets`/`catalog-tools`
-artifacts; `smoke` runs only selected engines/arches (classic piper smoke fetches
-and retains only `ru_RU-irina-medium`, while changed engines keep all published
-data assets in the smoke download set and the negative glibc row selects an
-engine actually present in the staged catalog); `reproduce-native`/
-`reproduce-data`/`verify-reproduce` verify selected targets and the merged
-index byte-for-byte; `sign-publish` re-verifies the base digest barrier,
+`catalog-tools` builds the static `voicego`/`voicegod` CLI and smoke tools per
+arch (`catalog-tools-amd64`/`catalog-tools-arm64`) in parallel with the native
+builds and quality gate; `quality-gate` runs in parallel with build, assemble
+and smoke and is enforced as a required condition on `sign-publish`
+(fail-closed: skipped only when the plan reports `core_gate=false`, otherwise
+the gate must succeed); `assemble-catalog` starts as soon as its build inputs
+are ready, merges untouched entries verbatim onto the verified base and
+publishes a small `catalog-contract`, a positive-row `smoke-assets` artifact
+(data archives and piper models), and per-arch `smoke-catalog-amd64`/
+`smoke-catalog-arm64` artifacts whose engine archives are filtered to that
+architecture; `smoke` runs only selected engines/arches: positive rows
+download `smoke-assets` and mount the piper model directories, while negative
+Debian 10 glibc rows download only their arch smoke catalog and tools (no
+smoke-assets/data/models) and select an engine actually present in the staged
+catalog (classic piper smoke fetches and retains only `ru_RU-irina-medium`,
+while changed engines keep all published data assets in the positive smoke
+download set); `reproduce-native`/`reproduce-data`/`verify-reproduce` verify
+selected targets and the merged index byte-for-byte; `sign-publish` requires a
+successful quality gate, assemble, reproduction and smoke, re-verifies the base
+digest barrier,
 archives the previous mutable trio as `plugin-catalog-previous` (30-day
 rollback artifact; restore by unpacking it and uploading the trio with
 `--clobber`, `SHA256SUMS` last), uploads new versioned assets no-clobber, then

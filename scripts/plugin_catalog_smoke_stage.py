@@ -4,7 +4,10 @@
 The tree contains only the ephemeral signed smoke catalog, the data archives
 referenced by that catalog (and their sidecars), and the one external model per
 selected piper / piper-streaming flow.  CLI binaries and smoke tools are
-shipped in a separate catalog-tools artifact.
+shipped in separate per-arch catalog-tools artifacts.  The ``split-arch``
+subcommand derives per-arch smoke catalogs so a smoke row only downloads the
+engine archives for its own architecture (negative rows need no data or model
+assets).
 """
 from __future__ import annotations
 
@@ -56,6 +59,12 @@ def _link_or_copy(src: Path, dest: Path) -> None:
 
 
 EXTERNAL_MODEL_ENGINES = ("piper", "piper-streaming")
+SUPPORTED_ARCHES = ("amd64", "arm64")
+REQUIRED_CATALOG_FILES = (
+    "plugin-index-v2.json",
+    "plugin-index-v2.json.sig",
+    "trust-key.json",
+)
 
 
 def _external_model_names(index: dict) -> dict[str, str]:
@@ -202,6 +211,39 @@ def prepare_stage(*, smoke_catalog: Path, stage: Path, out: Path) -> dict[str, i
     }
 
 
+def split_arch_catalog(*, smoke_catalog: Path, out: Path, arch: str) -> dict[str, int]:
+    """Copy a smoke catalog keeping only engine archives for ``arch``.
+
+    The signed index, signature and trust key are preserved verbatim.  Engine
+    bundles and sidecars for the other architecture are dropped; every other
+    entry is hardlinked or copied.  Data archives and piper models are not part
+    of the smoke catalog and stay in the separate smoke-assets artifact.
+    """
+    if arch not in SUPPORTED_ARCHES:
+        raise StageError(f"unsupported smoke catalog arch: {arch}")
+    if not smoke_catalog.is_dir() or smoke_catalog.is_symlink():
+        raise StageError(f"missing smoke catalog directory: {smoke_catalog}")
+    if out.exists() or out.is_symlink():
+        if out.is_symlink() or not out.is_dir():
+            raise StageError(f"stale non-directory split output: {out}")
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+    other = "arm64" if arch == "amd64" else "amd64"
+    kept = 0
+    pruned = 0
+    for child in sorted(smoke_catalog.iterdir()):
+        _check_regular(child, "smoke catalog entry")
+        match = ENGINE_ASSET_RE.fullmatch(child.name)
+        if match and match.group(2) == other:
+            pruned += 1
+            continue
+        _link_or_copy(child, out / child.name)
+        kept += 1
+    for name in REQUIRED_CATALOG_FILES:
+        _check_regular(out / name, f"split smoke catalog {name}")
+    return {"arch": arch, "kept": kept, "pruned": pruned}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -209,6 +251,12 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument("--smoke-catalog", type=Path, required=True)
     prep.add_argument("--stage", type=Path, required=True)
     prep.add_argument("--out", type=Path, required=True)
+    split = sub.add_parser(
+        "split-arch", help="copy a smoke catalog filtered to one architecture"
+    )
+    split.add_argument("--smoke-catalog", type=Path, required=True)
+    split.add_argument("--out", type=Path, required=True)
+    split.add_argument("--arch", choices=SUPPORTED_ARCHES, required=True)
     return parser
 
 
@@ -220,6 +268,14 @@ def main() -> int:
                 smoke_catalog=args.smoke_catalog,
                 stage=args.stage,
                 out=args.out,
+            )
+            print(json.dumps(info, sort_keys=True))
+            return 0
+        if args.command == "split-arch":
+            info = split_arch_catalog(
+                smoke_catalog=args.smoke_catalog,
+                out=args.out,
+                arch=args.arch,
             )
             print(json.dumps(info, sort_keys=True))
             return 0
