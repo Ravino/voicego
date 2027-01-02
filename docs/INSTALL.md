@@ -637,14 +637,14 @@ voicego plugin install espeak \
   --trust-key /path/to/voicego-plugin-public-key.json
 ```
 
-The schema-2 catalog is published on the `plugin-catalog` release (2027-01-01,
-publish run 53135328684; `plugin-index-v2.json` SHA-256
-`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`) with Linux
+The schema-2 catalog is published on the `plugin-catalog` release (2027-01-02,
+publish run 53270147969; `plugin-index-v2.json` SHA-256
+`522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`) with Linux
 `amd64`/`arm64` artifacts; the frozen schema-1 catalog on the same release
 serves shipped 2.7.x clients and is not read by this CLI. The published
 catalog includes external `newfon` 0.6.0, external `kadet` 1.0.0 with
-`kadet-voice-egor` 1.0.0, external `tremola` 1.0.1 with `tremola-voice-full`
-1.0.1, external `piper` 1.2.0 and external `piper-streaming` 1.1.0 with five
+`kadet-voice-egor` 1.0.0, external `tremola` 1.0.2 with `tremola-voice-full`
+1.0.2, external `piper` 1.2.0 and external `piper-streaming` 1.1.0 with five
 streaming voice-pack assets hosted on the engine `voicepacks-v1` release, and
 `min_voicego: 2.8.1` gating on `newfon`, `kadet`, `tremola`, `espeak-ng` 1.0.2
 and `lumen` 1.0.1 (upgrade core to 2.8.1 before installing or updating them). A

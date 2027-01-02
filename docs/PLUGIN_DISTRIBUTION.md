@@ -30,9 +30,9 @@ with key id `voicego-catalog-2026` over the catalog signature domain
 `voicego-plugin-index-v2\n`. Release builds of the `voicego` CLI embed the
 project public key, so no trust flag is needed. Schema-2 catalog metadata
 requires voicego 2.8.0 or newer. The signed schema-2 catalog on the fixed
-`plugin-catalog` release (published 2027-01-01, publish run 53135328684,
+`plugin-catalog` release (published 2027-01-02, publish run 53270147969,
 `plugin-index-v2.json` SHA-256
-`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`)
+`522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`)
 includes Linux `amd64` and `arm64` catalog artifacts, classic `espeak` 1.1.0
 with `espeak-data` 1.0.1 (Debian eSpeak 1.48.15+dfsg-4), `espeak-ng` 1.0.2,
 `rhvoice` 1.1.0, `piper` 1.2.0, `piper-streaming` 1.1.0 with five split
@@ -40,9 +40,9 @@ streaming model assets hosted on the engine repository `voicepacks-v1`
 release, external `newfon` 0.6.0 with the optional `newfon-rulex-data` 0.5.0
 data asset, `granit` 1.0.1, `lumen` 1.0.1, `vesper` 1.0.1, `zarya` 1.0.0,
 external `kadet` 1.0.0 with `kadet-voice-egor` 1.0.0, `largo` 1.0.0, external
-`tremola` 1.0.1 with `tremola-voice-full` 1.0.1 (the `tremola` 1.0.0 and
-`tremola-voice-full` 1.0.0 archives remain published); it gates `newfon` 0.6.0,
-`kadet` 1.0.0, `tremola` 1.0.1, `espeak-ng` 1.0.2 and `lumen` 1.0.1 on
+`tremola` 1.0.2 with `tremola-voice-full` 1.0.2 (the `tremola` 1.0.0/1.0.1 and
+`tremola-voice-full` 1.0.0/1.0.1 archives remain published); it gates `newfon` 0.6.0,
+`kadet` 1.0.0, `tremola` 1.0.2, `espeak-ng` 1.0.2 and `lumen` 1.0.1 on
 `min_voicego: 2.8.1` — upgrade the core to 2.8.1 before installing or updating
 them. The
 schema-2 catalog is produced by the pipeline in §8, alongside the frozen
@@ -2088,7 +2088,13 @@ the unchanged external `piper` 1.2.0 catalog entry. For
 `piper-streaming`, the amd64 bundle is built in catalog CI (double build
 deterministic); the canonical arm64 pin is archive-verified, and the native
 arm64 container build is built in CI on `ubuntu-24.04-arm` (unverified
-locally; see §8.2). The `watch`
+locally; see §8.2). The 2027-01-02 targeted publish (run 53270147969;
+`plugin-index-v2.json` SHA-256
+`522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`) adds external
+`tremola` 1.0.2 (amd64/arm64) with the recommended `tremola-voice-full` 1.0.2
+15-file data asset (including `dicts/en_front.bin`) while retaining the
+unchanged 1.0.1 and 1.0.0 archives, and gates `tremola` 1.0.2 on
+`min_voicego: 2.8.1`. The `watch`
 workflow only reports upstream changes as a review summary.
 
 Validate the generated
@@ -2300,7 +2306,8 @@ transition lets clients verify both catalog generations.
   52931146459 (73.2 min / 197.6 job-min): `espeak` run 53051025754 11.1 min
   wall / 26.2 job-min; `rhvoice` run 53118183137 12.1 min / 27.9 job-min;
   `piper` run 53127173337 14.3 min / 36.7 job-min; `piper-streaming` run
-  53135328684 11.6 min / 35.1 job-min.
+  53135328684 11.6 min / 35.1 job-min; `tremola` run 53270147969 (optimized
+  pipeline) 8.9 min wall / 31.2 job-min.
 - **piper-streaming external migration (ADR-0024 Phase 4, implemented):**
   `piper-streaming` 1.1.0 is the thin plugin linking
   `Ravino/voicego-engine-piper-streaming` v0.1.0 (`libpiper_streaming_tts.a`)

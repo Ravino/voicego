@@ -486,12 +486,12 @@ options:
 GitHub Release with a detached Ed25519 signature and SHA-256; the schema-1
 `plugin-index.json(.sig)` and legacy schema-1 bundle/sidecar assets are frozen
 for 2.7.x clients and are never read or rewritten by the 2.8 CLI. The schema-2 `plugin-index-v2.json(.sig)` is
-published on the `plugin-catalog` release (2027-01-01, publish run 53135328684;
+published on the `plugin-catalog` release (2027-01-02, publish run 53270147969;
 `plugin-index-v2.json` SHA-256
-`bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`)
+`522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`)
 alongside the frozen schema-1 assets; it includes `arm64` artifacts, external
 Newfon 0.6.0, external Kadet 1.0.0 with `kadet-voice-egor` 1.0.0, external
-Tremola 1.0.1 with `tremola-voice-full` 1.0.1, the
+Tremola 1.0.2 with `tremola-voice-full` 1.0.2, the
 `espeak` 1.1.0 / `espeak-ng` 1.0.2 / `rhvoice` 1.1.0 / `piper` 1.2.0 /
 `piper-streaming` 1.1.0 bundles (the streaming voice packs are hosted on the
 engine `voicepacks-v1` release) and `min_voicego: 2.8.1` gating on Newfon,

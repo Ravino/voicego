@@ -49,6 +49,15 @@ entries, including the in-tree `espeak` 1.0.4, `espeak-ng` 1.0.2, `rhvoice`
 the earlier `tremola` 1.0.0 and `tremola-voice-full` 1.0.0 archives remain
 published unchanged, and `tremola` 1.0.1 is gated on `min_voicego: 2.8.1`.
 
+**Published Tremola 1.0.2 and voice pack 1.0.2 (2027-01-02, publish run
+53270147969):** the signed `plugin-index-v2.json` (SHA-256
+`522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`) adds external
+`tremola` 1.0.2 (amd64/arm64, pinned to `Ravino/voicego-engine-tremola` v0.1.2
+commit `51978826`) with the recommended 15-file `tremola-voice-full` 1.0.2
+data asset (adding `dicts/en_front.bin`); the earlier `tremola` 1.0.0/1.0.1 and
+`tremola-voice-full` 1.0.0/1.0.1 archives remain published unchanged, and
+`tremola` 1.0.2 is gated on `min_voicego: 2.8.1`.
+
 **Published external Piper and Piper Streaming (2027-01-01, publish run
 53135328684):** the signed `plugin-index-v2.json` (SHA-256
 `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`) carries external `piper-streaming` 1.1.0 (amd64/arm64, thin plugin
@@ -1074,6 +1083,21 @@ Verified on GitHub-hosted runners (2026-12-24):
   unrelated engine entries and frozen legacy assets, new `piper-streaming`
   1.1.0 amd64/arm64 bundles, external `voicepacks-v1` data provenance/URLs,
   and a clean post-publish plan.
+- `plugin-catalog-publish.yml` run 53270147969 (2027-01-02,
+  `workflow_dispatch` `engine:tremola,data:tremola`) passed the optimized
+  parallel pipeline: lock pins, targeted plan, quality gate, native double
+  build, external voice-pack data verification, assembled-catalog
+  reproduction, smoke matrix and protected `sign/publish`. It published 6 new
+  immutable assets and 3 verified mutable metadata replacements
+  (`plugin-index-v2.json` SHA-256
+  `522cf35b99461499d0c569ae7300406d8674655fec491737137e031d54cf37f7`,
+  247 release assets, 160 SHA256SUMS lines). Independent verification confirmed
+  the Ed25519 signature, unchanged unrelated engine entries and frozen legacy
+  assets, unchanged 1.0.1/1.0.0 archives, `tremola` 1.0.2 amd64/arm64 and
+  15-file `tremola-voice-full` 1.0.2 (`dicts/en_front.bin`), and a clean
+  post-publish plan. Wall time 535 s (8.9 min) / 31.2 job-min, including a
+  41 s runner queue; the critical path was quality gate (400 s) + sign/publish
+  (51 s), versus the 14.3 min / 36.7 job-min piper baseline.
 
 - **ADR-0024 Phase 5 cleanup (2027-01-01):** the frozen legacy lock
   entries (`rhvoice-source`, `rhvoice-data`, `espeak-native-source`,
@@ -1089,7 +1113,10 @@ Verified on GitHub-hosted runners (2026-12-24):
   on GitHub-hosted runners (GitHub Actions run API timestamps): `espeak` run
   53051025754 11.1 min wall / 26.2 job-min; `rhvoice` run 53118183137
   12.1 min / 27.9 job-min; `piper` run 53127173337 14.3 min / 36.7 job-min;
-  `piper-streaming` run 53135328684 11.6 min / 35.1 job-min.
+  `piper-streaming` run 53135328684 11.6 min / 35.1 job-min; `tremola` run
+  53270147969 (optimized pipeline, 2027-01-02) 8.9 min / 31.2 job-min (535 s
+  including 41 s runner queue; critical path quality gate 400 s + sign/publish
+  51 s).
 
 Operational notes for future publishes:
 
