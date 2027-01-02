@@ -203,8 +203,9 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
         raise PinError(f"{chosen}: engines must be a non-empty object")
     known_keys = {
         "entry_id", "engine_lock_entry", "repo", "recipe", "asset_ids",
-        "archive_patterns", "metadata_constants", "allow_release_change",
-        "license", "notes", "tag", "version",
+        "asset_version_map_constant", "asset_versions", "archive_patterns",
+        "metadata_constants", "allow_release_change", "license", "notes",
+        "tag", "version",
     }
     result: dict[str, dict[str, Any]] = {}
     for engine, raw in sorted(engines.items()):
@@ -244,6 +245,26 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
                 raise PinError(f"{where}.archive_patterns: invalid regex: {exc}") from exc
             if compiled.fullmatch("") or compiled.match("") is not None:
                 raise PinError(f"{where}.archive_patterns: pattern must not match empty")
+        asset_versions = raw.get("asset_versions")
+        if asset_versions is not None:
+            if not isinstance(asset_versions, dict) or set(asset_versions) != set(asset_ids):
+                raise PinError(
+                    f"{where}.asset_versions: must map exactly the allowlisted asset_ids"
+                )
+            for asset_id, version in asset_versions.items():
+                if not isinstance(version, str) or not re.fullmatch(
+                    r"[0-9]+\.[0-9]+\.[0-9]+", version
+                ):
+                    raise PinError(
+                        f"{where}.asset_versions.{asset_id}: invalid semantic version"
+                    )
+            if "version" in raw and raw["version"] != max(
+                asset_versions.values(),
+                key=lambda value: tuple(int(part) for part in value.split(".")),
+            ):
+                raise PinError(
+                    f"{where}.version: must match the maximum asset_versions value"
+                )
         if not isinstance(raw.get("allow_release_change", False), bool):
             raise PinError(f"{where}.allow_release_change: must be a boolean")
         constants = raw.get("metadata_constants")
@@ -257,13 +278,26 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
         for key, value in constants.items():
             if not isinstance(value, str) or not ALLOWLIST_IDENT_RE.match(value):
                 raise PinError(f"{where}.metadata_constants.{key}: invalid identifier")
-        for optional in ("engine_lock_entry", "license", "notes", "tag", "version"):
+        for optional in (
+            "engine_lock_entry",
+            "asset_version_map_constant",
+            "license",
+            "notes",
+            "tag",
+            "version",
+        ):
             if optional in raw and (not isinstance(raw[optional], str) or not raw[optional]):
                 raise PinError(f"{where}.{optional}: must be a non-empty string")
+        if "asset_version_map_constant" in raw and not ALLOWLIST_IDENT_RE.match(
+            raw["asset_version_map_constant"]
+        ):
+            raise PinError(f"{where}.asset_version_map_constant: invalid identifier")
         entry = dict(raw)
         entry["archive_patterns"] = list(patterns)
         entry["asset_ids"] = list(asset_ids)
         entry["metadata_constants"] = dict(constants)
+        if asset_versions is not None:
+            entry["asset_versions"] = dict(asset_versions)
         result[engine] = entry
     return result
 
@@ -317,6 +351,8 @@ def _engine_config(engine: str, allowlist_path: Optional[Path] = None) -> dict[s
         cfg["allow_release_change"] = bool(allow.get("allow_release_change", False))
         if "engine_lock_entry" in allow:
             cfg["engine_lock_entry"] = allow["engine_lock_entry"]
+        if "asset_version_map_constant" in allow:
+            cfg["asset_version_map_constant"] = allow["asset_version_map_constant"]
     else:
         derived = [f"{engine}-voice-{pack}" for pack, _display in cfg["packs"]]
         cfg["asset_ids"] = sorted(derived)
@@ -655,6 +691,94 @@ def download_release_assets(
     return out_dir
 
 
+def _archive_version(asset_id: str, archive: Any) -> Optional[str]:
+    if not isinstance(archive, str) or not archive.startswith(asset_id + "-"):
+        return None
+    match = re.fullmatch(
+        r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", archive[len(asset_id) + 1 :]
+    )
+    return match.group(1) if match else None
+
+
+def _version_key(version: str) -> tuple[int, int, int]:
+    parts = version.split(".")
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def _validate_existing_transition(
+    existing: dict[str, Any], entry: dict[str, Any]
+) -> None:
+    """Fail closed on non-monotonic or mutated same-name data archives."""
+    old_artifacts = {
+        str(art["id"]): art
+        for art in existing.get("expected_artifacts", [])
+        if isinstance(art, dict) and isinstance(art.get("id"), str)
+    }
+    new_artifacts = {
+        str(art["id"]): art
+        for art in entry.get("expected_artifacts", [])
+        if isinstance(art, dict) and isinstance(art.get("id"), str)
+    }
+    if sorted(old_artifacts) != sorted(new_artifacts):
+        raise PinError(
+            f"{entry['id']}: asset IDs changed; new or removed assets require manual review"
+        )
+    for asset_id in sorted(new_artifacts):
+        old = old_artifacts[asset_id]
+        new = new_artifacts[asset_id]
+        old_archive = old.get("archive")
+        new_archive = new.get("archive")
+        if new_archive == old_archive:
+            if (
+                new.get("sha256") != old.get("sha256")
+                or new.get("size") != old.get("size")
+            ):
+                raise PinError(
+                    f"{entry['id']}: immutable archive {new_archive} changed "
+                    "digest/size; bump its asset version instead"
+                )
+            continue
+        old_version = _archive_version(asset_id, old_archive)
+        new_version = _archive_version(asset_id, new_archive)
+        if old_version is None or new_version is None:
+            raise PinError(
+                f"{entry['id']}: cannot determine archive versions for {asset_id}: "
+                f"{old_archive!r} -> {new_archive!r}"
+            )
+        if _version_key(new_version) <= _version_key(old_version):
+            raise PinError(
+                f"{entry['id']}: superseded archive {old_archive!r} must be "
+                f"replaced by a newer asset version than {old_version} (got {new_version})"
+            )
+
+
+def _detect_release_version(
+    release_dir: Path, engine: str, tag: str
+) -> Optional[str]:
+    """Read the snapshot active asset version from a combined release manifest."""
+    candidates: list[Path] = []
+    combined = release_dir / "voicepacks-manifest.json"
+    if combined.exists() or combined.is_symlink():
+        candidates.append(combined)
+    for path in sorted(release_dir.glob("voicepacks-manifest-*.json")):
+        candidates.append(path)
+    matches: list[str] = []
+    for path in candidates:
+        doc = _read_release_manifest(path)
+        if doc.get("engine") != engine or doc.get("tag") != tag:
+            continue
+        version = doc.get("asset_version")
+        if not isinstance(version, str) or not re.fullmatch(
+            r"[0-9]+\.[0-9]+\.[0-9]+", version
+        ):
+            continue
+        if version not in matches:
+            matches.append(version)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def _protected_entry_fields(entry: dict[str, Any]) -> dict[str, Any]:
     artifacts = entry.get("expected_artifacts")
     artifact_ids = sorted(
@@ -713,15 +837,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 out_dir=release_dir,
                 token=os.environ.get(pu.DEFAULT_TOKEN_ENV, ""),
             )
+        version = args.version
+        if version is None:
+            version = _detect_release_version(release_dir, args.engine, tag)
         entry = build_entry(
             args.engine,
             release_dir,
             args.tag,
-            args.version,
+            version,
             allowlist_path=args.allowlist,
             expected_asset_ids=expected_asset_ids,
             allow_release_change=args.allow_release_change,
         )
+        if existing is not None:
+            _validate_existing_transition(existing, entry)
         if existing is not None and _protected_entry_fields(existing) != _protected_entry_fields(entry):
             raise PinError(
                 f"{entry['id']}: data update would change protected lock metadata "

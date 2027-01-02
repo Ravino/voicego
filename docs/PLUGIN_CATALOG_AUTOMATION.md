@@ -415,15 +415,47 @@ changed bytes and no contract flags) are planned by
 engine is listed in `configs/data-auto-bump-allowlist.json`: eligibility
 requires `track_latest: true`, `asset_watch: "pinned-only"`, a
 `release_tag_pattern` matching both refs, a numerically newer `voicepacks-vN`,
-an unchanged engine lock entry, removed archives limited to pinned superseded
-versions, added archive names matching the allowlist patterns and mapping to
-existing asset IDs with one bumped semver `asset_version`, and unchanged
-asset IDs/license/repo/recipe. `apply` runs
-`pin_voicepack_release.py --allow-release-change --write-lock`, verifies
-protected lock fields, updates the allowlisted
+an unchanged engine lock entry, unchanged asset IDs/license/repo/recipe, and
+removed archives limited to pinned superseded versions. Two report shapes are
+accepted:
+
+- **Explicit added/replaced archives** (`assets_added` non-empty, as produced
+  by non-pinned watchers or synthetic reports): added archive names match the
+  allowlist patterns and map to existing asset IDs with one bumped semver
+  `asset_version`, `assets_removed` lists exactly the superseded archives of
+  those same asset IDs, and `assets_changed` is empty.
+- **Pinned-only snapshot rollover** (`assets_added` empty, as produced by a
+  normal `asset_watch: "pinned-only"` watch on a new `voicepacks-vN` tag):
+  the watcher hides new archive names but reports `assets_removed` (superseded
+  pinned archives) and `assets_changed` (the remaining pinned archives whose
+  per-tag release URLs mutate). Eligibility requires removed + changed to cover
+  exactly all pinned archives, every changed archive's locked URL to be the
+  old-tag release URL for the allowlisted repo, and at least one removed
+  archive. No new voice/model asset ID is allowed.
+
+For both shapes `apply` runs
+`pin_voicepack_release.py --allow-release-change --write-lock` (the rollover
+path omits `--version`, so the pinner reads the active snapshot version from
+the verified combined release manifest) and the pinner fails closed unless the
+release contains exactly the allowlisted asset IDs, unchanged archives stay
+byte-identical with the same archive name/sha256/size (only their release URL
+may change), and every replaced archive gets a strictly newer semver version
+(mixed per-asset versions are preserved). `apply` verifies protected lock
+fields, updates the allowlisted
 `*_VOICE_SOURCE_URL`/`*_VOICE_SOURCE_REVISION`/`*_VOICE_DATA_BUILD_RECIPE`/
-`*_VOICE_ASSET_VERSION` metadata constants, and leaves plugin binary versions
-and `plugins/build-revisions.json` untouched. The separate `auto-bump` job runs
+`*_VOICE_ASSET_VERSION` metadata constants (the active/maximum snapshot
+version), rewrites the optional `*_VOICE_ASSET_VERSIONS` per-asset version map
+from the pinned lock artifacts, updates the allowlist entry's `tag`/`version`,
+and leaves plugin binary versions and `plugins/build-revisions.json`
+untouched. A same-name archive whose digest/size changed, a non-monotonic
+version replacement, an incomplete URL mutation diff, a new asset ID, or a
+license change fails closed and falls back to the manual watch issue. The
+expected RHVoice rollout is therefore automatic: the engine repository
+autoscan publishes `voicepacks-vN` and commits its state, watch reports the
+removed superseded archive plus URL mutations on the unchanged pinned
+archives, the auto-bump PR updates lock/metadata/allowlist, and merging it
+triggers the targeted `plugin-catalog-publish` data run for approval. The
+separate `auto-bump` job runs
 in the `catalog-automation` environment, requires the GitHub App secrets
 `CATALOG_AUTOMATION_APP_ID` / `CATALOG_AUTOMATION_PRIVATE_KEY` (App permissions:
 contents write, pull-requests write, metadata read; no signing capability),
@@ -543,13 +575,22 @@ non-empty `archive_patterns` regexes, `metadata_constants` (all four of
 `source_url`, `source_revision`, `build_recipe`, `asset_version`) and
 `allow_release_change`; engines without built-in pinner metadata
 (`rhvoice`, `espeak`, `piper`, `piper-streaming`) also declare `license`,
-`notes`, `tag` and `version`. A missing or malformed config, an unlisted data
-entry, or an added/removed asset outside the allowlist fails closed
-(`allowlist-error`, `data-entry-not-allowlisted`, `archive-not-allowlisted`,
-`new-or-ambiguous-asset-id`, `non-bump-asset-version`, etc.) and falls back to
-the manual watch issue. In `asset_id` mode the pinner accepts per-asset
-`asset_version` values for mixed immutable snapshots (for example a single
-updated model alongside unchanged archives).
+`notes`, `tag` and `version`. An optional `asset_versions` map records each
+pinned asset's current version (the maximum must equal `version`), and an
+optional `asset_version_map_constant` (for example RHVoice's
+`RHVOICE_VOICE_ASSET_VERSIONS`) names the metadata dict mapping each asset ID
+to its pinned per-asset version; auto-bump rewrites that map, the allowlist
+`asset_versions`, and `RHVOICE_VOICE_ASSET_VERSION` (maximum active snapshot
+version) from the verified lock after pinning. A missing or malformed config, an
+unlisted data entry, or an added/removed asset outside the allowlist fails
+closed (`allowlist-error`, `data-entry-not-allowlisted`,
+`archive-not-allowlisted`, `new-or-ambiguous-asset-id`,
+`non-bump-asset-version`, `incomplete-asset-diff`,
+`unexpected-asset-url`, etc.) and falls back to the manual watch issue. In
+`asset_id` mode the pinner accepts per-asset `asset_version` values for mixed
+immutable snapshots (for example a single updated model alongside unchanged
+archives, or RHVoice `voicepacks-v2`: `rhvoice-voice-aleksandr-hq` `1.1.0`
+while the language pack and other 17 voices stay `1.0.0`).
 
 ### Triage procedure
 
@@ -653,8 +694,9 @@ The legacy full-run description below remains the reference checklist for
    bundles, sidecars and audit reports are uploaded as artifacts; no signing
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
-   (RHVoice `voicepacks-v1` language + 18 voice assets verified and
-   deterministically repacked by `build_rhvoice_voice_assets.py`, classic
+   (RHVoice `voicepacks-v2` language + 18 voice assets with per-asset versions
+   verified and deterministically repacked by `build_rhvoice_voice_assets.py`,
+   classic
    eSpeak `voicepacks-v1` data verified and deterministically repacked by
    `build_espeak_voice_assets.py`, Piper `voicepacks-v1` model archives
    verified and deterministically repacked by `build_piper_voice_assets.py`

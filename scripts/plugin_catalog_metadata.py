@@ -909,11 +909,34 @@ TREMOLA_VOICE_REQUIREMENT_ID = "tremola_voices"
 # catalog asset templates for these engines move to these constants in the
 # migration phases; the watch auto-bump updates the source/version values.
 RHVOICE_VOICE_SOURCE_URL = (
-    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1"
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2"
 )
-RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v1"
+RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v2"
 RHVOICE_VOICE_DATA_BUILD_RECIPE = "rhvoice-voice-pack-release-v1"
-RHVOICE_VOICE_ASSET_VERSION = "1.0.0"
+# Snapshot active (maximum) asset version from the immutable voicepacks-vN
+# release; individual assets keep their own versions across snapshots.
+RHVOICE_VOICE_ASSET_VERSION = "1.1.0"
+RHVOICE_VOICE_ASSET_VERSIONS: dict[str, str] = {
+    "rhvoice-lang-ru": "1.0.0",
+    "rhvoice-voice-aleksandr": "1.0.0",
+    "rhvoice-voice-aleksandr-hq": "1.1.0",
+    "rhvoice-voice-anna": "1.0.0",
+    "rhvoice-voice-arina": "1.0.0",
+    "rhvoice-voice-artemiy": "1.0.0",
+    "rhvoice-voice-elena": "1.0.0",
+    "rhvoice-voice-evgeniy-rus": "1.0.0",
+    "rhvoice-voice-irina": "1.0.0",
+    "rhvoice-voice-mikhail": "1.0.0",
+    "rhvoice-voice-pavel": "1.0.0",
+    "rhvoice-voice-tatiana": "1.0.0",
+    "rhvoice-voice-timofey": "1.0.0",
+    "rhvoice-voice-umka": "1.0.0",
+    "rhvoice-voice-victoria": "1.0.0",
+    "rhvoice-voice-vitaliy": "1.0.0",
+    "rhvoice-voice-vitaliy-ng": "1.0.0",
+    "rhvoice-voice-vsevolod": "1.0.0",
+    "rhvoice-voice-yuriy": "1.0.0",
+}
 RHVOICE_VOICE_LOCK_ENTRY = "rhvoice-voice-packs"
 ESPEAK_VOICE_SOURCE_URL = (
     "https://github.com/Ravino/voicego-engine-espeak/releases/tag/voicepacks-v1"
@@ -2683,7 +2706,7 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
         _data_asset_common(
             asset_id=RHVOICE_LANGUAGE_ID,
             kind="language",
-            asset_version=RHVOICE_VOICE_ASSET_VERSION,
+            asset_version=RHVOICE_VOICE_ASSET_VERSIONS[RHVOICE_LANGUAGE_ID],
             requires_plugin=RHVOICE_REQUIRES_PLUGIN,
             display_name="RHVoice Russian language data",
             description=(
@@ -2714,7 +2737,7 @@ def _rhvoice_asset_templates() -> list[dict[str, Any]]:
             _data_asset_common(
                 asset_id=f"rhvoice-voice-{slug}",
                 kind="voice",
-                asset_version=RHVOICE_VOICE_ASSET_VERSION,
+                asset_version=RHVOICE_VOICE_ASSET_VERSIONS[f"rhvoice-voice-{slug}"],
                 requires_plugin=RHVOICE_REQUIRES_PLUGIN,
                 display_name=f"RHVoice Russian voice: {profile_name}",
                 description=(

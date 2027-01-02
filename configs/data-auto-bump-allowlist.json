@@ -188,6 +188,28 @@
         "rhvoice-voice-vsevolod",
         "rhvoice-voice-yuriy"
       ],
+      "asset_version_map_constant": "RHVOICE_VOICE_ASSET_VERSIONS",
+      "asset_versions": {
+        "rhvoice-lang-ru": "1.0.0",
+        "rhvoice-voice-aleksandr": "1.0.0",
+        "rhvoice-voice-aleksandr-hq": "1.1.0",
+        "rhvoice-voice-anna": "1.0.0",
+        "rhvoice-voice-arina": "1.0.0",
+        "rhvoice-voice-artemiy": "1.0.0",
+        "rhvoice-voice-elena": "1.0.0",
+        "rhvoice-voice-evgeniy-rus": "1.0.0",
+        "rhvoice-voice-irina": "1.0.0",
+        "rhvoice-voice-mikhail": "1.0.0",
+        "rhvoice-voice-pavel": "1.0.0",
+        "rhvoice-voice-tatiana": "1.0.0",
+        "rhvoice-voice-timofey": "1.0.0",
+        "rhvoice-voice-umka": "1.0.0",
+        "rhvoice-voice-victoria": "1.0.0",
+        "rhvoice-voice-vitaliy": "1.0.0",
+        "rhvoice-voice-vitaliy-ng": "1.0.0",
+        "rhvoice-voice-vsevolod": "1.0.0",
+        "rhvoice-voice-yuriy": "1.0.0"
+      },
       "engine_lock_entry": "rhvoice-engine",
       "entry_id": "rhvoice-voice-packs",
       "license": "Heterogeneous per-voice directions from pinned RHVoice 1.18.5 data (Irina CC-BY-NC-ND-4.0 nonfree, others unknown; metadata only, no gate)",
@@ -200,8 +222,8 @@
       "notes": "Pinned RHVoice language and voice data archived by Ravino/voicego-engine-rhvoice as immutable voicepacks-vN snapshot releases; consumed as schema-2 catalog data assets installed under the rhvoice engine data_path.",
       "recipe": "rhvoice-voice-pack-release-v1",
       "repo": "Ravino/voicego-engine-rhvoice",
-      "tag": "voicepacks-v1",
-      "version": "1.0.0"
+      "tag": "voicepacks-v2",
+      "version": "1.1.0"
     },
     "tremola": {
       "allow_release_change": true,

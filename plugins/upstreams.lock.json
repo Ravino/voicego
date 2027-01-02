@@ -814,143 +814,143 @@
           "id": "rhvoice-lang-ru",
           "sha256": "87a23f189c211676ed5fd1511cec9642ad3710ce860e215c8beb04ce6ac1d890",
           "size": 1541774,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-lang-ru-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-lang-ru-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-aleksandr-1.0.0.tar.gz",
           "id": "rhvoice-voice-aleksandr",
           "sha256": "ab57385c68e9697607cbe73c264b237c5f8e65461160e052be6d237b877934a8",
           "size": 7062599,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-aleksandr-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-aleksandr-1.0.0.tar.gz"
         },
         {
-          "archive": "rhvoice-voice-aleksandr-hq-1.0.0.tar.gz",
+          "archive": "rhvoice-voice-aleksandr-hq-1.1.0.tar.gz",
           "id": "rhvoice-voice-aleksandr-hq",
-          "sha256": "3de33fc23286799e2fc57adab72fbd15a8b481669c3e66d1d7c318d2b0e49496",
-          "size": 7328398,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-aleksandr-hq-1.0.0.tar.gz"
+          "sha256": "dc5df499749d99978a6b53b5ad8b8fbdc401c6899090feb19c00a514b3c1eb83",
+          "size": 7328461,
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-aleksandr-hq-1.1.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-anna-1.0.0.tar.gz",
           "id": "rhvoice-voice-anna",
           "sha256": "036e01c60579d0c7c206bc5001d9015642d7a23e3977fbf3b45b4c6b5c2cbce5",
           "size": 6222625,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-anna-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-anna-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-arina-1.0.0.tar.gz",
           "id": "rhvoice-voice-arina",
           "sha256": "59f84d384cd059798262149e2972edef40a808c015ddc28d74e2e82210f86abe",
           "size": 7557075,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-arina-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-arina-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-artemiy-1.0.0.tar.gz",
           "id": "rhvoice-voice-artemiy",
           "sha256": "8bf7d1c9afb796c910f9667c95638f606fd6088ea55ee069c9751d881b3aa36f",
           "size": 6879993,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-artemiy-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-artemiy-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-elena-1.0.0.tar.gz",
           "id": "rhvoice-voice-elena",
           "sha256": "689c00ec932c4f486649e84e21e6193211c6806d9e6f0a056c06008afc47f4c3",
           "size": 4783334,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-elena-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-elena-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-evgeniy-rus-1.0.0.tar.gz",
           "id": "rhvoice-voice-evgeniy-rus",
           "sha256": "efd1935cd0ec5f0b00146744d1b0827c5f8f3843727e8a7dec66f9e011c12c7c",
           "size": 9908903,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-evgeniy-rus-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-evgeniy-rus-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-irina-1.0.0.tar.gz",
           "id": "rhvoice-voice-irina",
           "sha256": "02389c8136dff396ae25e243d0effbef71a8aaa02e042dcc4baece0577c3be1f",
           "size": 12252547,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-irina-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-irina-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-mikhail-1.0.0.tar.gz",
           "id": "rhvoice-voice-mikhail",
           "sha256": "1ab47232bef8218303586550b5f592a905918f9d91fb14210edf482e85846876",
           "size": 7958793,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-mikhail-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-mikhail-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-pavel-1.0.0.tar.gz",
           "id": "rhvoice-voice-pavel",
           "sha256": "08245ecfa4ce799d6c99e68b1fddefdab6c920ae0ed3fb8b36f76add2de633ef",
           "size": 9178963,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-pavel-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-pavel-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-tatiana-1.0.0.tar.gz",
           "id": "rhvoice-voice-tatiana",
           "sha256": "36d6a57a5b685379a5fab8333de9f81af4ddc98022ed0305b549dc0894830840",
           "size": 11082099,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-tatiana-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-tatiana-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-timofey-1.0.0.tar.gz",
           "id": "rhvoice-voice-timofey",
           "sha256": "954593be74892dcb3f9870b28648167313358b1c1a53ef03f86c99625b5a062e",
           "size": 13764060,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-timofey-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-timofey-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-umka-1.0.0.tar.gz",
           "id": "rhvoice-voice-umka",
           "sha256": "e5d012f9a517643a6599293124b8a14e95f043f830c0500398814d3d4cd5626a",
           "size": 14562624,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-umka-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-umka-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-victoria-1.0.0.tar.gz",
           "id": "rhvoice-voice-victoria",
           "sha256": "7b20b3e3bc245f20f1d8aaff58daf01609ae6ebacc282cd47b53c27b5f941a3a",
           "size": 7381567,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-victoria-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-victoria-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-vitaliy-1.0.0.tar.gz",
           "id": "rhvoice-voice-vitaliy",
           "sha256": "d55a71b535cd04d24a565d17d30770cab20c71b2a18d11a7554e269554b34cc2",
           "size": 5659319,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-vitaliy-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-vitaliy-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-vitaliy-ng-1.0.0.tar.gz",
           "id": "rhvoice-voice-vitaliy-ng",
           "sha256": "1e4640b1912fd411ab2c54909ca4e86f9c5d197ae87e673f300edf52cbd099f4",
           "size": 6133888,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-vitaliy-ng-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-vitaliy-ng-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-vsevolod-1.0.0.tar.gz",
           "id": "rhvoice-voice-vsevolod",
           "sha256": "ea344faa75e4f42125926582b84a1b326e56bc2d9c09b0636bc25e73aa65f4d1",
           "size": 7133757,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-vsevolod-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-vsevolod-1.0.0.tar.gz"
         },
         {
           "archive": "rhvoice-voice-yuriy-1.0.0.tar.gz",
           "id": "rhvoice-voice-yuriy",
           "sha256": "7962b6e7e92adff6e6466feb86ce50f558b7a4f64cc9a452f4a0dfc8f4088396",
           "size": 12666068,
-          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-yuriy-1.0.0.tar.gz"
+          "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-yuriy-1.0.0.tar.gz"
         }
       ],
       "id": "rhvoice-voice-packs",
       "kind": "data",
       "license": "Heterogeneous per-voice directions from pinned RHVoice 1.18.5 data (Irina CC-BY-NC-ND-4.0 nonfree, others unknown; metadata only, no gate)",
       "notes": "Pinned RHVoice language and voice data archived by Ravino/voicego-engine-rhvoice as immutable voicepacks-vN snapshot releases; consumed as schema-2 catalog data assets installed under the rhvoice engine data_path.",
-      "ref": "voicepacks-v1",
+      "ref": "voicepacks-v2",
       "release_tag_pattern": "^voicepacks-v[0-9]+$",
       "repo": "Ravino/voicego-engine-rhvoice",
-      "source_url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+      "source_url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2",
       "track_latest": true,
       "watched": "releases"
     },

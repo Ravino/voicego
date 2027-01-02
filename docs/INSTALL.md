@@ -765,10 +765,12 @@ linking the pinned external RHVoice C ABI static library
 `Ravino/voicego-engine-rhvoice` release `v0.1.0` (commit
 `b216c73628e90ec2245b00ac7f595a9918db9796`); the signed schema-2 catalog
 bundle carries no bundled shared library. The catalog pipeline verifies the
-immutable `voicepacks-v1` release with
+immutable `voicepacks-v2` release with
 `scripts/build_rhvoice_voice_assets.py build-catalog` (recipe
-`rhvoice-voice-pack-release-v1`) and publishes the unchanged 1.0.0 data
-assets: the Russian language pack plus 18 Russian voices. Catalog install
+`rhvoice-voice-pack-release-v1`) and publishes the Russian language pack plus
+18 Russian voices with per-asset versions from the snapshot
+(`rhvoice-voice-aleksandr-hq` 1.1.0; the language pack and other 17 voices
+stay 1.0.0). Catalog install
 installs the recommended language + Irina voice assets by default (TTY
 confirms `[Y/n]`, non-TTY installs automatically; `--no-assets`/`--asset`
 control selection) and seeds `data_path`, `default_voice` and

@@ -26,7 +26,7 @@ import plugin_upstreams as pu  # noqa: E402
 
 REAL_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 BASE_URL = (
-    "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/"
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/"
 )
 
 
@@ -161,10 +161,10 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["engine"], "rhvoice")
         self.assertEqual(manifest["recipe"], "rhvoice-voice-pack-release-v1")
-        self.assertEqual(manifest["source_revision"], "voicepacks-v1")
+        self.assertEqual(manifest["source_revision"], "voicepacks-v2")
         self.assertEqual(
             manifest["source_url"],
-            "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v1",
+            "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2",
         )
         self.assertEqual(manifest["language"], "Russian")
         self.assertEqual(manifest["language_tag"], "ru")
@@ -178,13 +178,19 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(language["asset_version"], "1.0.0")
         self.assertEqual(language["install_path"], "languages/Russian")
         self.assertEqual(language["build_recipe"], "rhvoice-voice-pack-release-v1")
-        self.assertEqual(language["source_revision"], "voicepacks-v1")
+        self.assertEqual(language["source_revision"], "voicepacks-v2")
         self.assertEqual(language["files"], 8)
         self.assertGreater(language["bytes"], 0)
         self.assertTrue(language["recommended"])
         for asset, template in zip(assets[1:], templates[1:]):
             self.assertEqual(asset["kind"], "voice")
-            self.assertEqual(asset["asset_version"], "1.0.0")
+            self.assertEqual(asset["asset_version"], template["asset_version"])
+            expected_version = (
+                "1.1.0"
+                if asset["id"] == "rhvoice-voice-aleksandr-hq"
+                else "1.0.0"
+            )
+            self.assertEqual(asset["asset_version"], expected_version)
             self.assertEqual(asset["install_path"], template["install_path"])
             self.assertEqual(asset["voice"], template["voice"])
             self.assertEqual(asset["language"], "ru")

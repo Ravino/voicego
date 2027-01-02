@@ -789,7 +789,7 @@ class ValidateTests(unittest.TestCase):
         )
         rhvoice = by_id["rhvoice-voice-packs"]
         self.assertEqual(rhvoice["repo"], "Ravino/voicego-engine-rhvoice")
-        self.assertEqual(rhvoice["ref"], "voicepacks-v1")
+        self.assertEqual(rhvoice["ref"], "voicepacks-v2")
         self.assertEqual(rhvoice["build_recipe_id"], "rhvoice-voice-pack-release-v1")
         self.assertEqual(rhvoice["artifact_source"], "upstream")
         self.assertEqual(len(rhvoice["expected_artifacts"]), 19)
@@ -806,13 +806,31 @@ class ValidateTests(unittest.TestCase):
                 "id": "rhvoice-voice-irina",
                 "sha256": "02389c8136dff396ae25e243d0effbef71a8aaa02e042dcc4baece0577c3be1f",
                 "size": 12252547,
-                "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v1/rhvoice-voice-irina-1.0.0.tar.gz",
+                "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-irina-1.0.0.tar.gz",
+            },
+        )
+        self.assertEqual(
+            rhvoice_by_id["rhvoice-voice-aleksandr-hq"],
+            {
+                "archive": "rhvoice-voice-aleksandr-hq-1.1.0.tar.gz",
+                "id": "rhvoice-voice-aleksandr-hq",
+                "sha256": "dc5df499749d99978a6b53b5ad8b8fbdc401c6899090feb19c00a514b3c1eb83",
+                "size": 7328461,
+                "url": "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/rhvoice-voice-aleksandr-hq-1.1.0.tar.gz",
             },
         )
         self.assertIn("rhvoice-lang-ru", rhvoice_by_id)
         for art in rhvoice["expected_artifacts"]:
             self.assertNotIn("needs_pin", art)
-            self.assertTrue(art["archive"].endswith("-1.0.0.tar.gz"))
+            expected_version = (
+                "1.1.0"
+                if art["id"] == "rhvoice-voice-aleksandr-hq"
+                else "1.0.0"
+            )
+            self.assertTrue(art["archive"].endswith(f"-{expected_version}.tar.gz"))
+            self.assertIn(
+                "/download/voicepacks-v2/", art["url"]
+            )
 
 
     def test_built_artifacts_and_debian_watch_validation(self) -> None:

@@ -10,11 +10,11 @@ the rebuilt archive bytes to the pinned digest, then writes the archives,
 ``.sha256`` sidecars and ``rhvoice-data-manifest.json`` consumed by the catalog
 publish workflow.
 
-The catalog asset names, versions (``1.0.0``), install paths, licenses and
-archive digests are unchanged from the pre-1.1.0 catalog; only the build recipe
-(``rhvoice-voice-pack-release-v1``) and source provenance move to the external
-``Ravino/voicego-engine-rhvoice`` ``voicepacks-v1`` release.  Only Python's
-standard library is used.
+Catalog asset names, install paths and licenses stay stable while per-asset
+versions follow the immutable ``Ravino/voicego-engine-rhvoice``
+``voicepacks-vN`` snapshots (currently ``voicepacks-v2``: aleksandr-hq
+``1.1.0``; language pack and the other 17 voices remain ``1.0.0``).  Only
+Python's standard library is used.
 """
 from __future__ import annotations
 

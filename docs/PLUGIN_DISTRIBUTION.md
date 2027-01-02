@@ -304,12 +304,17 @@ static C ABI wrapper (`include/rhvoice_tts.h`, `libRHVoice_tts.a`) through the
 carries `rhvoice-engine` (`kind: "engine"`, `v0.1.0` commit
 `b216c73628e90ec2245b00ac7f595a9918db9796`, recipe
 `rhvoice-engine-release-v1`) and `rhvoice-voice-packs` (`kind: "data"`,
-`voicepacks-v1`, recipe `rhvoice-voice-pack-release-v1`, `asset_watch:
+`voicepacks-v2`, recipe `rhvoice-voice-pack-release-v1`, `asset_watch:
 "pinned-only"`). `scripts/build_rhvoice_voice_assets.py build-catalog`
 verifies the 19 immutable archives (Russian language pack + 18 Russian
-voices; names, versions 1.0.0, install paths and digests unchanged),
-deterministically repacks them byte-for-byte and writes the sidecars and
-`rhvoice-data-manifest.json`. ADR-0024 Phase 5 removed the legacy
+voices; per-asset versions from the snapshot: `rhvoice-voice-aleksandr-hq`
+1.1.0, the language pack and other 17 voices 1.0.0; install paths and digests
+unchanged for the 18 byte-identical archives), deterministically repacks them
+byte-for-byte and writes the sidecars and `rhvoice-data-manifest.json`.
+Watch auto-bump handles future `voicepacks-vN` snapshot rollovers with mixed
+per-asset versions by reading the verified combined release manifest and
+updating `RHVOICE_VOICE_ASSET_VERSIONS`/`RHVOICE_VOICE_ASSET_VERSION` plus the
+allowlist release tag/version. ADR-0024 Phase 5 removed the legacy
 `rhvoice-source`/`rhvoice-data` lock entries, recipes
 (`rhvoice-source-build-v1`, `rhvoice-data-build-v1`) and builder scripts
 (`scripts/build_rhvoice_native.sh`, `scripts/build_rhvoice_data_assets.py`,
@@ -772,8 +777,10 @@ Current catalog assets:
   `rhvoice-lang-ru`). `rhvoice-voice-irina` is `CC-BY-NC-ND-4.0` (`nonfree`);
   other voices and the language data have license class `unknown` (displayed
   only). All come from the immutable
-  `Ravino/voicego-engine-rhvoice` `voicepacks-v1` release and recipe
-  `rhvoice-voice-pack-release-v1`; the pre-1.1.0 recipe
+  `Ravino/voicego-engine-rhvoice` `voicepacks-v2` release and recipe
+  `rhvoice-voice-pack-release-v1` (`rhvoice-voice-aleksandr-hq` is version
+  1.1.0; the language pack and other 17 voices stay 1.0.0); the pre-1.1.0
+  recipe
   `rhvoice-data-build-v1` (RHVoice 1.18.5) was removed in ADR-0024 Phase 5.
   RHVoice
   English voices are not in the catalog (deferred: license uncertainty and
@@ -1843,10 +1850,10 @@ Build the data assets first with the recipe scripts (each requires an explicit
 `--input` and never reads host system data implicitly):
 
 ```sh
-# RHVoice voicepacks-v1 release -> 1 language + 18 voice assets (verifier/repack)
+# RHVoice voicepacks-v2 release -> 1 language + 18 voice assets (verifier/repack)
 python3 scripts/build_rhvoice_voice_assets.py build-catalog \
   --lock plugins/upstreams.lock.json \
-  --release-dir /path/to/rhvoice-voicepacks-v1 \
+  --release-dir /path/to/rhvoice-voicepacks-v2 \
   --out build/data-assets/rhvoice
 # Classic eSpeak voicepacks-v1 release -> espeak-data (verifier/repack)
 python3 scripts/build_espeak_voice_assets.py build-catalog \
@@ -1874,9 +1881,10 @@ removed in ADR-0024 Phase 5. `build_espeak_ng_data_asset.py` and
 `build_newfon_data_asset.py` accept `--out-dir`, `--manifest-out`,
 `--asset-version`, `--source-url`, `--source-revision`, `--license-map` and
 `--dry-run`. Defaults are the pinned upstream revisions (RHVoice
-`voicepacks-v1`, classic eSpeak `voicepacks-v1`, eSpeak NG 1.52.0, Newfon
-`d3e37c28`), per-script asset versions (RHVoice `1.0.0`, classic eSpeak
-`1.0.1`, eSpeak NG `1.0.0`, Newfon `0.5.0`), and output
+`voicepacks-v2`, classic eSpeak `voicepacks-v1`, eSpeak NG 1.52.0, Newfon
+`d3e37c28`), per-script asset versions (RHVoice per-asset from
+`RHVOICE_VOICE_ASSET_VERSIONS`, active `1.1.0`; classic eSpeak `1.0.1`,
+eSpeak NG `1.0.0`, Newfon `0.5.0`), and output
 `<id>-<asset_version>.tar.gz` plus a manifest named
 `<engine>-data-manifest.json` in `--out-dir` (`newfon-rulex-data-manifest.json`
 for Newfon). Data asset scripts reject ELF/native libraries and unexpected

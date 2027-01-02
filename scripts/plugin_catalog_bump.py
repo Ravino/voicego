@@ -116,6 +116,8 @@ def _data_body(
     new_ref: str,
     asset_version: str,
     bump: dict[str, Any],
+    *,
+    infer_asset_version: bool = False,
 ) -> str:
     lines = [
         f"Automated data-only upstream bump for `{engine}` ({entry_id}).",
@@ -125,19 +127,28 @@ def _data_body(
         f"- upstream repo: `{bump.get('repo', '')}`",
         "- plugin binary version unchanged (no engine rebuild; data-only update).",
         "- Metadata updated: source URL/revision, build recipe and asset version constants.",
-        "- Updated by the watch workflow under the data auto-bump allowlist; no signing",
-        "  key or catalog publish was used.",
-        "",
-        "Please review the verified lock/metadata diff and let CI run. Merging to",
-        "`main` triggers the targeted catalog publish workflow, which pauses at",
-        "the protected `plugin-catalog` environment for signing approval.",
-        "",
-        "Checklist:",
-        "- [ ] pin_voicepack_release verification (manifests/digests allowlist/immutable snapshot) passed in this PR's CI",
-        "- [ ] no new asset IDs; removed archives are superseded versions of pinned assets",
-        "- [ ] plugin binary version and build-revisions entries unchanged",
-        "- [ ] publish plan selects only the affected data group",
     ]
+    if infer_asset_version:
+        lines.append(
+            "- Snapshot rollover: per-asset versions are read from the verified release "
+            "manifest (mixed versions preserved); unchanged archives keep their bytes."
+        )
+    lines.extend(
+        [
+            "- Updated by the watch workflow under the data auto-bump allowlist; no signing",
+            "  key or catalog publish was used.",
+            "",
+            "Please review the verified lock/metadata diff and let CI run. Merging to",
+            "`main` triggers the targeted catalog publish workflow, which pauses at",
+            "the protected `plugin-catalog` environment for signing approval.",
+            "",
+            "Checklist:",
+            "- [ ] pin_voicepack_release verification (manifests/digests allowlist/immutable snapshot) passed in this PR's CI",
+            "- [ ] no new asset IDs; removed archives are superseded versions of pinned assets",
+            "- [ ] plugin binary version and build-revisions entries unchanged",
+            "- [ ] publish plan selects only the affected data group",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -204,6 +215,7 @@ def _plan_data_bump(
     if not isinstance(expected_artifacts, list) or not expected_artifacts:
         return None, [f"missing-expected-artifacts:{entry_id}"]
     expected_by_archive: dict[str, str] = {}
+    expected_art_by_archive: dict[str, dict[str, Any]] = {}
     expected_ids: list[str] = []
     expected_versions: dict[str, str] = {}
     for art in expected_artifacts:
@@ -217,6 +229,7 @@ def _plan_data_bump(
         if archive in expected_by_archive:
             return None, [f"duplicate-expected-archive:{entry_id}"]
         expected_by_archive[archive] = art_id
+        expected_art_by_archive[archive] = art
         suffix_prefix = art_id + "-"
         version_part = archive[len(suffix_prefix):] if archive.startswith(suffix_prefix) else ""
         version_match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", version_part)
@@ -224,62 +237,103 @@ def _plan_data_bump(
             expected_versions[art_id] = version_match.group(1)
     if sorted(expected_ids) != sorted(cfg["asset_ids"]):
         return None, [f"asset-allowlist-mismatch:{entry_id}"]
-    if entry.get("assets_changed"):
-        return None, [f"assets-changed:{entry_id}"]
     added = entry.get("assets_added") or []
     removed = entry.get("assets_removed") or []
-    if not isinstance(added, list) or not isinstance(removed, list):
+    mutated = entry.get("assets_changed") or []
+    if not isinstance(added, list) or not isinstance(removed, list) or not isinstance(mutated, list):
         return None, [f"malformed-asset-lists:{entry_id}"]
-    if any(not isinstance(name, str) or not name for name in added + removed):
+    if any(not isinstance(name, str) or not name for name in added + removed + mutated):
         return None, [f"malformed-asset-lists:{entry_id}"]
-    if len(added) != len(set(added)) or len(removed) != len(set(removed)):
+    if (
+        len(added) != len(set(added))
+        or len(removed) != len(set(removed))
+        or len(mutated) != len(set(mutated))
+    ):
         return None, [f"duplicate-asset-lists:{entry_id}"]
+    infer_asset_version = False
     if not added:
-        return None, [f"no-added-assets:{entry_id}"]
-    if not removed:
-        return None, [f"no-removed-assets:{entry_id}"]
-    if any(name not in expected_by_archive for name in removed):
-        return None, [f"unexpected-removed-assets:{entry_id}"]
-    patterns = []
-    for pattern in cfg["archive_patterns"]:
-        try:
-            patterns.append(re.compile(pattern))
-        except re.error as exc:
-            return None, [f"invalid-allowlist-pattern:{entry_id}:{exc}"]
-    added_versions: dict[str, str] = {}
-    for name in added:
-        if name in expected_by_archive:
-            return None, [f"reused-archive-name:{entry_id}"]
-        if not any(pattern.fullmatch(name) for pattern in patterns):
-            return None, [f"archive-not-allowlisted:{entry_id}:{name}"]
-        matched: list[tuple[str, str]] = []
-        for asset_id in cfg["asset_ids"]:
-            prefix = asset_id + "-"
-            if not name.startswith(prefix):
-                continue
-            version_match = re.fullmatch(
-                r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", name[len(prefix):]
+        # Snapshot rollover under pinned-only watch: unchanged archives keep
+        # their names/versions but their per-tag release URLs mutate, replaced
+        # archives are removed (the new archives stay hidden by pinned-only),
+        # and the pinner verifies the immutable release manifest and versions.
+        if not removed and not mutated:
+            return None, [f"no-asset-changes:{entry_id}"]
+        if not removed:
+            return None, [f"no-removed-assets:{entry_id}"]
+        if any(name not in expected_by_archive for name in removed):
+            return None, [f"unexpected-removed-assets:{entry_id}"]
+        if any(name not in expected_by_archive or name in removed for name in mutated):
+            return None, [f"assets-changed:{entry_id}"]
+        if (set(removed) | set(mutated)) != set(expected_by_archive):
+            return None, [f"incomplete-asset-diff:{entry_id}"]
+        for name in mutated:
+            expected_url = (
+                f"https://github.com/{cfg['repo']}/releases/download/{old_ref}/{name}"
             )
-            if version_match:
-                matched.append((asset_id, version_match.group(1)))
-        if len(matched) != 1:
-            return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
-        asset_id, version = matched[0]
-        if asset_id in added_versions:
+            if expected_art_by_archive[name].get("url") != expected_url:
+                return None, [f"unexpected-asset-url:{entry_id}:{name}"]
+        removed_ids = {expected_by_archive[name] for name in removed}
+        for archive in expected_by_archive:
+            asset_id = expected_by_archive[archive]
+            if expected_versions.get(asset_id) is None:
+                return None, [f"unparseable-old-asset-version:{entry_id}"]
+        hint_versions = {
+            asset_id: (
+                _bump_minor_version(expected_versions[asset_id])
+                if asset_id in removed_ids
+                else expected_versions[asset_id]
+            )
+            for asset_id in expected_ids
+        }
+        asset_version = max(hint_versions.values(), key=parse_semver_tuple)
+        infer_asset_version = True
+    else:
+        if mutated:
+            return None, [f"assets-changed:{entry_id}"]
+        if not removed:
+            return None, [f"no-removed-assets:{entry_id}"]
+        if any(name not in expected_by_archive for name in removed):
+            return None, [f"unexpected-removed-assets:{entry_id}"]
+        patterns = []
+        for pattern in cfg["archive_patterns"]:
+            try:
+                patterns.append(re.compile(pattern))
+            except re.error as exc:
+                return None, [f"invalid-allowlist-pattern:{entry_id}:{exc}"]
+        added_versions: dict[str, str] = {}
+        for name in added:
+            if name in expected_by_archive:
+                return None, [f"reused-archive-name:{entry_id}"]
+            if not any(pattern.fullmatch(name) for pattern in patterns):
+                return None, [f"archive-not-allowlisted:{entry_id}:{name}"]
+            matched: list[tuple[str, str]] = []
+            for asset_id in cfg["asset_ids"]:
+                prefix = asset_id + "-"
+                if not name.startswith(prefix):
+                    continue
+                version_match = re.fullmatch(
+                    r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", name[len(prefix):]
+                )
+                if version_match:
+                    matched.append((asset_id, version_match.group(1)))
+            if len(matched) != 1:
+                return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
+            asset_id, version = matched[0]
+            if asset_id in added_versions:
+                return None, [f"ambiguous-asset-version:{entry_id}"]
+            added_versions[asset_id] = version
+        if len(set(added_versions.values())) != 1:
             return None, [f"ambiguous-asset-version:{entry_id}"]
-        added_versions[asset_id] = version
-    if len(set(added_versions.values())) != 1:
-        return None, [f"ambiguous-asset-version:{entry_id}"]
-    asset_version = next(iter(added_versions.values()))
-    removed_ids = {expected_by_archive[name] for name in removed}
-    if removed_ids != set(added_versions):
-        return None, [f"removed-added-asset-mismatch:{entry_id}"]
-    for asset_id in removed_ids:
-        old_version = expected_versions.get(asset_id)
-        if old_version is None:
-            return None, [f"unparseable-old-asset-version:{entry_id}"]
-        if parse_semver_tuple(asset_version) <= parse_semver_tuple(old_version):
-            return None, [f"non-bump-asset-version:{entry_id}"]
+        asset_version = next(iter(added_versions.values()))
+        removed_ids = {expected_by_archive[name] for name in removed}
+        if removed_ids != set(added_versions):
+            return None, [f"removed-added-asset-mismatch:{entry_id}"]
+        for asset_id in removed_ids:
+            old_version = expected_versions.get(asset_id)
+            if old_version is None:
+                return None, [f"unparseable-old-asset-version:{entry_id}"]
+            if parse_semver_tuple(asset_version) <= parse_semver_tuple(old_version):
+                return None, [f"non-bump-asset-version:{entry_id}"]
     bump = {
         "kind": "data",
         "engine": engine,
@@ -291,6 +345,7 @@ def _plan_data_bump(
         "old_plugin_version": None,
         "new_plugin_version": None,
         "asset_version": asset_version,
+        "infer_asset_version": infer_asset_version,
         "version_file": None,
         "branch": f"auto-bump/{engine}-{new_ref}",
         "title": f"Auto-bump {engine} data to {new_ref}",
@@ -298,8 +353,21 @@ def _plan_data_bump(
         "metadata_constants": dict(cfg["metadata_constants"]),
         "body": "",
     }
-    bump["body"] = _data_body(engine, entry_id, old_ref, new_ref, asset_version, bump)
+    bump["body"] = _data_body(
+        engine,
+        entry_id,
+        old_ref,
+        new_ref,
+        asset_version,
+        bump,
+        infer_asset_version=infer_asset_version,
+    )
     return bump, []
+
+
+def _bump_minor_version(version: str) -> str:
+    major, minor, _patch = parse_semver_tuple(version)
+    return f"{major}.{minor + 1}.0"
 
 
 def parse_semver_tuple(version: str) -> tuple[int, int, int]:
@@ -646,6 +714,91 @@ def _update_metadata_constants(
     path.write_text(text, encoding="utf-8")
 
 
+def _update_metadata_version_map(
+    path: Path, const: str, versions: dict[str, str]
+) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise BumpError(f"metadata file is not a regular file: {path}")
+    if not isinstance(const, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", const):
+        raise BumpError(f"invalid metadata version map constant {const!r}")
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"(?ms)^"
+        + re.escape(const)
+        + r"[ \t]*:[ \t]*dict\[str,[ \t]*str\][ \t]*=[ \t]*\{\n.*?^\}[ \t]*\n?"
+    )
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        raise BumpError(
+            f"expected exactly one {const} mapping in {path}, found {len(matches)}"
+        )
+    lines = [f"{const}: dict[str, str] = {{"]
+    for asset_id in sorted(versions):
+        version = versions[asset_id]
+        if not isinstance(version, str) or ASSET_VERSION_RE.fullmatch(version) is None:
+            raise BumpError(f"invalid asset version {version!r} for {asset_id}")
+        lines.append(f"    {json.dumps(asset_id)}: {json.dumps(version)},")
+    lines.append("}")
+    replacement = "\n".join(lines) + "\n"
+    match = matches[0]
+    text = text[: match.start()] + replacement + text[match.end() :]
+    path.write_text(text, encoding="utf-8")
+
+
+def _lock_asset_versions(
+    entry: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, str]:
+    artifacts = entry.get("expected_artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise BumpError(f"{entry.get('id')}: pinned lock has no expected artifacts")
+    versions: dict[str, str] = {}
+    for art in artifacts:
+        if not isinstance(art, dict) or not isinstance(art.get("id"), str):
+            raise BumpError(f"{entry.get('id')}: malformed expected artifact")
+        asset_id = art["id"]
+        archive = art.get("archive")
+        if not isinstance(archive, str) or not archive.startswith(asset_id + "-"):
+            raise BumpError(f"{entry.get('id')}: bad archive name for {asset_id}")
+        match = re.fullmatch(
+            r"([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", archive[len(asset_id) + 1 :]
+        )
+        if match is None:
+            raise BumpError(f"{entry.get('id')}: cannot parse asset version for {asset_id}")
+        versions[asset_id] = match.group(1)
+    expected_ids = sorted(cfg.get("asset_ids") or [])
+    if sorted(versions) != expected_ids:
+        raise BumpError(
+            f"{entry.get('id')}: pinned asset IDs {sorted(versions)} != allowlist {expected_ids}"
+        )
+    return versions
+
+
+def _update_allowlist_release(
+    path: Path,
+    engine: str,
+    new_ref: str,
+    active_version: str,
+    asset_versions: dict[str, str],
+) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise BumpError(f"allowlist config is not a regular file: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BumpError(f"cannot read allowlist config {path}: {exc}") from exc
+    engines = doc.get("engines") if isinstance(doc, dict) else None
+    if not isinstance(engines, dict) or not isinstance(engines.get(engine), dict):
+        raise BumpError(f"allowlist config {path} has no {engine!r} entry")
+    engines[engine]["tag"] = new_ref
+    engines[engine]["version"] = active_version
+    if "asset_versions" in engines[engine]:
+        engines[engine]["asset_versions"] = dict(sorted(asset_versions.items()))
+    path.write_text(
+        json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
 def _apply_data_bump(
     *,
     bump: dict[str, Any],
@@ -662,9 +815,15 @@ def _apply_data_bump(
         raise BumpError("data bump plan has no entry_id")
     new_ref = bump.get("new_ref")
     asset_version = bump.get("asset_version")
+    infer_asset_version = bool(bump.get("infer_asset_version"))
     if not isinstance(new_ref, str) or VOICEPACKS_TAG_RE.fullmatch(new_ref) is None:
         raise BumpError(f"invalid data release ref {new_ref!r}")
-    if not isinstance(asset_version, str) or ASSET_VERSION_RE.fullmatch(asset_version) is None:
+    if asset_version is None and infer_asset_version:
+        asset_version = ""
+    elif (
+        not isinstance(asset_version, str)
+        or ASSET_VERSION_RE.fullmatch(asset_version) is None
+    ):
         raise BumpError(f"invalid asset version {asset_version!r}")
     resolved_allowlist = allowlist_path
     if resolved_allowlist is None:
@@ -715,8 +874,6 @@ def _apply_data_bump(
         engine,
         "--tag",
         new_ref,
-        "--version",
-        asset_version,
         "--lock",
         str(lock_path),
         "--work-dir",
@@ -726,6 +883,8 @@ def _apply_data_bump(
         "--allow-release-change",
         "--write-lock",
     ]
+    if not infer_asset_version:
+        pin_cmd.extend(["--version", asset_version])
     if release_dir is not None:
         pin_cmd.extend(["--release-dir", str(release_dir)])
     summary = {
@@ -750,6 +909,7 @@ def _apply_data_bump(
         return summary
     old_lock_text = lock_path.read_text(encoding="utf-8")
     old_metadata_text = metadata_path.read_text(encoding="utf-8")
+    old_allowlist_text = resolved_allowlist.read_text(encoding="utf-8")
     try:
         proc = subprocess.run(pin_cmd, cwd=repo)
         if proc.returncode != 0:
@@ -771,7 +931,20 @@ def _apply_data_bump(
             )
         if new_entry.get("ref") != new_ref:
             raise BumpError(f"{entry_id}: pinned ref {new_entry.get('ref')!r} != {new_ref!r}")
+        asset_versions = _lock_asset_versions(new_entry, cfg)
+        active_version = max(asset_versions.values(), key=parse_semver_tuple)
+        values["asset_version"] = active_version
         _update_metadata_constants(metadata_path, mapping, values)
+        version_map_constant = cfg.get("asset_version_map_constant")
+        if version_map_constant:
+            _update_metadata_version_map(
+                metadata_path, version_map_constant, asset_versions
+            )
+        _update_allowlist_release(
+            resolved_allowlist, engine, new_ref, active_version, asset_versions
+        )
+        summary["asset_version"] = active_version
+        summary["metadata_updates"] = dict(values)
         # Engine plugin version files must remain untouched by data-only bumps.
         version_dir = repo / "cmd" / f"voicego-engine-{engine}"
         if version_dir.is_dir():
@@ -779,6 +952,7 @@ def _apply_data_bump(
     except Exception:
         lock_path.write_text(old_lock_text, encoding="utf-8")
         metadata_path.write_text(old_metadata_text, encoding="utf-8")
+        resolved_allowlist.write_text(old_allowlist_text, encoding="utf-8")
         raise
     return summary
 
