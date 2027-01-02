@@ -1,186 +1,27 @@
 # voicego — Changelog
 
-## Unreleased
+## v2.8.9 — 2027-01-02
 
-- **ADR-0024 Phase 5: legacy migrated-engine cleanup.** Owner decision:
-  keep `espeak-ng` in the main repo as the default engine, and remove the
-  frozen in-repo legacy entries, recipes, scripts and dual-accept fixtures for
-  the migrated `espeak`, `rhvoice`, `piper` and `piper-streaming` engines now.
-  Removed the seven legacy lock entries (`rhvoice-source`, `rhvoice-data`,
-  `espeak-native-source`, `espeak-data`, `piper-models`,
-  `piper-streaming-source`, `piper-streaming-models`), legacy data/native
-  build scripts (`build_espeak_data_asset.py`, `build_espeak_native.sh`,
-  `build_espeak_plugin_bundle.py`, `build_rhvoice_data_assets.py`,
-  `build_rhvoice_native.sh`, `build_piper_streaming_native.sh`,
-  `piper_streaming_models.py`, the piper-streaming smoke/qualification
-  fixtures), all four `cmd/voicego-engine-*/build_bundle_legacy.py` helpers,
-  the classic espeak/RHVoice/piper `install-linux.sh` and
-  `install_contract_test.sh` scripts, `scripts/plugin_coexistence_test.sh`,
-  legacy builder flags (`build_plugin_catalog.py` `--espeak-bundle`/
-  `--espeak-legacy-dir`/`--espeak-wrapper`, legacy recipes), the
-  `installer-contracts` CI job and legacy Make/install targets, and the
-  corresponding dual-accept tests/fixtures. Kept the external engine entries
-  (`espeak` 1.1.0, `rhvoice` 1.1.0, `piper` 1.2.0, `piper-streaming` 1.1.0),
-  all data asset contracts, the frozen schema-1 catalog inventory and
-  `espeak-ng` unchanged; published older versions remain installable from
-  immutable catalog assets. The lock now has 25 entries, 5 inputs and 72
-  expected outputs, `validate --require-pinned` passes, and the planner
-  reports `has_changes=false` against the current published catalog (no
-  catalog publish). Added Phase 5/absence assertions in the Python suites and
-  recorded targeted publish measurements alongside baseline run 52931146459
-  (73.2 min / 197.6 job-min): `espeak` run 53051025754 11.1 min wall / 26.2
-  job-min, `rhvoice` run 53118183137 12.1 min / 27.9 job-min, `piper` run
-  53127173337 14.3 min / 36.7 job-min, `piper-streaming` run 53135328684
-  11.6 min / 35.1 job-min.
-- **ADR-0024 Phase 4: external Piper Streaming engine 1.1.0.** Replaced the
-  in-tree cgo/ONNX Runtime/eSpeak backend in
-  `cmd/voicego-engine-piper-streaming` (plugin version 1.1.0) with a thin
-  plugin linking the pinned external static C ABI wrapper
-  (`include/piper_streaming_tts.h`, `libpiper_streaming_tts.a`, C ABI 1.0)
-  from `Ravino/voicego-engine-piper-streaming` `v0.1.0` (commit
-  `8adf86c5dd7f75d0a996bac4d2c03aa025953a11`) plus the four declared runtime
-  libraries (`libonnxruntime.so`, `libespeak-ng.so.1`, `libstdc++.so.6`,
-  `libgcc_s.so.1`) under `lib/`; removed `ort.go`, `espeak_real.go`,
-  `phonemizer.go`, `espeak_cache.go`, `scheduler.go`, `sanitize.go`,
-  `rpath_real.go` and `third_party/onnxruntime/`, kept the stub backend,
-  config schema, voice catalogue, params/cancel/backtrace/conformance coverage
-  and native real-tag tests. Added `piper-streaming-engine` and
-  `piper-streaming-voice-packs` lock entries and the 1.1.0 build-revision pin,
-  the `piper-streaming-engine-release-v1` /
-  `piper-streaming-voice-pack-release-v1` recipes, and the stdlib-only
-  `scripts/build_piper_streaming_voice_assets.py` verifier for the immutable
-  five-archive `voicepacks-v1` release (asset version 1.0.0, exact legacy
-  bytes). Split streaming model archives stay hosted on the engine repository
-  release (Option B: catalog data URLs point directly at
-  `Ravino/voicego-engine-piper-streaming` `voicepacks-v1`; only
-  `piper-streaming-data-manifest.json` is staged). Updated planner/assemble/
-  verify/publish/smoke mappings (`plugin_catalog_metadata.py`,
-  `plugin_catalog_plan.py`, `plugin_catalog_assemble.py`,
-  `plugin_catalog_verify.py`, `plugin_catalog_base_release.py`,
-  `plugin_catalog_smoke_stage.py`, `verify_stage.py`,
-  `rewrite_smoke_catalog.py`, `fetch_piper_models.py`), removed
-  `piper-streaming-tests` source staging in favor of the pinned engine input +
-  selected voice archive contract/real-tag lane, and froze the legacy
-  pre-1.1.0 `piper-streaming-source`/`piper-streaming-models` entries, recipes
-  and scripts (`piper_streaming_models.py`,
-  `build_piper_streaming_assets.sh`, `build_piper_streaming_native.sh`,
-  `requirements-piper-streaming.txt`, `build_bundle_legacy.py`).
-  `voicegod` still links no TTS library. Published in the signed catalog on
-  2027-01-01 (run 53135328684; `plugin-index-v2.json` SHA-256
-  `bf37605f26e8629b4531947dafbdfa469c4eaa04f582f2a965ed224bb8d1ad40`); the catalog also carries external
-  `piper` 1.2.0 from the preceding run.
-- **ADR-0024 Phase 3: external Piper engine 1.2.0.** Replaced the in-tree
-  cgo Go-module sherpa-onnx backend in `cmd/voicego-engine-piper` (plugin
-  version 1.2.0) with a thin plugin linking the pinned external static C ABI
-  wrapper (`include/piper_tts.h`, `libpiper_tts.a`) from
-  `Ravino/voicego-engine-piper` `v0.1.0` (commit
-  `ada7419e8e946ffcb1ff3a29344009f52017d861`) plus the five declared runtime
-  libraries (`libsherpa-onnx-c-api.so`, `libsherpa-onnx-cxx-api.so`,
-  `libonnxruntime.so`, `libstdc++.so.6`, `libgcc_s.so.1`) under `lib/`; kept
-  the stub backend, config schema, voice catalogue and
-  params/mark/cancel/conformance coverage. Added `piper-engine` and
-  `piper-voice-packs` lock entries and build-revision pin, the
-  `piper-engine-release-v1`/`piper-model-release-v1` recipes and the thin
-  `scripts/build_piper_voice_assets.py` verifier for the immutable five-archive
-  `voicepacks-v1` release (asset version 1.1.0). Classic Piper model archives
-  stay hosted on the engine repository release (Option B: catalog data URLs
-  point directly at `Ravino/voicego-engine-piper` `voicepacks-v1`) while
-  keeping the legacy model IDs, install paths, licenses and catalog
-  requirements. Updated planner/assemble/verify/publish/smoke mappings
-  (`fetch_piper_models.py`, `rewrite_smoke_catalog.py`, `verify_stage.py`),
-  and froze the legacy pre-1.2.0 in-repo model/source recipes
-  (`build_bundle_legacy.py`, `install-linux.sh`, `piper-models` lock entry).
-  `voicegod` still links no TTS library.
-- **ADR-0024 Phase 2: external RHVoice engine 1.1.0.** Replaced the in-tree
-  cgo `libRHVoice.so.5`/callback/ringbuffer backend in
-  `cmd/voicego-engine-rhvoice` (plugin version 1.1.0) with a thin plugin
-  linking the pinned external static C ABI wrapper (`include/rhvoice_tts.h`,
-  `libRHVoice_tts.a`) from `Ravino/voicego-engine-rhvoice` `v0.1.0` (commit
-  `b216c73628e90ec2245b00ac7f595a9918db9796`); removed the bundled RHVoice
-  runtime library requirement and shared library, kept the stub backend,
-  config schema, voice catalogue, params/mark/cancel conformance coverage and
-  the native real integration suite against the full catalog voice data.
-  Added `rhvoice-engine` and `rhvoice-voice-packs` lock entries, the
-  `rhvoice-engine-release-v1`/`rhvoice-voice-pack-release-v1` recipes, the
-  thin `scripts/build_rhvoice_voice_assets.py` verifier for the immutable
-  19-archive `voicepacks-v1` release (Russian language + 18 voices, version
-  1.0.0, unchanged bytes/digests), catalog metadata/provenance (engine release
-  URLs/revisions), planner/data-asset mappings, assemble/verify/stage
-  dual-accept, and frozen legacy pre-1.1.0 recipes/scripts
-  (`rhvoice-source`/`rhvoice-data` entries, `build_bundle_legacy.py`,
-  `install-linux.sh`, `scripts/build_rhvoice_native.sh`,
-  `scripts/build_rhvoice_data_assets.py`). `voicegod` still links no TTS
-  library. Engine contract validation now allows explicit staticlib
-  capitalization (`libRHVoice_tts.a`).
-- **ADR-0024 Phase 1: external classic eSpeak engine 1.1.0.** Replaced the
-  in-tree cgo `libespeak.so.1`/callback/ringbuffer backend in
-  `cmd/voicego-engine-espeak` (plugin version 1.1.0) with a thin plugin linking
-  the pinned external static C ABI wrapper (`include/espeak_tts.h`,
-  `libespeak_tts.a`) from `Ravino/voicego-engine-espeak` `v0.1.0` (commit
-  `9c85bc76e5414b1f76923fab8b3f4e2c7cae5b15`); removed the bundled `libespeak`
-  runtime requirement and `lib/libespeak.so.1`, kept the stub backend, config
-  schema, voice catalogue and native/params/mark/cancel conformance coverage.
-  Added `espeak-engine` and `espeak-voice-packs` lock entries, the
-  `espeak-engine-release-v1`/`espeak-voice-pack-release-v1` recipes, the thin
-  `scripts/build_espeak_voice_assets.py` verifier for immutable
-  `espeak-data-1.0.1.tar.gz` (`voicepacks-v1`), catalog metadata/provenance,
-  planner/data-asset mappings, assemble/verify/stage dual-accept, and frozen
-  legacy pre-1.1.0 recipes/scripts (`build_bundle_legacy.py`,
-  `install-linux.sh`, `build_espeak_plugin_bundle.py`,
-  `build_espeak_native.sh`, `build_espeak_data_asset.py`). `voicegod` still
-  links no TTS library.
-- **ADR-0024 Phase 0 shared contract enablers.** Added the shared engine
-  contract allowlist (`scripts/engine_contracts.py`) with additive `c_name`,
-  `runtime_libs` and `link_flags`; resolver, pinner, staticlib audit, native
-  bundle helpers, plugin `build_bundle.py` templates and
-  `build_native_bundles_container.sh` now handle hyphenated names
-  (`piper-streaming` -> `piper_streaming`), stage/audit declared runtime
-  libraries for piper/piper-streaming (SONAME, architecture, RPATH/RUNPATH,
-  `DT_NEEDED` closure, GLIBC/GLIBCXX/CXXABI floors), and use the validated
-  Debian 11 static C++ runtime link flags for rhvoice/espeak (fixture: no
-  dynamic libstdc++/libgcc_s, max GLIBC 2.14). Added
-  `configs/data-auto-bump-allowlist.json` and extended
-  `plugin_catalog_bump.py`/`pin_voicepack_release.py` for fail-closed
-  `voicepacks-vN` data-only auto-bumps (including mixed per-asset versions)
-  without plugin version bumps, plus dual-accept lock/recipe tests. No catalog
-  publish or published asset change in this phase.
-- **Tremola engine v0.1.1 and voice pack 1.0.1.** Bumped the `tremola`
-  engine plugin to 1.0.1 linking `Ravino/voicego-engine-tremola` v0.1.1
-  (commit `614dc8c`, C ABI v1 unchanged), refreshed the pinned engine lock
-  and build revision, and updated the recommended `tremola-voice-full`
-  catalog data asset to 1.0.1 (same 14-file layout, 22050 Hz PCM; updated
-  dictionaries and `frontend_tables.upper_alphabet`). `voicegod` still
-  links no TTS library. Published in the signed catalog on 2026-12-31 (run
-  52949389301; `plugin-index-v2.json` SHA-256
-  `7fbf3fd029275f904355a4c846999c976b9365acf2f6c357fa5ecf47eed05c46`); the `tremola` 1.0.0 and `tremola-voice-full` 1.0.0
-  archives remain published.
-- **Tremola external engine plugin.** Added the `tremola` 1.0.0 engine plugin
-  (`Ravino/voicego-engine-tremola` v0.1.0 staticlib, C ABI v1, ten Russian
-  character voices with default `diktor`, early streaming defaults, full
-  rate/pitch/volume/timbre/tuning/dictionary controls) with pinned
-  `tremola-engine`/`tremola-voice-packs` lock entries, resolver/audit support,
-  catalog metadata, the recommended `tremola-voice-full` 1.0.0 data asset
-  (`tremola-voice-pack-release-v1` builder), contract/real/race tests, a
-  Tremola SSIP smoke script and catalog workflow/smoke wiring. `voicegod`
-  still links no TTS library.
-- **Kadet external engine plugin and Newfon 0.6.0 migration.** Added the
-  `kadet` 1.0.0 engine plugin (`Ravino/voicego-engine-kadet` v0.1.0 staticlib,
-  C ABI v1, voice `egor`, early streaming defaults, full rate/pitch/volume,
-  language/variant/dictionary/pause controls) with pinned
-  `kadet-engine`/`kadet-voice-packs` lock entries, resolver/audit support,
-  catalog metadata, the recommended `kadet-voice-egor` data asset and
-  catalog smoke wiring. Rewrote `cmd/voicego-engine-newfon` to the external
-  engine model at plugin version 0.6.0 (`Ravino/voicego-engine-newfon` v0.1.0
-  staticlib, `newfon_real` tag, `newfon_tts_core_version()`), removed the
-  `newfon-source`/`newfon_rulex_library` build path and legacy source
-  installer, retained the `newfon-rulex-data` 0.5.0 catalog asset and four
-  voice names/config, and staged upstream license notices; added a hidden
-  C23 `strtol` compatibility shim so the pinned Newfon static library links on
-  the Debian 11/glibc 2.31 catalog builder. Added native, conformance, parity,
-  startup/shutdown and smoke coverage for both engines; `voicegod` still
-  links no TTS library. Published in the signed catalog on 2026-12-30 (run
-  52832296402; `plugin-index-v2.json` SHA-256
-  `363c4ae06db6735b77478b327168622c9730e8e7d8567d795a473d0f15da5155`).
+- **External standard engines and voice-pack data (ADR-0024).** Classic
+  `espeak` 1.1.0, `rhvoice` 1.1.0, `piper` 1.2.0 and `piper-streaming` 1.1.0
+  are now thin plugins linking pinned external static C ABI wrappers from
+  their engine repositories, with voice packs and model archives served as
+  immutable catalog data assets. Removed the legacy in-repo entries, recipes,
+  scripts and dual-accept fixtures (Phase 5); `voicegod` still links no TTS
+  library. Published in the signed catalog on 2027-01-01.
+- **Kadet, Tremola and Newfon engines.** Added the `kadet` 1.0.0 engine and
+  voice asset, added the `tremola` engine 1.0.0 with its full voice pack and
+  bumped it to 1.0.1 / voice pack 1.0.1, and rewrote `newfon` to the external
+  engine model at 0.6.0 (with a glibc 2.31 `strtol` compatibility shim).
+- **Parallel targeted CI pipelines and incremental catalog publishing
+  (ADR-0023).** The monorepo CI planner selects affected engines and runs
+  targeted build/verify/publish pipelines, with plan-driven incremental
+  catalog publishes, watch auto-bump planning, single-owner approval flow and
+  published-run measurements.
+- **Release and documentation updates.** Refreshed deployment, catalog and
+  plugin distribution docs, documented the 2026-12-30 and 2026-12-31 catalog
+  publishes, and fixed the catalog builder and smoke wiring for the new
+  external data-manifest layouts.
 
 ## v2.8.8 — 2026-12-30
 
