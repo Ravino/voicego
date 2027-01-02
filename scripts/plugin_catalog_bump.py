@@ -250,33 +250,48 @@ def _plan_data_bump(
         or len(mutated) != len(set(mutated))
     ):
         return None, [f"duplicate-asset-lists:{entry_id}"]
-    infer_asset_version = False
-    if not added:
-        # Snapshot rollover under pinned-only watch: unchanged archives keep
-        # their names/versions but their per-tag release URLs mutate, replaced
-        # archives are removed (the new archives stay hidden by pinned-only),
-        # and the pinner verifies the immutable release manifest and versions.
-        if not removed and not mutated:
-            return None, [f"no-asset-changes:{entry_id}"]
-        if not removed:
-            return None, [f"no-removed-assets:{entry_id}"]
-        if any(name not in expected_by_archive for name in removed):
-            return None, [f"unexpected-removed-assets:{entry_id}"]
-        if any(name not in expected_by_archive or name in removed for name in mutated):
-            return None, [f"assets-changed:{entry_id}"]
-        if (set(removed) | set(mutated)) != set(expected_by_archive):
-            return None, [f"incomplete-asset-diff:{entry_id}"]
-        for name in mutated:
+    if set(removed) & set(mutated):
+        return None, [f"assets-changed:{entry_id}"]
+
+    def validate_mutated(names: list[str]) -> list[str]:
+        for name in names:
+            if name not in expected_by_archive or name in removed:
+                return [f"assets-changed:{entry_id}"]
             expected_url = (
                 f"https://github.com/{cfg['repo']}/releases/download/{old_ref}/{name}"
             )
             if expected_art_by_archive[name].get("url") != expected_url:
-                return None, [f"unexpected-asset-url:{entry_id}:{name}"]
-        removed_ids = {expected_by_archive[name] for name in removed}
+                return [f"unexpected-asset-url:{entry_id}:{name}"]
+        return []
+
+    archive_patterns = []
+    for pattern in cfg["archive_patterns"]:
+        try:
+            archive_patterns.append(re.compile(pattern))
+        except re.error as exc:
+            return None, [f"invalid-allowlist-pattern:{entry_id}:{exc}"]
+
+    infer_asset_version = False
+    if not added:
+        # Pinned-only snapshot rollover: unchanged archives keep their names but
+        # their per-tag release URLs mutate; replaced archives are removed and
+        # hidden new archives (new voice assets) stay invisible to the watcher.
+        # The pinner verifies the immutable release manifest, applies the
+        # allowlist new-asset policy, and infers per-asset versions.
+        if not removed and not mutated:
+            return None, [f"no-asset-changes:{entry_id}"]
+        if any(name not in expected_by_archive for name in removed):
+            return None, [f"unexpected-removed-assets:{entry_id}"]
+        bad_mutated = validate_mutated(mutated)
+        if bad_mutated:
+            return None, bad_mutated
+        if (set(removed) | set(mutated)) != set(expected_by_archive):
+            return None, [f"incomplete-asset-diff:{entry_id}"]
         for archive in expected_by_archive:
             asset_id = expected_by_archive[archive]
             if expected_versions.get(asset_id) is None:
                 return None, [f"unparseable-old-asset-version:{entry_id}"]
+        removed_ids = {expected_by_archive[name] for name in removed}
         hint_versions = {
             asset_id: (
                 _bump_minor_version(expected_versions[asset_id])
@@ -288,25 +303,27 @@ def _plan_data_bump(
         asset_version = max(hint_versions.values(), key=parse_semver_tuple)
         infer_asset_version = True
     else:
-        if mutated:
-            return None, [f"assets-changed:{entry_id}"]
-        if not removed:
-            return None, [f"no-removed-assets:{entry_id}"]
+        bad_mutated = validate_mutated(mutated)
+        if bad_mutated:
+            return None, bad_mutated
         if any(name not in expected_by_archive for name in removed):
             return None, [f"unexpected-removed-assets:{entry_id}"]
-        patterns = []
-        for pattern in cfg["archive_patterns"]:
-            try:
-                patterns.append(re.compile(pattern))
-            except re.error as exc:
-                return None, [f"invalid-allowlist-pattern:{entry_id}:{exc}"]
-        added_versions: dict[str, str] = {}
+        policy = cfg.get("new_asset_policy")
+        if policy is not None and not isinstance(policy, dict):
+            return None, [f"allowlist-config-error:{entry_id}:invalid new_asset_policy"]
+        added_existing: dict[str, str] = {}
+        added_new: dict[str, str] = {}
+        seen_added_ids: set[str] = set()
         for name in added:
             if name in expected_by_archive:
                 return None, [f"reused-archive-name:{entry_id}"]
-            if not any(pattern.fullmatch(name) for pattern in patterns):
+            if not any(pattern.fullmatch(name) for pattern in archive_patterns):
                 return None, [f"archive-not-allowlisted:{entry_id}:{name}"]
-            matched: list[tuple[str, str]] = []
+            parsed = re.fullmatch(r"(.+)-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz", name)
+            if parsed is None:
+                return None, [f"archive-not-allowlisted:{entry_id}:{name}"]
+            candidate_id, version = parsed.group(1), parsed.group(2)
+            matched = []
             for asset_id in cfg["asset_ids"]:
                 prefix = asset_id + "-"
                 if not name.startswith(prefix):
@@ -316,24 +333,47 @@ def _plan_data_bump(
                 )
                 if version_match:
                     matched.append((asset_id, version_match.group(1)))
-            if len(matched) != 1:
+            if len(matched) > 1:
                 return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
-            asset_id, version = matched[0]
-            if asset_id in added_versions:
+            if len(matched) == 1:
+                asset_id, matched_version = matched[0]
+                if asset_id != candidate_id or matched_version != version:
+                    return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
+                if asset_id in added_existing:
+                    return None, [f"ambiguous-asset-version:{entry_id}"]
+                added_existing[asset_id] = version
+                seen_added_ids.add(asset_id)
+                continue
+            # Not an existing asset: only allowlisted new asset IDs starting
+            # at the policy's initial version are accepted; everything else
+            # fails closed.
+            if not isinstance(policy, dict):
+                return None, [f"new-or-ambiguous-asset-id:{entry_id}:{name}"]
+            id_pattern = policy.get("id_pattern")
+            if not isinstance(id_pattern, str) or re.fullmatch(id_pattern, candidate_id) is None:
+                return None, [f"new-asset-not-allowlisted:{entry_id}:{name}"]
+            if version != policy.get("asset_version"):
+                return None, [f"new-asset-initial-version:{entry_id}:{name}"]
+            if candidate_id in cfg["asset_ids"] or candidate_id in seen_added_ids:
                 return None, [f"ambiguous-asset-version:{entry_id}"]
-            added_versions[asset_id] = version
-        if len(set(added_versions.values())) != 1:
-            return None, [f"ambiguous-asset-version:{entry_id}"]
-        asset_version = next(iter(added_versions.values()))
+            added_new[candidate_id] = version
+            seen_added_ids.add(candidate_id)
+        if added_existing and not removed:
+            return None, [f"no-removed-assets:{entry_id}"]
         removed_ids = {expected_by_archive[name] for name in removed}
-        if removed_ids != set(added_versions):
+        if removed_ids != set(added_existing):
             return None, [f"removed-added-asset-mismatch:{entry_id}"]
-        for asset_id in removed_ids:
+        for asset_id in sorted(added_existing):
             old_version = expected_versions.get(asset_id)
             if old_version is None:
                 return None, [f"unparseable-old-asset-version:{entry_id}"]
-            if parse_semver_tuple(asset_version) <= parse_semver_tuple(old_version):
+            new_version = added_existing[asset_id]
+            if parse_semver_tuple(new_version) <= parse_semver_tuple(old_version):
                 return None, [f"non-bump-asset-version:{entry_id}"]
+        resulting = dict(expected_versions)
+        resulting.update(added_existing)
+        resulting.update(added_new)
+        asset_version = max(resulting.values(), key=parse_semver_tuple)
     bump = {
         "kind": "data",
         "engine": engine,
@@ -745,6 +785,116 @@ def _update_metadata_version_map(
     path.write_text(text, encoding="utf-8")
 
 
+def _update_metadata_voice_list(
+    path: Path, const: str, pairs: dict[str, str]
+) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise BumpError(f"metadata file is not a regular file: {path}")
+    if not isinstance(const, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", const):
+        raise BumpError(f"invalid metadata voice list constant {const!r}")
+    if not pairs:
+        return
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"(?ms)^"
+        + re.escape(const)
+        + r"[ \t]*:[ \t]*list\[tuple\[str,[ \t]*str\]\][ \t]*=[ \t]*\[\n(.*?)^\][ \t]*\n?"
+    )
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        raise BumpError(
+            f"expected exactly one {const} mapping in {path}, found {len(matches)}"
+        )
+    body = matches[0].group(1)
+    existing: dict[str, str] = {}
+    parsed_lines = 0
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        line_match = re.fullmatch(r'\s*\("([^"]+)", "([^"]+)"\),\s*', line)
+        if line_match is None:
+            raise BumpError(f"{const}: unexpected entry format in {path}")
+        slug, profile = line_match.group(1), line_match.group(2)
+        if slug in existing:
+            raise BumpError(f"{const}: duplicate voice slug {slug!r}")
+        existing[slug] = profile
+        parsed_lines += 1
+    if parsed_lines != len([line for line in body.splitlines() if line.strip()]):
+        raise BumpError(f"{const}: malformed voice list in {path}")
+    profiles = set(existing.values())
+    for slug, profile in sorted(pairs.items()):
+        if slug in existing:
+            if existing[slug] != profile:
+                raise BumpError(
+                    f"{const}: existing voice {slug!r} profile {existing[slug]!r} "
+                    f"!= manifest {profile!r}"
+                )
+            continue
+        if profile in profiles:
+            raise BumpError(
+                f"{const}: duplicate voice profile {profile!r} for {slug!r}"
+            )
+        existing[slug] = profile
+        profiles.add(profile)
+    lines = [f"{const}: list[tuple[str, str]] = ["]
+    for slug in sorted(existing):
+        lines.append(f"    ({json.dumps(slug)}, {json.dumps(existing[slug])}),")
+    lines.append("]")
+    replacement = "\n".join(lines) + "\n"
+    match = matches[0]
+    text = text[: match.start()] + replacement + text[match.end() :]
+    path.write_text(text, encoding="utf-8")
+
+
+def _update_metadata_license_map(
+    path: Path, const: str, entries: dict[str, dict[str, str]]
+) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise BumpError(f"metadata file is not a regular file: {path}")
+    if not isinstance(const, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", const):
+        raise BumpError(f"invalid metadata license map constant {const!r}")
+    if not entries:
+        return
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"(?ms)^"
+        + re.escape(const)
+        + r"[ \t]*:[ \t]*dict\[str,[ \t]*dict\[str,[ \t]*str\]\][ \t]*=[ \t]*\{\n(.*?)^\}[ \t]*\n?"
+    )
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        raise BumpError(
+            f"expected exactly one {const} mapping in {path}, found {len(matches)}"
+        )
+    body = matches[0].group(1)
+    additions = []
+    for slug in sorted(entries):
+        info = entries[slug]
+        if re.search(r'["\']' + re.escape(slug) + r'["\']', body):
+            raise BumpError(f"{const}: voice {slug!r} already has license metadata")
+        values = {}
+        for field in ("license", "license_class", "license_url"):
+            value = info.get(field)
+            if not isinstance(value, str) or not value:
+                raise BumpError(f"{const}.{slug}.{field}: missing value")
+            values[field] = value
+        additions.append(f"    {json.dumps(slug)}: {{\n")
+        for field in ("license", "license_class", "license_url"):
+            additions.append(f"        {json.dumps(field)}: {json.dumps(values[field])},\n")
+        additions.append("    },\n")
+    if not body.endswith("\n"):
+        body += "\n"
+    replacement = (
+        f"{const}: dict[str, dict[str, str]] = {{\n"
+        + body
+        + "".join(additions)
+        + "}\n"
+    )
+    match = matches[0]
+    text = text[: match.start()] + replacement + text[match.end() :]
+    path.write_text(text, encoding="utf-8")
+
+
 def _lock_asset_versions(
     entry: dict[str, Any], cfg: dict[str, Any]
 ) -> dict[str, str]:
@@ -766,10 +916,27 @@ def _lock_asset_versions(
             raise BumpError(f"{entry.get('id')}: cannot parse asset version for {asset_id}")
         versions[asset_id] = match.group(1)
     expected_ids = sorted(cfg.get("asset_ids") or [])
-    if sorted(versions) != expected_ids:
+    missing = sorted(set(expected_ids) - set(versions))
+    if missing:
         raise BumpError(
-            f"{entry.get('id')}: pinned asset IDs {sorted(versions)} != allowlist {expected_ids}"
+            f"{entry.get('id')}: pinned lock is missing allowlisted asset IDs {missing}"
         )
+    extras = sorted(set(versions) - set(expected_ids))
+    policy = cfg.get("new_asset_policy")
+    for asset_id in extras:
+        if not isinstance(policy, dict):
+            raise BumpError(
+                f"{entry.get('id')}: new asset ID {asset_id!r} is not allowlisted"
+            )
+        if re.fullmatch(str(policy.get("id_pattern")), asset_id) is None:
+            raise BumpError(
+                f"{entry.get('id')}: new asset ID {asset_id!r} is not allowlisted"
+            )
+        if versions[asset_id] != policy.get("asset_version"):
+            raise BumpError(
+                f"{entry.get('id')}: new asset {asset_id!r} must start at "
+                f"{policy.get('asset_version')!r}"
+            )
     return versions
 
 
@@ -792,11 +959,90 @@ def _update_allowlist_release(
     engines[engine]["tag"] = new_ref
     engines[engine]["version"] = active_version
     if "asset_versions" in engines[engine]:
+        engines[engine]["asset_ids"] = sorted(asset_versions)
         engines[engine]["asset_versions"] = dict(sorted(asset_versions.items()))
     path.write_text(
         json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+def _update_new_voice_metadata(
+    metadata_path: Path,
+    *,
+    engine: str,
+    cfg: dict[str, Any],
+    asset_versions: dict[str, str],
+    new_asset_ids: list[str],
+    release_dir: Path,
+    tag: str,
+) -> None:
+    if not new_asset_ids:
+        return
+    policy = cfg.get("new_asset_policy")
+    if not isinstance(policy, dict):
+        raise BumpError(
+            f"{engine}: new asset IDs {new_asset_ids} are not allowlisted"
+        )
+    voice_const = policy.get("voice_list_constant")
+    license_const = policy.get("license_map_constant")
+    if voice_const is None and license_const is None:
+        return
+    if not isinstance(voice_const, str) or not isinstance(license_const, str):
+        raise BumpError(
+            f"{engine}: new_asset_policy must set voice_list_constant and "
+            "license_map_constant together"
+        )
+    prefix = policy.get("install_path_prefix")
+    id_prefix = policy.get("asset_id_prefix")
+    if not isinstance(prefix, str) or not prefix:
+        raise BumpError(f"{engine}: new_asset_policy.install_path_prefix is required")
+    if not isinstance(id_prefix, str) or not id_prefix:
+        raise BumpError(f"{engine}: new_asset_policy.asset_id_prefix is required")
+    active_version = max(asset_versions.values(), key=parse_semver_tuple)
+    raw_assets = pinner.release_manifest_assets(
+        engine, release_dir, tag, active_version, cfg=cfg
+    )
+    by_asset_id = {
+        str(asset.get("asset_id")): asset
+        for asset in raw_assets
+        if isinstance(asset, dict) and isinstance(asset.get("asset_id"), str)
+    }
+    voice_entries: dict[str, str] = {}
+    license_entries: dict[str, dict[str, str]] = {}
+    for asset_id in sorted(new_asset_ids):
+        raw = by_asset_id.get(asset_id)
+        if raw is None:
+            raise BumpError(
+                f"{engine}: release manifest has no metadata for new asset {asset_id!r}"
+            )
+        version = asset_versions.get(asset_id)
+        archive = raw.get("archive")
+        if not isinstance(version, str) or not isinstance(archive, str):
+            raise BumpError(f"{engine}: malformed release metadata for {asset_id!r}")
+        pinner._validate_new_asset(raw, asset_id, version, archive, cfg)
+        install_path = raw.get("install_path")
+        if not isinstance(install_path, str) or not install_path.startswith(prefix):
+            raise BumpError(
+                f"{engine}: new asset {asset_id!r} install_path {install_path!r} "
+                f"is not under {prefix!r}"
+            )
+        slug = install_path[len(prefix):]
+        if asset_id != id_prefix + slug:
+            raise BumpError(
+                f"{engine}: new asset {asset_id!r} does not match {id_prefix!r} + {slug!r}"
+            )
+        profile = raw.get("voice")
+        if not isinstance(profile, str) or not profile:
+            raise BumpError(f"{engine}: new asset {asset_id!r} has no voice profile")
+        voice_entries[slug] = profile
+        license_entries[slug] = {
+            "license": str(raw.get("license")),
+            "license_class": str(raw.get("license_class")),
+            "license_url": str(raw.get("license_url")),
+        }
+    _update_metadata_voice_list(metadata_path, voice_const, voice_entries)
+    _update_metadata_license_map(metadata_path, license_const, license_entries)
 
 
 def _apply_data_bump(
@@ -901,6 +1147,7 @@ def _apply_data_bump(
         "old_ref": bump.get("old_ref"),
         "new_ref": new_ref,
         "asset_version": asset_version,
+        "new_asset_ids": [],
         "metadata_updates": values,
         "pin_command": pin_cmd,
         "dry_run": dry_run,
@@ -931,6 +1178,18 @@ def _apply_data_bump(
             )
         if new_entry.get("ref") != new_ref:
             raise BumpError(f"{entry_id}: pinned ref {new_entry.get('ref')!r} != {new_ref!r}")
+        new_ids = sorted(
+            str(art.get("id"))
+            for art in new_entry.get("expected_artifacts", [])
+            if isinstance(art, dict) and isinstance(art.get("id"), str)
+        )
+        removed_ids = sorted(set(old_ids) - set(new_ids))
+        if removed_ids:
+            raise BumpError(
+                f"{entry_id}: data update removed asset IDs {removed_ids}; "
+                "manual review is required"
+            )
+        new_asset_ids = sorted(set(new_ids) - set(old_ids))
         asset_versions = _lock_asset_versions(new_entry, cfg)
         active_version = max(asset_versions.values(), key=parse_semver_tuple)
         values["asset_version"] = active_version
@@ -940,10 +1199,25 @@ def _apply_data_bump(
             _update_metadata_version_map(
                 metadata_path, version_map_constant, asset_versions
             )
+        resolved_release = (
+            Path(release_dir)
+            if release_dir is not None
+            else repo / "build" / "auto-bump" / engine / engine / new_ref
+        )
+        _update_new_voice_metadata(
+            metadata_path,
+            engine=engine,
+            cfg=cfg,
+            asset_versions=asset_versions,
+            new_asset_ids=new_asset_ids,
+            release_dir=resolved_release,
+            tag=new_ref,
+        )
         _update_allowlist_release(
             resolved_allowlist, engine, new_ref, active_version, asset_versions
         )
         summary["asset_version"] = active_version
+        summary["new_asset_ids"] = new_asset_ids
         summary["metadata_updates"] = dict(values)
         # Engine plugin version files must remain untouched by data-only bumps.
         version_dir = repo / "cmd" / f"voicego-engine-{engine}"

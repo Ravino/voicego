@@ -523,7 +523,7 @@ Assets are install-time payloads declared by a schema-2 plugin manifest and
 catalog: piper VITS models (`ru_RU-irina-medium`, `en_US-amy-low`, plus the
 2.8-line `en_US-lessac-medium`, `ru_RU-dmitri-medium` and
 `de_DE-thorsten-medium`, `recommended: false`), RHVoice
-Russian language data plus 18 voices (`rhvoice-lang-ru`,
+Russian language data plus 23 voices (`rhvoice-lang-ru`,
 `rhvoice-voice-<slug>`), classic eSpeak data (`espeak-data`), eSpeak NG data
 (`espeak-ng-data`, recommended), optional Newfon Rulex data
 (`newfon-rulex-data`, not recommended; seeds `data_path`), and Kadet Egor voice

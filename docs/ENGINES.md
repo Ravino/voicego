@@ -144,9 +144,9 @@ tags).
 - **Links:** no bundled shared library (`bundled_libs: []`, no
   `libRHVoice.so.5` runtime requirement); only glibc/libm/libpthread are
   needed at runtime. Voice data is still required: the catalog language and
-  voice assets (1.0.0: Russian language pack + 18 Russian voices, verified
-  from the immutable `voicepacks-v1` release by
-  `scripts/build_rhvoice_voice_assets.py`, recipe
+  voice assets (Russian language pack + 23 Russian voices from the immutable
+  `voicepacks-v3` release, `rhvoice-voice-aleksandr-hq` 1.1.0 and the rest
+  1.0.0, verified by `scripts/build_rhvoice_voice_assets.py`, recipe
   `rhvoice-voice-pack-release-v1`), `rhvoice-*` voice packages (Debian
   non-free / Ubuntu multiverse) or user data under `/usr/share/RHVoice` /
   `--data-path`. The old native source / data recipes

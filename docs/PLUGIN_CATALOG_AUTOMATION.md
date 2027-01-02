@@ -172,7 +172,7 @@ it, so set only the canonical `VOICEGO_PLUGIN_TRUST_KEY_B64` name above.
   valid. The current lock is fully pinned: 25 entries (external engine entries
   and their voice-pack data entries plus `espeak-ng-data` and
   `newfon-rulex-data`; the legacy entries removed in ADR-0024 Phase 5 are
-  absent), 5 inputs, 72 expected outputs, 0 `needs_pin`; validation with
+  absent), 5 inputs, 77 expected outputs, 0 `needs_pin`; validation with
   `--require-pinned` passes:
 
   ```sh
@@ -415,47 +415,58 @@ changed bytes and no contract flags) are planned by
 engine is listed in `configs/data-auto-bump-allowlist.json`: eligibility
 requires `track_latest: true`, `asset_watch: "pinned-only"`, a
 `release_tag_pattern` matching both refs, a numerically newer `voicepacks-vN`,
-an unchanged engine lock entry, unchanged asset IDs/license/repo/recipe, and
-removed archives limited to pinned superseded versions. Two report shapes are
-accepted:
+an unchanged engine lock entry, unchanged repo/recipe/license, preserved
+existing asset IDs for non-replaced archives, and removed archives limited to
+pinned superseded versions. Two report shapes are accepted:
 
 - **Explicit added/replaced archives** (`assets_added` non-empty, as produced
   by non-pinned watchers or synthetic reports): added archive names match the
-  allowlist patterns and map to existing asset IDs with one bumped semver
-  `asset_version`, `assets_removed` lists exactly the superseded archives of
-  those same asset IDs, and `assets_changed` is empty.
+  allowlist patterns; each maps either to an existing asset ID with a strictly
+  newer semver `asset_version` and its superseded archive in
+  `assets_removed`, or to a new asset ID allowed by the allowlist
+  `new_asset_policy` at its initial version (`1.0.0`) with no removed archive.
+  Mixed per-asset versions are allowed. `assets_changed` may list the
+  remaining expected archives whose per-tag release URLs mutate (validated
+  against the old-tag URL).
 - **Pinned-only snapshot rollover** (`assets_added` empty, as produced by a
   normal `asset_watch: "pinned-only"` watch on a new `voicepacks-vN` tag):
   the watcher hides new archive names but reports `assets_removed` (superseded
-  pinned archives) and `assets_changed` (the remaining pinned archives whose
-  per-tag release URLs mutate). Eligibility requires removed + changed to cover
-  exactly all pinned archives, every changed archive's locked URL to be the
-  old-tag release URL for the allowlisted repo, and at least one removed
-  archive. No new voice/model asset ID is allowed.
+  pinned archives, possibly empty when only new voices were added) and
+  `assets_changed` (the remaining pinned archives whose per-tag release URLs
+  mutate). Eligibility requires removed + changed to cover exactly all pinned
+  archives and every changed archive's locked URL to be the old-tag release
+  URL for the allowlisted repo. Hidden added archives are verified by the
+  pinner against the combined release manifest and `new_asset_policy`.
 
 For both shapes `apply` runs
 `pin_voicepack_release.py --allow-release-change --write-lock` (the rollover
 path omits `--version`, so the pinner reads the active snapshot version from
-the verified combined release manifest) and the pinner fails closed unless the
-release contains exactly the allowlisted asset IDs, unchanged archives stay
+the verified combined release manifest) and the pinner fails closed unless
+existing allowlisted asset IDs are all present, unchanged archives stay
 byte-identical with the same archive name/sha256/size (only their release URL
-may change), and every replaced archive gets a strictly newer semver version
-(mixed per-asset versions are preserved). `apply` verifies protected lock
-fields, updates the allowlisted
+may change), every replaced archive gets a strictly newer semver version
+(mixed per-asset versions are preserved), and any new asset ID matches
+`new_asset_policy` (`id_pattern`, initial `asset_version`, archive pattern and
+required manifest metadata: kind/install path/requires/language/voice profile
+and a valid license/license_class/https license_url). Removed asset IDs fail
+closed. `apply` verifies protected lock fields, updates the allowlisted
 `*_VOICE_SOURCE_URL`/`*_VOICE_SOURCE_REVISION`/`*_VOICE_DATA_BUILD_RECIPE`/
 `*_VOICE_ASSET_VERSION` metadata constants (the active/maximum snapshot
 version), rewrites the optional `*_VOICE_ASSET_VERSIONS` per-asset version map
-from the pinned lock artifacts, updates the allowlist entry's `tag`/`version`,
-and leaves plugin binary versions and `plugins/build-revisions.json`
-untouched. A same-name archive whose digest/size changed, a non-monotonic
-version replacement, an incomplete URL mutation diff, a new asset ID, or a
-license change fails closed and falls back to the manual watch issue. The
-expected RHVoice rollout is therefore automatic: the engine repository
-autoscan publishes `voicepacks-vN` and commits its state, watch reports the
-removed superseded archive plus URL mutations on the unchanged pinned
-archives, the auto-bump PR updates lock/metadata/allowlist, and merging it
-triggers the targeted `plugin-catalog-publish` data run for approval. The
-separate `auto-bump` job runs
+from the pinned lock artifacts, appends new voices to the configured
+`voice_list_constant`/`license_map_constant` metadata tables (fail-closed on
+collisions or malformed manifest metadata), updates the allowlist entry's
+`tag`/`version`/`asset_ids`/`asset_versions`, and leaves plugin binary
+versions and `plugins/build-revisions.json` untouched. A same-name archive
+whose digest/size changed, a non-monotonic version replacement, an incomplete
+URL mutation diff, an unallowlisted or malformed new asset ID, a removed asset
+ID, or a license change fails closed and falls back to the manual watch
+issue. The expected RHVoice rollout is therefore automatic: the engine
+repository autoscan publishes `voicepacks-vN` and commits its state, watch
+reports URL mutations (plus any removed superseded archive), the pinner
+verifies and adds new Russian voices per policy, the auto-bump PR updates
+lock/metadata/allowlist, and merging it triggers the targeted
+`plugin-catalog-publish` data run for approval. The separate `auto-bump` job runs
 in the `catalog-automation` environment, requires the GitHub App secrets
 `CATALOG_AUTOMATION_APP_ID` / `CATALOG_AUTOMATION_PRIVATE_KEY` (App permissions:
 contents write, pull-requests write, metadata read; no signing capability),
@@ -464,9 +475,10 @@ header/ABI/supported-arches/license contract before and after engine pinning
 (fail-closed for manual review), updates the engine provenance or data
 metadata constants in `scripts/plugin_catalog_metadata.py`, pushes one
 `auto-bump/<engine>-<ref>` branch per engine with the scoped App token and
-opens/updates the PR. It never merges and never signs. New voices/models,
-license changes or other non-allowlisted data changes remain on the watch issue
-checklist fallback rather than being auto-bumped. If the App is not
+opens/updates the PR. It never merges and never signs. New voices/models
+without an allowlist `new_asset_policy`, license changes, removed asset IDs or
+other non-allowlisted data changes remain on the watch issue checklist
+fallback rather than being auto-bumped. If the App is not
 configured, the job fails closed; the existing tracking issue is still
 created/updated as the manual fallback for both ineligible and failed
 auto-bump cases. Preferred setup: set the App secrets in the
@@ -580,17 +592,27 @@ pinned asset's current version (the maximum must equal `version`), and an
 optional `asset_version_map_constant` (for example RHVoice's
 `RHVOICE_VOICE_ASSET_VERSIONS`) names the metadata dict mapping each asset ID
 to its pinned per-asset version; auto-bump rewrites that map, the allowlist
-`asset_versions`, and `RHVOICE_VOICE_ASSET_VERSION` (maximum active snapshot
-version) from the verified lock after pinning. A missing or malformed config, an
-unlisted data entry, or an added/removed asset outside the allowlist fails
-closed (`allowlist-error`, `data-entry-not-allowlisted`,
+`asset_versions`/`asset_ids`, and `RHVOICE_VOICE_ASSET_VERSION` (maximum
+active snapshot version) from the verified lock after pinning. An optional
+`new_asset_policy` object (`id_pattern`, initial `asset_version`, plus
+optional `asset_id_prefix`, `install_path_prefix`, `kind`, `language`,
+`requires`, `voice_list_constant` and `license_map_constant`; requires
+`asset_version_map_constant` and `asset_versions`) explicitly enables adding
+new asset IDs during a snapshot rollover. Without it, new IDs fail closed; with
+it, the pinner validates the manifest ID/archive/version/metadata and the bump
+applies new voice entries to the configured metadata constants. A missing or
+malformed config, an unlisted data entry, or an added/removed asset outside the
+allowlist fails closed (`allowlist-error`, `data-entry-not-allowlisted`,
 `archive-not-allowlisted`, `new-or-ambiguous-asset-id`,
+`new-asset-not-allowlisted`, `new-asset-initial-version`,
 `non-bump-asset-version`, `incomplete-asset-diff`,
 `unexpected-asset-url`, etc.) and falls back to the manual watch issue. In
 `asset_id` mode the pinner accepts per-asset `asset_version` values for mixed
 immutable snapshots (for example a single updated model alongside unchanged
-archives, or RHVoice `voicepacks-v2`: `rhvoice-voice-aleksandr-hq` `1.1.0`
-while the language pack and other 17 voices stay `1.0.0`).
+archives, or RHVoice `voicepacks-v3`: `rhvoice-voice-aleksandr-hq` `1.1.0`
+while the language pack and the other 22 voices stay `1.0.0`, including the
+five newly auto-included voices `dasha-rus`, `lyudmila-rus`, `michal-rus`,
+`ryhor-rus` and `seva`).
 
 ### Triage procedure
 
@@ -661,7 +683,7 @@ The legacy full-run description below remains the reference checklist for
 1. **`verify-lock` (secret-free, `contents: read`):** checks out the exact
    commit, validates `plugins/upstreams.lock.json` with
    `scripts/plugin_upstreams.py validate --require-pinned` (25 entries, 5
-   inputs, 72 expected outputs, 0 `needs_pin`) plus the `piper-streaming`,
+   inputs, 77 expected outputs, 0 `needs_pin`) plus the `piper-streaming`,
    `granit`, `lumen`, `vesper`, `zarya`, `kadet`, `largo`, `tremola` and
    `newfon` build-revision lock cross-checks, and checks that every frozen
    legacy schema-1 asset on the fixed release (v1 `plugin-index.json`/`.sig` and
@@ -694,7 +716,7 @@ The legacy full-run description below remains the reference checklist for
    bundles, sidecars and audit reports are uploaded as artifacts; no signing
    key reaches this stage.
 3. **`build-data-and-catalog` (secret-free):** resolves the pinned data inputs
-   (RHVoice `voicepacks-v2` language + 18 voice assets with per-asset versions
+   (RHVoice `voicepacks-v3` language + 23 voice assets with per-asset versions
    verified and deterministically repacked by `build_rhvoice_voice_assets.py`,
    classic
    eSpeak `voicepacks-v1` data verified and deterministically repacked by
@@ -961,7 +983,7 @@ As of 2026-12-23, the tree includes the 2.8 implementation: digest-pinned
 Debian 11 (glibc 2.31) container builds and builder-image lock, native
 `$ORIGIN/lib` bundles, `scripts/elf_audit.py`, host-requirements sidecars,
 deterministic archives, real fully pinned upstream lock entries (now 25
-entries, 5 inputs, 72 expected outputs, 0 `needs_pin`),
+entries, 5 inputs, 77 expected outputs, 0 `needs_pin`),
 `pin_plugin_inputs.py`/`resolve_plugin_inputs.py`, host-compatible selection,
 the CLI install/filter/asset-view flow, and the five-stage
 `plugin-catalog-publish.yml` with `contrib/build/smoke-images.lock`, the
@@ -1046,7 +1068,7 @@ Verified on GitHub-hosted runners (2026-12-24):
   `espeak-data`, `piper-models`, `piper-streaming-source`,
   `piper-streaming-models`), legacy recipes/builders/installers and
   dual-accept fixtures were removed; `plugins/upstreams.lock.json` now has 25
-  entries, 5 inputs, 72 expected outputs, 0 `needs_pin`. `espeak-ng` stays
+  entries, 5 inputs, 77 expected outputs, 0 `needs_pin`. `espeak-ng` stays
   in-repo as the default engine. The cleanup does not change the desired
   published catalog state (`plugin_catalog_plan.py` reports
   `has_changes=false` against the current catalog) and no publish was

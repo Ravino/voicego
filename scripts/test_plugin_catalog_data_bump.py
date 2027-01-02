@@ -197,15 +197,19 @@ class DataBumpTest(unittest.TestCase):
             self.assertEqual(cfg["asset_mode"], "asset_id")
             self.assertEqual(cfg["allow_release_change"], True)
         rhvoice_allow = allowlist["rhvoice"]
-        self.assertEqual(rhvoice_allow["tag"], "voicepacks-v2")
+        self.assertEqual(rhvoice_allow["tag"], "voicepacks-v3")
         self.assertEqual(rhvoice_allow["version"], "1.1.0")
+        policy = rhvoice_allow["new_asset_policy"]
+        self.assertEqual(policy["asset_version"], "1.0.0")
+        self.assertEqual(policy["voice_list_constant"], "RHVOICE_RUSSIAN_VOICES")
+        self.assertEqual(policy["license_map_constant"], "RHVOICE_VOICE_LICENSES")
         self.assertEqual(
             rhvoice_allow["asset_version_map_constant"],
             "RHVOICE_VOICE_ASSET_VERSIONS",
         )
         self.assertEqual(rhvoice_allow["asset_versions"]["rhvoice-voice-aleksandr-hq"], "1.1.0")
         self.assertEqual(rhvoice_allow["asset_versions"]["rhvoice-lang-ru"], "1.0.0")
-        self.assertEqual(len(rhvoice_allow["asset_versions"]), 19)
+        self.assertEqual(len(rhvoice_allow["asset_versions"]), 24)
         rhvoice_cfg = pinner._engine_config("rhvoice", ALLOWLIST_PATH)
         self.assertEqual(
             rhvoice_cfg["asset_version_map_constant"],
@@ -719,10 +723,11 @@ def rhvoice_old_archive(asset_id: str) -> str:
 def rhvoice_report(
     entry: dict,
     *,
-    locked_ref: str = "voicepacks-v2",
-    observed_ref: str = "voicepacks-v3",
+    locked_ref: str = "voicepacks-v3",
+    observed_ref: str = "voicepacks-v4",
     removed: list[str],
     mutated: list[str],
+    added: list[str] | None = None,
 ) -> dict:
     return {
         "schema_version": 1,
@@ -739,7 +744,7 @@ def rhvoice_report(
                 "observed_ref": observed_ref,
                 "observed_commit": "a" * 40,
                 "changed": True,
-                "assets_added": [],
+                "assets_added": list(added or []),
                 "assets_removed": removed,
                 "assets_changed": mutated,
             }
@@ -754,6 +759,7 @@ def write_rhvoice_snapshot(
     tag: str,
     changed: dict[str, str],
     old_payloads: dict[str, bytes] | None = None,
+    new_assets: dict[str, dict[str, str]] | None = None,
 ) -> tuple[dict[str, tuple[str, str, int]], dict[str, bytes]]:
     release.mkdir(parents=True, exist_ok=True)
     payloads = dict(old_payloads or {})
@@ -775,16 +781,30 @@ def write_rhvoice_snapshot(
             f"{sha}  {archive}\n", encoding="ascii"
         )
         meta[asset_id] = (archive, sha, len(data))
-        assets.append(
-            {
-                "id": asset_id,
-                "asset_id": asset_id,
-                "asset_version": version,
-                "archive": archive,
-                "sha256": sha,
-                "size": len(data),
-            }
-        )
+        manifest_asset = {
+            "id": asset_id,
+            "asset_id": asset_id,
+            "asset_version": version,
+            "archive": archive,
+            "sha256": sha,
+            "size": len(data),
+        }
+        if new_assets and asset_id in new_assets:
+            info = new_assets[asset_id]
+            slug = info["slug"]
+            manifest_asset.update(
+                {
+                    "kind": "voice",
+                    "install_path": f"voices/{slug}",
+                    "language": "ru",
+                    "requires": ["rhvoice-lang-ru"],
+                    "voice": info["voice"],
+                    "license": info["license"],
+                    "license_class": info["license_class"],
+                    "license_url": info["license_url"],
+                }
+            )
+        assets.append(manifest_asset)
         parts = tuple(int(p) for p in version.split("."))
         max_version = max(max_version, parts)
     manifest = {
@@ -816,10 +836,22 @@ class SnapshotRolloverTest(unittest.TestCase):
         self.assertEqual(len(plan["bumps"]), 1)
         item = plan["bumps"][0]
         self.assertEqual(item["engine"], "rhvoice")
-        self.assertEqual(item["old_ref"], "voicepacks-v2")
-        self.assertEqual(item["new_ref"], "voicepacks-v3")
+        self.assertEqual(item["old_ref"], "voicepacks-v3")
+        self.assertEqual(item["new_ref"], "voicepacks-v4")
         self.assertTrue(item["infer_asset_version"])
         self.assertEqual(item["asset_version"], "1.2.0")
+
+        # A pure snapshot rollover with URL mutations and hidden new voice
+        # assets (no removed/replaced archives) is eligible; the pinner
+        # verifies additions against new_asset_policy.
+        url_only = rhvoice_report(entry, removed=[], mutated=archives)
+        plan = bump.analyze(report=url_only, lock=lock, repo=REPO_ROOT)
+        self.assertTrue(plan["eligible"], plan["reasons"])
+        item = plan["bumps"][0]
+        self.assertEqual(item["old_ref"], "voicepacks-v3")
+        self.assertEqual(item["new_ref"], "voicepacks-v4")
+        self.assertTrue(item["infer_asset_version"])
+        self.assertEqual(item["asset_version"], "1.1.0")
 
     def test_snapshot_rollover_apply_updates_urls_mixed_versions_and_metadata(self) -> None:
         with tempfile.TemporaryDirectory(
@@ -836,7 +868,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             entry = entry_by_id(lock, "rhvoice-voice-packs")
             old_release = root / "old-release"
             old_meta, old_payloads = write_rhvoice_snapshot(
-                old_release, asset_ids, tag="voicepacks-v2", changed={}
+                old_release, asset_ids, tag="voicepacks-v3", changed={}
             )
             by_id = {art["id"]: art for art in entry["expected_artifacts"]}
             self.assertEqual(sorted(by_id), asset_ids)
@@ -848,12 +880,12 @@ class SnapshotRolloverTest(unittest.TestCase):
                         "sha256": sha,
                         "size": size,
                         "url": "https://github.com/Ravino/voicego-engine-rhvoice/"
-                        f"releases/download/voicepacks-v2/{archive}",
+                        f"releases/download/voicepacks-v3/{archive}",
                     }
                 )
-            entry["ref"] = "voicepacks-v2"
+            entry["ref"] = "voicepacks-v3"
             entry["source_url"] = (
-                "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2"
+                "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3"
             )
             lock_path.write_text(
                 json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -873,7 +905,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             write_rhvoice_snapshot(
                 new_release,
                 asset_ids,
-                tag="voicepacks-v3",
+                tag="voicepacks-v4",
                 changed={"rhvoice-voice-aleksandr-hq": "1.2.0"},
                 old_payloads=old_payloads,
             )
@@ -895,10 +927,10 @@ class SnapshotRolloverTest(unittest.TestCase):
             updated = json.loads(lock_path.read_text(encoding="utf-8"))
             self.assertEqual(pu.validate_lock(updated), [])
             new_entry = entry_by_id(updated, "rhvoice-voice-packs")
-            self.assertEqual(new_entry["ref"], "voicepacks-v3")
+            self.assertEqual(new_entry["ref"], "voicepacks-v4")
             self.assertEqual(
                 new_entry["source_url"],
-                "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3",
+                "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v4",
             )
             new_by_id = {art["id"]: art for art in new_entry["expected_artifacts"]}
             for asset_id in asset_ids:
@@ -906,7 +938,7 @@ class SnapshotRolloverTest(unittest.TestCase):
                 self.assertTrue(
                     art["url"].startswith(
                         "https://github.com/Ravino/voicego-engine-rhvoice/"
-                        "releases/download/voicepacks-v3/"
+                        "releases/download/voicepacks-v4/"
                     )
                 )
                 if asset_id == "rhvoice-voice-aleksandr-hq":
@@ -922,9 +954,9 @@ class SnapshotRolloverTest(unittest.TestCase):
                     self.assertEqual(art["sha256"], old_meta[asset_id][1])
                     self.assertEqual(art["size"], old_meta[asset_id][2])
             meta_text = metadata_path.read_text(encoding="utf-8")
-            self.assertIn('RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v3"', meta_text)
+            self.assertIn('RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v4"', meta_text)
             self.assertIn(
-                'RHVOICE_VOICE_SOURCE_URL = "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3"',
+                'RHVOICE_VOICE_SOURCE_URL = "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v4"',
                 meta_text,
             )
             self.assertIn('RHVOICE_VOICE_ASSET_VERSION = "1.2.0"', meta_text)
@@ -932,7 +964,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             self.assertIn('"rhvoice-lang-ru": "1.0.0"', meta_text)
             compile(meta_text, str(metadata_path), "exec")
             allow = json.loads(allowlist_path.read_text(encoding="utf-8"))
-            self.assertEqual(allow["engines"]["rhvoice"]["tag"], "voicepacks-v3")
+            self.assertEqual(allow["engines"]["rhvoice"]["tag"], "voicepacks-v4")
             self.assertEqual(allow["engines"]["rhvoice"]["version"], "1.2.0")
             self.assertEqual(
                 allow["engines"]["rhvoice"]["asset_versions"]["rhvoice-voice-aleksandr-hq"],
@@ -1007,7 +1039,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             entry_doc = entry_by_id(lock_doc, "rhvoice-voice-packs")
             old_release = root / "old-release"
             old_meta, old_payloads = write_rhvoice_snapshot(
-                old_release, asset_ids, tag="voicepacks-v2", changed={}
+                old_release, asset_ids, tag="voicepacks-v3", changed={}
             )
             by_id = {art["id"]: art for art in entry_doc["expected_artifacts"]}
             for asset_id in asset_ids:
@@ -1018,7 +1050,7 @@ class SnapshotRolloverTest(unittest.TestCase):
                         "sha256": sha,
                         "size": size,
                         "url": "https://github.com/Ravino/voicego-engine-rhvoice/"
-                        f"releases/download/voicepacks-v2/{archive}",
+                        f"releases/download/voicepacks-v3/{archive}",
                     }
                 )
             lock_path.write_text(
@@ -1030,7 +1062,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             write_rhvoice_snapshot(
                 tampered,
                 asset_ids,
-                tag="voicepacks-v3",
+                tag="voicepacks-v4",
                 changed={"rhvoice-voice-aleksandr-hq": "1.2.0"},
                 old_payloads=mutated_payloads,
             )
@@ -1042,7 +1074,7 @@ class SnapshotRolloverTest(unittest.TestCase):
                     "--engine",
                     "rhvoice",
                     "--tag",
-                    "voicepacks-v3",
+                    "voicepacks-v4",
                     "--lock",
                     str(lock_path),
                     "--allowlist",
@@ -1062,7 +1094,7 @@ class SnapshotRolloverTest(unittest.TestCase):
             write_rhvoice_snapshot(
                 regressed,
                 asset_ids,
-                tag="voicepacks-v3",
+                tag="voicepacks-v4",
                 changed={"rhvoice-voice-aleksandr-hq": "1.0.5"},
                 old_payloads=old_payloads,
             )
@@ -1083,7 +1115,7 @@ class SnapshotRolloverTest(unittest.TestCase):
                     "--engine",
                     "rhvoice",
                     "--tag",
-                    "voicepacks-v3",
+                    "voicepacks-v4",
                     "--lock",
                     str(lock_path),
                     "--allowlist",
@@ -1098,6 +1130,310 @@ class SnapshotRolloverTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("newer asset version", proc.stderr)
+
+
+class NewVoiceSnapshotTest(unittest.TestCase):
+    NEW_ID = "rhvoice-voice-test-rus"
+    NEW_META = {
+        "slug": "test-rus",
+        "voice": "Test-Rus",
+        "license": "CC-BY-SA-4.0",
+        "license_class": "free",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    }
+
+    def _prepare_v3_repo(self, root: Path) -> tuple[Path, Path, Path, Path, dict, dict, dict]:
+        repo = prepare_repo(root)
+        lock_path = repo / "plugins" / "upstreams.lock.json"
+        allowlist_path = repo / "configs" / "data-auto-bump-allowlist.json"
+        metadata_path = repo / "scripts" / "plugin_catalog_metadata.py"
+        cfg = pinner._engine_config("rhvoice", allowlist_path)
+        asset_ids = list(cfg["asset_ids"])
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        entry = entry_by_id(lock, "rhvoice-voice-packs")
+        old_release = root / "old-release"
+        old_meta, old_payloads = write_rhvoice_snapshot(
+            old_release, asset_ids, tag="voicepacks-v3", changed={}
+        )
+        by_id = {art["id"]: art for art in entry["expected_artifacts"]}
+        for asset_id in asset_ids:
+            archive, sha, size = old_meta[asset_id]
+            by_id[asset_id].update(
+                {
+                    "archive": archive,
+                    "sha256": sha,
+                    "size": size,
+                    "url": "https://github.com/Ravino/voicego-engine-rhvoice/"
+                    f"releases/download/voicepacks-v3/{archive}",
+                }
+            )
+        entry["ref"] = "voicepacks-v3"
+        entry["source_url"] = (
+            "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3"
+        )
+        lock_path.write_text(
+            json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return repo, lock_path, allowlist_path, metadata_path, entry, old_meta, old_payloads
+
+    def test_v4_new_voice_url_mutation_and_mixed_versions_apply(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="rhvoice-v4-new-", dir=str(vg_tmp.tmp_root())
+        ) as tmp:
+            root = Path(tmp)
+            (
+                repo,
+                lock_path,
+                allowlist_path,
+                metadata_path,
+                old_entry,
+                old_meta,
+                old_payloads,
+            ) = self._prepare_v3_repo(root)
+            asset_ids = sorted(old_meta)
+            removed = [old_meta["rhvoice-voice-aleksandr-hq"][0]]
+            mutated = sorted(
+                old_meta[asset_id][0]
+                for asset_id in asset_ids
+                if asset_id != "rhvoice-voice-aleksandr-hq"
+            )
+            report = rhvoice_report(old_entry, removed=removed, mutated=mutated)
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            plan = bump.analyze(report=report, lock=lock, repo=repo)
+            self.assertTrue(plan["eligible"], plan["reasons"])
+            item = plan["bumps"][0]
+            self.assertEqual(item["new_ref"], "voicepacks-v4")
+            self.assertTrue(item["infer_asset_version"])
+            self.assertEqual(item["metadata_constants"]["asset_version"], "RHVOICE_VOICE_ASSET_VERSION")
+
+            new_release = root / "new-release"
+            write_rhvoice_snapshot(
+                new_release,
+                asset_ids + [self.NEW_ID],
+                tag="voicepacks-v4",
+                changed={"rhvoice-voice-aleksandr-hq": "1.2.0"},
+                old_payloads=old_payloads,
+                new_assets={self.NEW_ID: dict(self.NEW_META)},
+            )
+            dry = bump.apply_bump(
+                bump=item, repo=repo, dry_run=True, release_dir=new_release
+            )
+            self.assertNotIn("--version", dry["pin_command"])
+            summary = bump.apply_bump(
+                bump=item, repo=repo, dry_run=False, release_dir=new_release
+            )
+            self.assertEqual(summary["asset_version"], "1.2.0")
+            self.assertEqual(summary["new_asset_ids"], [self.NEW_ID])
+            updated = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertEqual(pu.validate_lock(updated), [])
+            new_entry = entry_by_id(updated, "rhvoice-voice-packs")
+            self.assertEqual(new_entry["ref"], "voicepacks-v4")
+            artifacts = {art["id"]: art for art in new_entry["expected_artifacts"]}
+            self.assertEqual(len(artifacts), 25)
+            new_art = artifacts[self.NEW_ID]
+            self.assertEqual(new_art["archive"], f"{self.NEW_ID}-1.0.0.tar.gz")
+            self.assertEqual(
+                new_art["url"],
+                "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/"
+                f"voicepacks-v4/{self.NEW_ID}-1.0.0.tar.gz",
+            )
+            self.assertEqual(
+                new_art["sha256"],
+                sha256_bytes((new_release / new_art["archive"]).read_bytes()),
+            )
+            self.assertEqual(
+                artifacts["rhvoice-voice-aleksandr-hq"]["archive"],
+                "rhvoice-voice-aleksandr-hq-1.2.0.tar.gz",
+            )
+            self.assertTrue(
+                artifacts["rhvoice-voice-irina"]["url"].endswith(
+                    "/voicepacks-v4/rhvoice-voice-irina-1.0.0.tar.gz"
+                )
+            )
+            meta_text = metadata_path.read_text(encoding="utf-8")
+            compile(meta_text, str(metadata_path), "exec")
+            self.assertIn('RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v4"', meta_text)
+            self.assertIn('RHVOICE_VOICE_ASSET_VERSION = "1.2.0"', meta_text)
+            self.assertIn(f'"{self.NEW_ID}": "1.0.0"', meta_text)
+            self.assertIn('("test-rus", "Test-Rus")', meta_text)
+            self.assertIn('"test-rus": {', meta_text)
+            self.assertIn('"license": "CC-BY-SA-4.0"', meta_text)
+            allow = json.loads(allowlist_path.read_text(encoding="utf-8"))
+            rh = allow["engines"]["rhvoice"]
+            self.assertEqual(rh["tag"], "voicepacks-v4")
+            self.assertEqual(rh["version"], "1.2.0")
+            self.assertIn(self.NEW_ID, rh["asset_ids"])
+            self.assertEqual(rh["asset_ids"], sorted(rh["asset_ids"]))
+            self.assertEqual(rh["asset_versions"][self.NEW_ID], "1.0.0")
+            self.assertEqual(rh["asset_versions"]["rhvoice-voice-aleksandr-hq"], "1.2.0")
+            self.assertEqual(len(rh["asset_ids"]), 25)
+
+    def test_v4_explicit_added_and_mutated_report_is_eligible(self) -> None:
+        lock = load_lock()
+        entry = entry_by_id(lock, "rhvoice-voice-packs")
+        archives = sorted(art["archive"] for art in entry["expected_artifacts"])
+        old_ahq = "rhvoice-voice-aleksandr-hq-1.1.0.tar.gz"
+        self.assertIn(old_ahq, archives)
+        report = rhvoice_report(
+            entry,
+            added=[
+                "rhvoice-voice-aleksandr-hq-1.2.0.tar.gz",
+                f"{self.NEW_ID}-1.0.0.tar.gz",
+            ],
+            removed=[old_ahq],
+            mutated=[name for name in archives if name != old_ahq],
+        )
+        plan = bump.analyze(report=report, lock=lock, repo=REPO_ROOT)
+        self.assertTrue(plan["eligible"], plan["reasons"])
+        item = plan["bumps"][0]
+        self.assertFalse(item["infer_asset_version"])
+        self.assertEqual(item["asset_version"], "1.2.0")
+        summary = bump.apply_bump(
+            bump=item,
+            repo=REPO_ROOT,
+            dry_run=True,
+            allowlist_path=ALLOWLIST_PATH,
+        )
+        self.assertIn("--version", summary["pin_command"])
+        self.assertIn("1.2.0", summary["pin_command"])
+
+        bad = copy.deepcopy(report)
+        bad["entries"][0]["assets_added"] = [
+            "rhvoice-voice--bad-1.0.0.tar.gz"
+        ]
+        result = bump.analyze(report=bad, lock=lock, repo=REPO_ROOT)
+        self.assertFalse(result["eligible"])
+        self.assertTrue(
+            any("new-asset-not-allowlisted" in r for r in result["reasons"]),
+            result["reasons"],
+        )
+        bad_version = copy.deepcopy(report)
+        bad_version["entries"][0]["assets_added"] = [
+            f"{self.NEW_ID}-1.1.0.tar.gz"
+        ]
+        result = bump.analyze(report=bad_version, lock=lock, repo=REPO_ROOT)
+        self.assertFalse(result["eligible"])
+        self.assertTrue(
+            any("new-asset-initial-version" in r for r in result["reasons"]),
+            result["reasons"],
+        )
+
+    def test_pinner_fail_closed_for_malformed_new_asset_and_fresh_policy(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="rhvoice-v4-fail-", dir=str(vg_tmp.tmp_root())
+        ) as tmp:
+            root = Path(tmp)
+            cfg = pinner._engine_config("rhvoice", ALLOWLIST_PATH)
+            asset_ids = list(cfg["asset_ids"])
+
+            def release(name: str, version: str, meta: dict[str, str]):
+                path = root / name
+                write_rhvoice_snapshot(
+                    path,
+                    asset_ids + [self.NEW_ID],
+                    tag="voicepacks-v4",
+                    changed={"rhvoice-voice-aleksandr-hq": version},
+                    new_assets={self.NEW_ID: meta},
+                )
+                return path
+
+            # New asset must start at the allowlisted initial version.
+            bad_version = release("bad-version", "1.2.0", dict(self.NEW_META))
+            component = bad_version / "voicepacks-manifest.json"
+            manifest = json.loads(component.read_text(encoding="utf-8"))
+            for asset in manifest["assets"]:
+                if asset["asset_id"] == self.NEW_ID:
+                    asset["asset_version"] = "1.1.0"
+                    asset["archive"] = f"{self.NEW_ID}-1.1.0.tar.gz"
+            component.write_text(json.dumps(manifest), encoding="utf-8")
+            old_archive = bad_version / f"{self.NEW_ID}-1.0.0.tar.gz"
+            new_archive = bad_version / f"{self.NEW_ID}-1.1.0.tar.gz"
+            old_archive.rename(new_archive)
+            old_sidecar = bad_version / (old_archive.name + ".sha256")
+            if old_sidecar.exists():
+                old_sidecar.unlink()
+            (bad_version / (new_archive.name + ".sha256")).write_text(
+                f"{sha256_bytes(new_archive.read_bytes())}  {new_archive.name}\n",
+                encoding="ascii",
+            )
+            with self.assertRaisesRegex(pinner.PinError, "allowlisted initial version"):
+                pinner.build_entry(
+                    "rhvoice",
+                    bad_version,
+                    "voicepacks-v4",
+                    "1.2.0",
+                    allowlist_path=ALLOWLIST_PATH,
+                    expected_asset_ids=asset_ids,
+                )
+
+            bad_license = release(
+                "bad-license",
+                "1.2.0",
+                {**self.NEW_META, "license_class": "proprietary"},
+            )
+            with self.assertRaisesRegex(pinner.PinError, "license_class"):
+                pinner.build_entry(
+                    "rhvoice",
+                    bad_license,
+                    "voicepacks-v4",
+                    "1.2.0",
+                    allowlist_path=ALLOWLIST_PATH,
+                    expected_asset_ids=asset_ids,
+                )
+
+            bad_profile = release(
+                "bad-profile",
+                "1.2.0",
+                {**self.NEW_META, "voice": "bad\nprofile"},
+            )
+            with self.assertRaisesRegex(pinner.PinError, "voice profile"):
+                pinner.build_entry(
+                    "rhvoice",
+                    bad_profile,
+                    "voicepacks-v4",
+                    "1.2.0",
+                    allowlist_path=ALLOWLIST_PATH,
+                    expected_asset_ids=asset_ids,
+                )
+
+            bad_id_path = root / "bad-id"
+            bad_asset_id = "rhvoice-voice--bad"
+            write_rhvoice_snapshot(
+                bad_id_path,
+                asset_ids + [bad_asset_id],
+                tag="voicepacks-v4",
+                changed={},
+                new_assets={
+                    bad_asset_id: {**self.NEW_META, "slug": "-bad", "voice": "Bad"}
+                },
+            )
+            with self.assertRaisesRegex(pinner.PinError, "not allowlisted by new_asset_policy"):
+                pinner.build_entry(
+                    "rhvoice",
+                    bad_id_path,
+                    "voicepacks-v4",
+                    "1.1.0",
+                    allowlist_path=ALLOWLIST_PATH,
+                    expected_asset_ids=asset_ids,
+                )
+
+            # A removed pinned asset ID fails closed.
+            missing = root / "missing"
+            write_rhvoice_snapshot(
+                missing,
+                [aid for aid in asset_ids if aid != "rhvoice-voice-anna"],
+                tag="voicepacks-v4",
+                changed={},
+            )
+            with self.assertRaisesRegex(pinner.PinError, "missing allowlisted"):
+                pinner.build_entry(
+                    "rhvoice",
+                    missing,
+                    "voicepacks-v4",
+                    "1.1.0",
+                    allowlist_path=ALLOWLIST_PATH,
+                    expected_asset_ids=asset_ids,
+                )
 
 
 class ExternalEntriesTest(unittest.TestCase):

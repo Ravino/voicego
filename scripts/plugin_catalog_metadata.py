@@ -576,11 +576,16 @@ RHVOICE_RUSSIAN_VOICES: list[tuple[str, str]] = [
     ("anna", "Anna"),
     ("arina", "Arina"),
     ("artemiy", "Artemiy"),
+    ("dasha-rus", "Dasha-Rus"),
     ("elena", "Elena"),
     ("evgeniy-rus", "Evgeniy-Rus"),
     ("irina", "Irina"),
+    ("lyudmila-rus", "Lyudmila-Rus"),
+    ("michal-rus", "Michal-Rus"),
     ("mikhail", "Mikhail"),
     ("pavel", "Pavel"),
+    ("ryhor-rus", "Ryhor-Rus"),
+    ("seva", "Seva"),
     ("tatiana", "Tatiana"),
     ("timofey", "Timofey"),
     ("umka", "Umka"),
@@ -597,9 +602,19 @@ _CC_BY_NC_ND_4 = {
     "license_class": "nonfree",
     "license_url": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
 }
+_CC_BY_NC_SA_4 = {
+    "license": "CC-BY-NC-SA-4.0",
+    "license_class": "nonfree",
+    "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+}
 RHVOICE_VOICE_LICENSES: dict[str, dict[str, str]] = {
     "irina": dict(_CC_BY_NC_ND_4),
     "aleksandr-hq": {
+        "license": "CC-BY-SA-4.0",
+        "license_class": "free",
+        "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    },
+    "dasha-rus": {
         "license": "CC-BY-SA-4.0",
         "license_class": "free",
         "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
@@ -609,6 +624,10 @@ RHVOICE_VOICE_LICENSES: dict[str, dict[str, str]] = {
         "license_class": "free",
         "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
     },
+    "lyudmila-rus": dict(_CC_BY_NC_SA_4),
+    "michal-rus": dict(_CC_BY_NC_SA_4),
+    "ryhor-rus": dict(_CC_BY_NC_SA_4),
+    "seva": dict(_CC_BY_NC_ND_4),
     **{
         slug: dict(_CC_BY_NC_ND_4)
         for slug in (
@@ -909,9 +928,9 @@ TREMOLA_VOICE_REQUIREMENT_ID = "tremola_voices"
 # catalog asset templates for these engines move to these constants in the
 # migration phases; the watch auto-bump updates the source/version values.
 RHVOICE_VOICE_SOURCE_URL = (
-    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2"
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3"
 )
-RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v2"
+RHVOICE_VOICE_SOURCE_REVISION = "voicepacks-v3"
 RHVOICE_VOICE_DATA_BUILD_RECIPE = "rhvoice-voice-pack-release-v1"
 # Snapshot active (maximum) asset version from the immutable voicepacks-vN
 # release; individual assets keep their own versions across snapshots.
@@ -923,11 +942,16 @@ RHVOICE_VOICE_ASSET_VERSIONS: dict[str, str] = {
     "rhvoice-voice-anna": "1.0.0",
     "rhvoice-voice-arina": "1.0.0",
     "rhvoice-voice-artemiy": "1.0.0",
+    "rhvoice-voice-dasha-rus": "1.0.0",
     "rhvoice-voice-elena": "1.0.0",
     "rhvoice-voice-evgeniy-rus": "1.0.0",
     "rhvoice-voice-irina": "1.0.0",
+    "rhvoice-voice-lyudmila-rus": "1.0.0",
+    "rhvoice-voice-michal-rus": "1.0.0",
     "rhvoice-voice-mikhail": "1.0.0",
     "rhvoice-voice-pavel": "1.0.0",
+    "rhvoice-voice-ryhor-rus": "1.0.0",
+    "rhvoice-voice-seva": "1.0.0",
     "rhvoice-voice-tatiana": "1.0.0",
     "rhvoice-voice-timofey": "1.0.0",
     "rhvoice-voice-umka": "1.0.0",

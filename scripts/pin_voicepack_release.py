@@ -181,6 +181,17 @@ ALLOWLIST_SCHEMA_VERSION = 1
 ALLOWLIST_ENGINE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 ALLOWLIST_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ALLOWLIST_METADATA_KEYS = ("source_url", "source_revision", "build_recipe", "asset_version")
+NEW_ASSET_POLICY_KEYS = {
+    "id_pattern",
+    "asset_version",
+    "asset_id_prefix",
+    "install_path_prefix",
+    "kind",
+    "language",
+    "requires",
+    "voice_list_constant",
+    "license_map_constant",
+}
 
 
 def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
@@ -205,7 +216,7 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
         "entry_id", "engine_lock_entry", "repo", "recipe", "asset_ids",
         "asset_version_map_constant", "asset_versions", "archive_patterns",
         "metadata_constants", "allow_release_change", "license", "notes",
-        "tag", "version",
+        "tag", "version", "new_asset_policy",
     }
     result: dict[str, dict[str, Any]] = {}
     for engine, raw in sorted(engines.items()):
@@ -265,6 +276,77 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
                 raise PinError(
                     f"{where}.version: must match the maximum asset_versions value"
                 )
+        new_asset_policy = raw.get("new_asset_policy")
+        if new_asset_policy is not None:
+            if not isinstance(new_asset_policy, dict):
+                raise PinError(f"{where}.new_asset_policy: must be an object")
+            unknown_policy = sorted(set(new_asset_policy) - NEW_ASSET_POLICY_KEYS)
+            if unknown_policy:
+                raise PinError(
+                    f"{where}.new_asset_policy: unknown field {unknown_policy[0]!r}"
+                )
+            for required in ("id_pattern", "asset_version"):
+                if not isinstance(new_asset_policy.get(required), str) or not new_asset_policy[required]:
+                    raise PinError(
+                        f"{where}.new_asset_policy.{required}: must be a non-empty string"
+                    )
+            try:
+                pattern = re.compile(new_asset_policy["id_pattern"])
+            except re.error as exc:
+                raise PinError(
+                    f"{where}.new_asset_policy.id_pattern: invalid regex: {exc}"
+                ) from exc
+            if pattern.match("") is not None:
+                raise PinError(
+                    f"{where}.new_asset_policy.id_pattern: pattern must not match empty"
+                )
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", new_asset_policy["asset_version"]):
+                raise PinError(
+                    f"{where}.new_asset_policy.asset_version: invalid semantic version"
+                )
+            for optional in (
+                "asset_id_prefix",
+                "install_path_prefix",
+                "kind",
+                "language",
+            ):
+                if optional in new_asset_policy and (
+                    not isinstance(new_asset_policy[optional], str)
+                    or not new_asset_policy[optional]
+                ):
+                    raise PinError(
+                        f"{where}.new_asset_policy.{optional}: must be a non-empty string"
+                    )
+            requires = new_asset_policy.get("requires")
+            if requires is not None:
+                if (
+                    not isinstance(requires, list)
+                    or any(not isinstance(item, str) or not item for item in requires)
+                    or requires != sorted(set(requires))
+                ):
+                    raise PinError(
+                        f"{where}.new_asset_policy.requires: must be a sorted list of unique strings"
+                    )
+            for optional in ("voice_list_constant", "license_map_constant"):
+                if optional in new_asset_policy and (
+                    not isinstance(new_asset_policy[optional], str)
+                    or not ALLOWLIST_IDENT_RE.match(new_asset_policy[optional])
+                ):
+                    raise PinError(
+                        f"{where}.new_asset_policy.{optional}: invalid identifier"
+                    )
+            if (
+                "voice_list_constant" in new_asset_policy
+            ) != ("license_map_constant" in new_asset_policy):
+                raise PinError(
+                    f"{where}.new_asset_policy: voice_list_constant and "
+                    "license_map_constant must be set together"
+                )
+            if "asset_version_map_constant" not in raw or asset_versions is None:
+                raise PinError(
+                    f"{where}.new_asset_policy: requires asset_version_map_constant "
+                    "and asset_versions"
+                )
         if not isinstance(raw.get("allow_release_change", False), bool):
             raise PinError(f"{where}.allow_release_change: must be a boolean")
         constants = raw.get("metadata_constants")
@@ -298,6 +380,10 @@ def load_allowlist(path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
         entry["metadata_constants"] = dict(constants)
         if asset_versions is not None:
             entry["asset_versions"] = dict(asset_versions)
+        if new_asset_policy is not None:
+            entry["new_asset_policy"] = dict(new_asset_policy)
+            if "requires" in new_asset_policy:
+                entry["new_asset_policy"]["requires"] = list(new_asset_policy["requires"])
         result[engine] = entry
     return result
 
@@ -353,6 +439,8 @@ def _engine_config(engine: str, allowlist_path: Optional[Path] = None) -> dict[s
             cfg["engine_lock_entry"] = allow["engine_lock_entry"]
         if "asset_version_map_constant" in allow:
             cfg["asset_version_map_constant"] = allow["asset_version_map_constant"]
+        if "new_asset_policy" in allow:
+            cfg["new_asset_policy"] = dict(allow["new_asset_policy"])
     else:
         derived = [f"{engine}-voice-{pack}" for pack, _display in cfg["packs"]]
         cfg["asset_ids"] = sorted(derived)
@@ -484,6 +572,113 @@ def _release_assets(
     raise PinError(f"release manifest not found: {manifest_path}")
 
 
+_NEW_ASSET_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_NEW_ASSET_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+_LICENSE_CLASSES = ("free", "nonfree", "unknown")
+
+
+def _validate_new_asset(
+    asset: dict[str, Any],
+    asset_id: str,
+    asset_version: str,
+    archive: str,
+    cfg: dict[str, Any],
+) -> None:
+    policy = cfg.get("new_asset_policy")
+    if not isinstance(policy, dict):
+        raise PinError(
+            f"unexpected voice pack or asset id {asset_id!r}; "
+            "new asset IDs are not enabled in the allowlist"
+        )
+    if re.fullmatch(policy["id_pattern"], asset_id) is None:
+        raise PinError(
+            f"new asset id {asset_id!r} is not allowlisted by new_asset_policy"
+        )
+    if asset_version != policy["asset_version"]:
+        raise PinError(
+            f"new asset {asset_id!r} asset_version {asset_version!r} != "
+            f"allowlisted initial version {policy['asset_version']!r}"
+        )
+    patterns = []
+    for pattern in cfg.get("archive_patterns") or []:
+        try:
+            patterns.append(re.compile(pattern))
+        except re.error as exc:
+            raise PinError(f"invalid allowlist archive pattern: {exc}") from exc
+    if not any(pattern.fullmatch(archive) for pattern in patterns):
+        raise PinError(f"new archive {archive!r} is not allowlisted by archive_patterns")
+    if asset.get("id") != asset_id:
+        raise PinError(f"new asset {asset_id!r} manifest id {asset.get('id')!r} does not match asset_id")
+    kind = policy.get("kind")
+    if kind is not None and asset.get("kind") != kind:
+        raise PinError(
+            f"new asset {asset_id!r} kind {asset.get('kind')!r} != allowlisted {kind!r}"
+        )
+    language = policy.get("language")
+    if language is not None and asset.get("language") != language:
+        raise PinError(
+            f"new asset {asset_id!r} language {asset.get('language')!r} != allowlisted {language!r}"
+        )
+    prefix = policy.get("install_path_prefix")
+    if prefix is not None:
+        install_path = asset.get("install_path")
+        if not isinstance(install_path, str) or not install_path.startswith(prefix):
+            raise PinError(
+                f"new asset {asset_id!r} install_path {install_path!r} is not under {prefix!r}"
+            )
+        slug = install_path[len(prefix):]
+        if not _NEW_ASSET_SLUG_RE.fullmatch(slug):
+            raise PinError(f"new asset {asset_id!r} has invalid install slug {slug!r}")
+        id_prefix = policy.get("asset_id_prefix")
+        if id_prefix is not None and asset_id != id_prefix + slug:
+            raise PinError(
+                f"new asset id {asset_id!r} does not match {id_prefix!r} + slug {slug!r}"
+            )
+    requires = policy.get("requires")
+    if requires is not None:
+        got_requires = asset.get("requires")
+        if (
+            not isinstance(got_requires, list)
+            or any(not isinstance(item, str) for item in got_requires)
+            or sorted(got_requires) != requires
+        ):
+            raise PinError(
+                f"new asset {asset_id!r} requires {got_requires!r} != allowlisted {requires!r}"
+            )
+    if "voice_list_constant" in policy:
+        voice = asset.get("voice")
+        if not isinstance(voice, str) or _NEW_ASSET_PROFILE_RE.fullmatch(voice) is None:
+            raise PinError(f"new asset {asset_id!r} has invalid or missing voice profile {voice!r}")
+    if "license_map_constant" in policy:
+        license_name = asset.get("license")
+        license_class = asset.get("license_class")
+        license_url = asset.get("license_url")
+        if not isinstance(license_name, str) or not license_name.strip():
+            raise PinError(f"new asset {asset_id!r} has missing license metadata")
+        if any(ord(ch) < 32 for ch in license_name):
+            raise PinError(f"new asset {asset_id!r} has malformed license metadata")
+        if license_class not in _LICENSE_CLASSES:
+            raise PinError(
+                f"new asset {asset_id!r} license_class {license_class!r} is not allowlisted"
+            )
+        if not isinstance(license_url, str) or not license_url.startswith("https://"):
+            raise PinError(f"new asset {asset_id!r} has invalid license_url {license_url!r}")
+
+
+def release_manifest_assets(
+    engine: str,
+    release_dir: Path,
+    tag: str,
+    version: str,
+    *,
+    allowlist_path: Optional[Path] = None,
+    cfg: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Return the verified release manifest asset objects for *tag*."""
+    resolved = cfg if cfg is not None else _engine_config(engine, allowlist_path)
+    return _release_assets(engine, release_dir, tag, version, resolved)
+
+
 def build_entry(
     engine: str,
     release_dir: Path,
@@ -543,7 +738,8 @@ def build_entry(
         else:
             if not isinstance(asset_id, str) or not asset_id:
                 raise PinError("release manifest asset is missing asset_id")
-            if asset_id not in by_asset_id:
+            is_new_asset = asset_id not in by_asset_id
+            if is_new_asset and not isinstance(cfg.get("new_asset_policy"), dict):
                 raise PinError(f"unexpected voice pack or asset id {asset_id!r}")
             label = repr(asset_id)
         if asset_id in seen:
@@ -561,6 +757,8 @@ def build_entry(
         expected_archive = f"{asset_id}-{asset_version}.tar.gz"
         if archive != expected_archive:
             raise PinError(f"archive {archive!r} != expected {expected_archive!r}")
+        if mode != "voice_pack" and is_new_asset:
+            _validate_new_asset(asset, asset_id, asset_version, archive, cfg)
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
             raise PinError(f"invalid sha256 for {label}")
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
@@ -588,10 +786,20 @@ def build_entry(
                 "url": f"https://github.com/{cfg['repo']}/releases/download/{tag}/{archive}",
             }
         )
-    if sorted(seen) != expected_ids:
+    missing_ids = sorted(set(expected_ids) - set(seen))
+    if missing_ids:
         kind_label = "release packs" if mode == "voice_pack" else "release assets"
         raise PinError(
-            f"{kind_label} {sorted(seen)} != expected {expected_ids}"
+            f"{kind_label} {sorted(seen)} missing allowlisted {missing_ids}"
+        )
+    if mode == "voice_pack" and sorted(seen) != expected_ids:
+        raise PinError(
+            f"release packs {sorted(seen)} != expected {expected_ids}"
+        )
+    unexpected_new = sorted(set(seen) - set(expected_ids))
+    if mode != "voice_pack" and unexpected_new and not isinstance(cfg.get("new_asset_policy"), dict):
+        raise PinError(
+            f"release assets {sorted(seen)} != expected {expected_ids}"
         )
     return {
         "artifact_source": "upstream",
@@ -706,9 +914,12 @@ def _version_key(version: str) -> tuple[int, int, int]:
 
 
 def _validate_existing_transition(
-    existing: dict[str, Any], entry: dict[str, Any]
+    existing: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    cfg: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Fail closed on non-monotonic or mutated same-name data archives."""
+    """Fail closed on removed IDs, non-monotonic or mutated data archives."""
     old_artifacts = {
         str(art["id"]): art
         for art in existing.get("expected_artifacts", [])
@@ -719,11 +930,32 @@ def _validate_existing_transition(
         for art in entry.get("expected_artifacts", [])
         if isinstance(art, dict) and isinstance(art.get("id"), str)
     }
-    if sorted(old_artifacts) != sorted(new_artifacts):
+    removed = sorted(set(old_artifacts) - set(new_artifacts))
+    if removed:
         raise PinError(
-            f"{entry['id']}: asset IDs changed; new or removed assets require manual review"
+            f"{entry['id']}: removed asset IDs {removed} require manual review"
         )
-    for asset_id in sorted(new_artifacts):
+    added = sorted(set(new_artifacts) - set(old_artifacts))
+    if added:
+        policy = (cfg or {}).get("new_asset_policy")
+        if not isinstance(policy, dict):
+            raise PinError(
+                f"{entry['id']}: new asset IDs {added} are not allowlisted"
+            )
+        for asset_id in added:
+            new = new_artifacts[asset_id]
+            new_archive = new.get("archive")
+            new_version = _archive_version(asset_id, new_archive)
+            if re.fullmatch(policy["id_pattern"], asset_id) is None:
+                raise PinError(
+                    f"{entry['id']}: new asset id {asset_id!r} is not allowlisted"
+                )
+            if new_version != policy["asset_version"]:
+                raise PinError(
+                    f"{entry['id']}: new asset {asset_id!r} must start at "
+                    f"{policy['asset_version']} (got {new_version!r})"
+                )
+    for asset_id in sorted(set(old_artifacts) & set(new_artifacts)):
         old = old_artifacts[asset_id]
         new = new_artifacts[asset_id]
         old_archive = old.get("archive")
@@ -780,12 +1012,6 @@ def _detect_release_version(
 
 
 def _protected_entry_fields(entry: dict[str, Any]) -> dict[str, Any]:
-    artifacts = entry.get("expected_artifacts")
-    artifact_ids = sorted(
-        str(item.get("id"))
-        for item in artifacts
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    ) if isinstance(artifacts, list) else []
     return {
         "id": entry.get("id"),
         "kind": entry.get("kind"),
@@ -795,7 +1021,6 @@ def _protected_entry_fields(entry: dict[str, Any]) -> dict[str, Any]:
         "track_latest": entry.get("track_latest"),
         "asset_watch": entry.get("asset_watch"),
         "release_tag_pattern": entry.get("release_tag_pattern"),
-        "artifact_ids": artifact_ids,
     }
 
 
@@ -850,11 +1075,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             allow_release_change=args.allow_release_change,
         )
         if existing is not None:
-            _validate_existing_transition(existing, entry)
+            _validate_existing_transition(existing, entry, cfg=cfg)
         if existing is not None and _protected_entry_fields(existing) != _protected_entry_fields(entry):
             raise PinError(
                 f"{entry['id']}: data update would change protected lock metadata "
-                "(repo/recipe/license/watch flags/asset IDs); manual review is required"
+                "(repo/recipe/license/watch flags); manual review is required"
             )
         entries = [
             e

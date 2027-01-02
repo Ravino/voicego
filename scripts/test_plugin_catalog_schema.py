@@ -1092,7 +1092,7 @@ class CatalogTest(unittest.TestCase):
                 artifact_specs=_data_specs("espeak", seed=100),
             ),
         )
-        self.assertEqual(len(plugins["rhvoice"]["assets"]), 19)
+        self.assertEqual(len(plugins["rhvoice"]["assets"]), 24)
         self.assertEqual(len(plugins["espeak"]["assets"]), 1)
         self.assertEqual(plugins["espeak"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)
         self.assertEqual(plugins["rhvoice"]["versions"]["1.0.0"]["config_schema"]["schema"], 1)

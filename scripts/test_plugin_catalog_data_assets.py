@@ -443,9 +443,9 @@ class RhvoiceMetadataTest(unittest.TestCase):
 
     def test_descriptors_url_base_artifacts_and_licenses(self) -> None:
         templates = metadata.asset_templates("rhvoice")
-        self.assertEqual(len(templates), 19)
+        self.assertEqual(len(templates), 24)
         ids = [asset["id"] for asset in templates]
-        self.assertEqual(len(set(ids)), 19)
+        self.assertEqual(len(set(ids)), 24)
         self.assertEqual(ids[0], "rhvoice-lang-ru")
         self.assertEqual(
             ids[1:], [f"rhvoice-voice-{slug}" for slug, _ in metadata.RHVOICE_RUSSIAN_VOICES]
@@ -464,7 +464,7 @@ class RhvoiceMetadataTest(unittest.TestCase):
             url_base="https://cdn.example.invalid/catalog/",
             artifact_specs=specs,
         )
-        self.assertEqual(len(assets), 19)
+        self.assertEqual(len(assets), 24)
         for asset in assets:
             common.validate_asset_descriptor(asset, "rhvoice asset")
             spec = specs[asset["id"]]
@@ -508,6 +508,16 @@ class RhvoiceMetadataTest(unittest.TestCase):
         self.assertEqual(irina["license"], "CC-BY-NC-ND-4.0")
         self.assertEqual(irina["license_class"], "nonfree")
         self.assertEqual(irina["license_url"], "https://creativecommons.org/licenses/by-nc-nd/4.0/")
+        dasha = next(asset for asset in voices if asset["id"] == "rhvoice-voice-dasha-rus")
+        self.assertEqual(dasha["license"], "CC-BY-SA-4.0")
+        self.assertEqual(dasha["license_class"], "free")
+        self.assertEqual(dasha["license_url"], "https://creativecommons.org/licenses/by-sa/4.0/")
+        lyudmila = next(asset for asset in voices if asset["id"] == "rhvoice-voice-lyudmila-rus")
+        self.assertEqual(lyudmila["license"], "CC-BY-NC-SA-4.0")
+        self.assertEqual(lyudmila["license_class"], "nonfree")
+        seva = next(asset for asset in voices if asset["id"] == "rhvoice-voice-seva")
+        self.assertEqual(seva["license"], "CC-BY-NC-ND-4.0")
+        self.assertEqual(seva["voice"], "Seva")
         for voice in voices:
             self.assertEqual(voice["requires"], ["rhvoice-lang-ru"])
             self.assertEqual(voice["language"], "ru")
@@ -1286,7 +1296,7 @@ class CatalogAndStagingTest(unittest.TestCase):
             plugin = catalog["plugins"]["rhvoice"]
             self.assertNotIn("publisher_key", plugin)
             assets = plugin["assets"]
-            self.assertEqual(len(assets), 19)
+            self.assertEqual(len(assets), 24)
             for asset in assets:
                 spec = expected[asset["id"]]
                 art = asset["artifacts"][0]

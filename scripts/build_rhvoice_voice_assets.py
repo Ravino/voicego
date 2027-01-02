@@ -12,9 +12,9 @@ publish workflow.
 
 Catalog asset names, install paths and licenses stay stable while per-asset
 versions follow the immutable ``Ravino/voicego-engine-rhvoice``
-``voicepacks-vN`` snapshots (currently ``voicepacks-v2``: aleksandr-hq
-``1.1.0``; language pack and the other 17 voices remain ``1.0.0``).  Only
-Python's standard library is used.
+``voicepacks-vN`` snapshots (currently ``voicepacks-v3``: language pack +
+23 Russian voices; ``rhvoice-voice-aleksandr-hq`` is ``1.1.0`` and the
+other 23 assets remain ``1.0.0``).  Only Python's standard library is used.
 """
 from __future__ import annotations
 

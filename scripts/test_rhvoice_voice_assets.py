@@ -26,7 +26,7 @@ import plugin_upstreams as pu  # noqa: E402
 
 REAL_LOCK = REPO_ROOT / "plugins" / "upstreams.lock.json"
 BASE_URL = (
-    "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v2/"
+    "https://github.com/Ravino/voicego-engine-rhvoice/releases/download/voicepacks-v3/"
 )
 
 
@@ -161,10 +161,10 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["engine"], "rhvoice")
         self.assertEqual(manifest["recipe"], "rhvoice-voice-pack-release-v1")
-        self.assertEqual(manifest["source_revision"], "voicepacks-v2")
+        self.assertEqual(manifest["source_revision"], "voicepacks-v3")
         self.assertEqual(
             manifest["source_url"],
-            "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v2",
+            "https://github.com/Ravino/voicego-engine-rhvoice/releases/tag/voicepacks-v3",
         )
         self.assertEqual(manifest["language"], "Russian")
         self.assertEqual(manifest["language_tag"], "ru")
@@ -178,7 +178,7 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(language["asset_version"], "1.0.0")
         self.assertEqual(language["install_path"], "languages/Russian")
         self.assertEqual(language["build_recipe"], "rhvoice-voice-pack-release-v1")
-        self.assertEqual(language["source_revision"], "voicepacks-v2")
+        self.assertEqual(language["source_revision"], "voicepacks-v3")
         self.assertEqual(language["files"], 8)
         self.assertGreater(language["bytes"], 0)
         self.assertTrue(language["recommended"])
@@ -200,6 +200,23 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
             self.assertEqual(
                 asset["recommended"], template["id"] == "rhvoice-voice-irina"
             )
+
+        by_id = {asset["id"]: asset for asset in assets}
+        for slug, profile in (
+            ("dasha-rus", "Dasha-Rus"),
+            ("lyudmila-rus", "Lyudmila-Rus"),
+            ("michal-rus", "Michal-Rus"),
+            ("ryhor-rus", "Ryhor-Rus"),
+            ("seva", "Seva"),
+        ):
+            asset = by_id[f"rhvoice-voice-{slug}"]
+            self.assertEqual(asset["asset_version"], "1.0.0")
+            self.assertEqual(asset["voice"], profile)
+            self.assertEqual(asset["install_path"], f"voices/{slug}")
+            self.assertTrue(asset["archive"].endswith("-1.0.0.tar.gz"))
+        self.assertEqual(by_id["rhvoice-voice-dasha-rus"]["license"], "CC-BY-SA-4.0")
+        self.assertEqual(by_id["rhvoice-voice-lyudmila-rus"]["license"], "CC-BY-NC-SA-4.0")
+        self.assertEqual(by_id["rhvoice-voice-seva"]["license"], "CC-BY-NC-ND-4.0")
 
         cache = self.root / "cache"
         cache.mkdir()
@@ -309,7 +326,7 @@ class RhvoiceVoiceAssetsTest(unittest.TestCase):
         ]
         proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("rhvoice=19", proc.stdout)
+        self.assertIn("rhvoice=24", proc.stdout)
         sidecar = data_root / "rhvoice" / "rhvoice-lang-ru-1.0.0.tar.gz.sha256"
         sidecar.unlink()
         proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
