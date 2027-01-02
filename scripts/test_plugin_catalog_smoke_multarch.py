@@ -441,7 +441,7 @@ class GranitSmokeFixtureTest(unittest.TestCase):
         self.assertIn('log "tremola flow"', script)
         self.assertIn('check_asset_installed tremola tremola-voice-full "$e"', script)
         self.assertIn('tremola_data="$e/data/voicego/engines/tremola/data"', script)
-        self.assertIn('for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv; do', script)
+        self.assertIn('for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv dicts/en_front.bin; do', script)
         self.assertIn("for file in meta.tsv unitdb.dat samples.pcm; do", script)
         workflow = (REPO_ROOT / ".github" / "workflows" / "plugin-catalog-publish.yml").read_text(encoding="utf-8")
         data_workflow = (REPO_ROOT / ".github" / "workflows" / "data-assets.yml").read_text(encoding="utf-8")

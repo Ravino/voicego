@@ -431,7 +431,7 @@ user from the signed plugin catalog (`voicego plugin search`,
 `voicego plugin info <name>`, `voicego plugin install <name>`; the published
 catalog includes Linux `amd64`/`arm64` artifacts for `espeak-ng`,
 `piper-streaming` 1.1.0 (external staticlib wrapper plus four declared runtime
-libraries), Newfon 0.6.0 (external staticlib), Kadet 1.0.0 and Tremola 1.0.1
+libraries), Newfon 0.6.0 (external staticlib), Kadet 1.0.0 and Tremola 1.0.2
 (external staticlib) and the other external engines with `min_voicego: 2.8.1`
 gating;
 the schema-2 catalog needs voicego 2.8+; see
@@ -471,7 +471,7 @@ required):
 | `piper` | eager (managed drop-in; plugin config supports lazy) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/piper.toml` (seeded or generated) | Static external wrapper 1.2.0 plus its declared sherpa-onnx/ONNX Runtime runtime libraries under `lib/`; VITS models from catalog assets or user-supplied | Models are not shipped in the bundle; recommended asset install adds `ru_RU-irina-medium` (asset 1.1.0 from `Ravino/voicego-engine-piper` `voicepacks-v1`), or supply your own under `models_path`; see [Piper (optional)](#piper-optional) |
 | `newfon` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/newfon.toml` (seeded) | Pinned external `Ravino/voicego-engine-newfon` v0.1.0 staticlib linked into the plugin (no host TTS library); speech works without Rulex; optional `newfon-rulex-data` catalog asset or user `data_path` enables Rulex (`use_rulex = true`) | Catalog `newfon` 0.6.0 is a schema-2 bundle (`min_voicego: 2.8.1`); see [Newfon (optional)](#newfon-optional) |
 | `kadet` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/kadet.toml` (seeded) | Pinned external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into the plugin (no host TTS library); recommended `kadet-voice-egor` catalog voice pack under `data_path` | Early streaming enabled by default (22050 Hz, Russian/Ukrainian); see [`cmd/voicego-engine-kadet/README.md`](../cmd/voicego-engine-kadet/README.md) |
-| `tremola` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/tremola.toml` (seeded) | Pinned external `Ravino/voicego-engine-tremola` v0.1.1 staticlib linked into the plugin (no host TTS library); recommended `tremola-voice-full` catalog voice pack under `data_path/full/` | Ten Russian character voices (`diktor` default); early streaming enabled by default (22050 Hz); see [`cmd/voicego-engine-tremola/README.md`](../cmd/voicego-engine-tremola/README.md) |
+| `tremola` | eager (managed drop-in) | `${XDG_CONFIG_HOME:-~/.config}/voicego/engines/tremola.toml` (seeded) | Pinned external `Ravino/voicego-engine-tremola` v0.1.2 staticlib linked into the plugin (no host TTS library); recommended `tremola-voice-full` catalog voice pack under `data_path/full/` | Ten Russian character voices (`diktor` default); early streaming enabled by default (22050 Hz); see [`cmd/voicego-engine-tremola/README.md`](../cmd/voicego-engine-tremola/README.md) |
 
 Install the core engine dependency explicitly if you skipped Recommends:
 

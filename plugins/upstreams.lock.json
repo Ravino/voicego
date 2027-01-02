@@ -993,7 +993,7 @@
       "artifact_source": "upstream",
       "asset_watch": "all",
       "build_recipe_id": "tremola-engine-release-v1",
-      "commit": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
+      "commit": "51978826abc4417e2ac7c5f498e44fb46ae7a18e",
       "engine": {
         "c_abi": {
           "major": 1,
@@ -1006,34 +1006,34 @@
           "amd64",
           "arm64"
         ],
-        "version": "0.1.1"
+        "version": "0.1.2"
       },
       "expected_artifacts": [
         {
           "arch": "amd64",
-          "archive": "tremola-tts-0.1.1-linux-amd64.tar.gz",
+          "archive": "tremola-tts-0.1.2-linux-amd64.tar.gz",
           "id": "tremola-engine-amd64",
-          "sha256": "c8086d0235ed3506b2d0ffcd16d62bf15c6aabef5baccafab77608194e10ed8b",
-          "size": 9843587,
-          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/v0.1.1/tremola-tts-0.1.1-linux-amd64.tar.gz"
+          "sha256": "df33d70a547345fffa12a671041ca72b9f4a13c814f7e365d5350df57d8f6020",
+          "size": 9931655,
+          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/v0.1.2/tremola-tts-0.1.2-linux-amd64.tar.gz"
         },
         {
           "arch": "arm64",
-          "archive": "tremola-tts-0.1.1-linux-arm64.tar.gz",
+          "archive": "tremola-tts-0.1.2-linux-arm64.tar.gz",
           "id": "tremola-engine-arm64",
-          "sha256": "135d2bb63edc8487d14b0aa28135a0e3e7d8afcd9377d23d3923478624d1acd8",
-          "size": 9855859,
-          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/v0.1.1/tremola-tts-0.1.1-linux-arm64.tar.gz"
+          "sha256": "c043d6969f2db4d7bb5d52bfc5fc989d367cbfaab7f5dd1cd8575e9a9f4046de",
+          "size": 9930943,
+          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/v0.1.2/tremola-tts-0.1.2-linux-arm64.tar.gz"
         }
       ],
       "id": "tremola-engine",
       "kind": "engine",
       "license": "MIT OR Apache-2.0 (engine code and synthetic pack; voice packs licensed separately)",
       "notes": "Pinned Tremola TTS staticlib release consumed by cmd/voicego-engine-tremola; artifacts are upstream GitHub release tarballs. The resolver stages only the header, libtremola_tts.a, configs/, docs and licenses; libtremola_tts.so and the CLI executable are never extracted or linked. The full ten-voice pack is delivered separately as a pinned data asset from the tremola-voice-packs lock entry.",
-      "ref": "v0.1.1",
+      "ref": "v0.1.2",
       "release_tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
       "repo": "Ravino/voicego-engine-tremola",
-      "source_url": "https://github.com/Ravino/voicego-engine-tremola/releases/tag/v0.1.1",
+      "source_url": "https://github.com/Ravino/voicego-engine-tremola/releases/tag/v0.1.2",
       "track_latest": true,
       "watched": "releases"
     },
@@ -1043,17 +1043,17 @@
       "build_recipe_id": "tremola-voice-pack-release-v1",
       "expected_artifacts": [
         {
-          "archive": "tremola-voice-full-1.0.1.tar.gz",
+          "archive": "tremola-voice-full-1.0.2.tar.gz",
           "id": "tremola-voice-full",
-          "sha256": "d5889a67931f1e3ff981f35daff7e7592ff68cae1bca659d78e32593207e2c37",
-          "size": 1328951,
-          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/voicepacks-v1/tremola-voice-full-1.0.1.tar.gz"
+          "sha256": "f7ac3411d22748f6a1ac47e3068769dd421327149bbdc2941eedb314a9bd69d3",
+          "size": 1423419,
+          "url": "https://github.com/Ravino/voicego-engine-tremola/releases/download/voicepacks-v1/tremola-voice-full-1.0.2.tar.gz"
         }
       ],
       "id": "tremola-voice-packs",
       "kind": "data",
       "license": "Unknown (Tremola voice pack data; see release notes)",
-      "notes": "Pinned Tremola full ten-voice pack (meta.tsv, pack.json, manifest.json, engine.json, frontend_tables.json, voice.pcm, builtin_banks.bin, dicts/*.tsv) published as the voicepacks-v1 data-only release of the external engine repository; consumed as a schema-2 catalog data asset installed under the tremola engine data_path. The archive is deterministic and contains no vendor identifiers.",
+      "notes": "Pinned Tremola full ten-voice pack (meta.tsv, pack.json, manifest.json, engine.json, frontend_tables.json, voice.pcm, builtin_banks.bin, dicts/*.tsv, dicts/en_front.bin) published as the voicepacks-v1 data-only release of the external engine repository; consumed as a schema-2 catalog data asset installed under the tremola engine data_path. The archive is deterministic and contains no vendor identifiers.",
       "ref": "voicepacks-v1",
       "release_tag_pattern": "^voicepacks-v[0-9]+$",
       "repo": "Ravino/voicego-engine-tremola",

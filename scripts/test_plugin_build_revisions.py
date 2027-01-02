@@ -89,6 +89,7 @@ EXPECTED_PINS = {
     "tremola": {
         "1.0.0": "5bceb30539044cf7b5bfee21b4b1c622ce6e141e",
         "1.0.1": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
+        "1.0.2": "51978826abc4417e2ac7c5f498e44fb46ae7a18e",
     },
 }
 EXPECTED_RESOLVED = {
@@ -104,7 +105,7 @@ EXPECTED_RESOLVED = {
     "zarya": "d3f5d554479ba863c014c435f27e5bdcbc7d9e3f",
     "kadet": "55e7371f14bcf08a9aecda8d30b6ed5b20e76b94",
     "largo": "285745170c286ed3b9139e0d6b5a76e2552a0161",
-    "tremola": "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e",
+    "tremola": "51978826abc4417e2ac7c5f498e44fb46ae7a18e",
 }
 EXTERNAL_PIN_ENGINES = {"espeak", "rhvoice", "piper", "piper-streaming", "granit", "lumen", "vesper", "zarya", "kadet", "largo", "tremola", "newfon"}
 PIN_OLD = EXPECTED_PINS["espeak"]["1.0.1"]
@@ -206,7 +207,7 @@ class PinsFileTest(unittest.TestCase):
         revisions.check_engine_lock(lock, "kadet", pins["kadet"]["1.0.0"])
         revisions.check_engine_lock(lock, "newfon", pins["newfon"]["0.6.0"])
         revisions.check_engine_lock(lock, "largo", pins["largo"]["1.0.0"])
-        revisions.check_engine_lock(lock, "tremola", pins["tremola"]["1.0.1"])
+        revisions.check_engine_lock(lock, "tremola", pins["tremola"]["1.0.2"])
 
     def test_detects_all_five_engines_and_resolves_expected_pins(self) -> None:
         pins = revisions.load_pins(PIN_FILE)
@@ -275,7 +276,7 @@ class PinsFileTest(unittest.TestCase):
             write_engine_source(
                 root,
                 "tremola",
-                'const (\n\tengineName = "tremola"\n\tpluginVersion = "1.0.1"\n)\n',
+                'const (\n\tengineName = "tremola"\n\tpluginVersion = "1.0.2"\n)\n',
             )
             for engine, expected in EXPECTED_RESOLVED.items():
                 version = revisions.detect_plugin_version(engine, root)

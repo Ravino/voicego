@@ -42,7 +42,7 @@ MIT_LICENSE = "LICENSE-MIT.txt"
 APACHE_LICENSE = "LICENSE-APACHE.txt"
 PACKAGE = "./cmd/voicego-engine-tremola"
 PLUGIN_SOURCE_REL = "cmd/voicego-engine-tremola/engine.go"
-PLUGIN_VERSION_FALLBACK = "1.0.1"
+PLUGIN_VERSION_FALLBACK = "1.0.2"
 
 
 class BuildError(Exception):

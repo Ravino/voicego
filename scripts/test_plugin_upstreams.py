@@ -520,12 +520,12 @@ class ValidateTests(unittest.TestCase):
         tremola_engine = by_id["tremola-engine"]
         self.assertEqual(tremola_engine["kind"], "engine")
         self.assertEqual(tremola_engine["repo"], "Ravino/voicego-engine-tremola")
-        self.assertEqual(tremola_engine["ref"], "v0.1.1")
+        self.assertEqual(tremola_engine["ref"], "v0.1.2")
         self.assertEqual(
-            tremola_engine["commit"], "614dc8ce067681a137e0d61a4bfb0fbddc1ef85e"
+            tremola_engine["commit"], "51978826abc4417e2ac7c5f498e44fb46ae7a18e"
         )
         self.assertEqual(tremola_engine["engine"]["name"], "tremola")
-        self.assertEqual(tremola_engine["engine"]["version"], "0.1.1")
+        self.assertEqual(tremola_engine["engine"]["version"], "0.1.2")
         self.assertEqual(tremola_engine["engine"]["c_abi"], {"major": 1, "minor": 0})
         self.assertEqual(
             tremola_engine["engine"]["header_sha256"],
@@ -540,13 +540,13 @@ class ValidateTests(unittest.TestCase):
             [
                 (
                     "amd64",
-                    "c8086d0235ed3506b2d0ffcd16d62bf15c6aabef5baccafab77608194e10ed8b",
-                    9843587,
+                    "df33d70a547345fffa12a671041ca72b9f4a13c814f7e365d5350df57d8f6020",
+                    9931655,
                 ),
                 (
                     "arm64",
-                    "135d2bb63edc8487d14b0aa28135a0e3e7d8afcd9377d23d3923478624d1acd8",
-                    9855859,
+                    "c043d6969f2db4d7bb5d52bfc5fc989d367cbfaab7f5dd1cd8575e9a9f4046de",
+                    9930943,
                 ),
             ],
         )
@@ -565,12 +565,12 @@ class ValidateTests(unittest.TestCase):
         )
         self.assertEqual(
             tremola_voicepacks["expected_artifacts"][0]["sha256"],
-            "d5889a67931f1e3ff981f35daff7e7592ff68cae1bca659d78e32593207e2c37",
+            "f7ac3411d22748f6a1ac47e3068769dd421327149bbdc2941eedb314a9bd69d3",
         )
-        self.assertEqual(tremola_voicepacks["expected_artifacts"][0]["size"], 1328951)
+        self.assertEqual(tremola_voicepacks["expected_artifacts"][0]["size"], 1423419)
         self.assertEqual(
             tremola_voicepacks["expected_artifacts"][0]["archive"],
-            "tremola-voice-full-1.0.1.tar.gz",
+            "tremola-voice-full-1.0.2.tar.gz",
         )
         self.assertEqual(
             by_id["newfon-rulex-data"]["tag_pattern"],

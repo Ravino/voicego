@@ -713,14 +713,15 @@ without it.
 
 - **Binary:** installed per user from the signed plugin catalog
   (`voicego plugin install tremola`; Linux `amd64` and `arm64` artifacts)
-  under `$XDG_DATA_HOME/voicego/plugins/tremola/<version>/`. The 1.0.1
-  bundle links the pinned external `Ravino/voicego-engine-tremola` v0.1.1
+  under `$XDG_DATA_HOME/voicego/plugins/tremola/<version>/`. The 1.0.2
+  bundle links the pinned external `Ravino/voicego-engine-tremola` v0.1.2
   staticlib `libtremola_tts.a` (C ABI v1) and no host TTS library; early
   streaming is enabled by default (`early_stream = true`, `chunk_samples =
   1024`, 22050 Hz mono S16LE).
 - **Data:** the recommended `tremola-voice-full` catalog data asset
-  (14-file full pack: `meta.tsv`, `pack.json`, `manifest.json`, `engine.json`,
-  `frontend_tables.json`, `voice.pcm`, `builtin_banks.bin`, seven `dicts/*.tsv`)
+  (15-file full pack: `meta.tsv`, `pack.json`, `manifest.json`, `engine.json`,
+  `frontend_tables.json`, `voice.pcm`, `builtin_banks.bin`, seven `dicts/*.tsv`
+  and `dicts/en_front.bin`)
   installs under `$XDG_DATA_HOME/voicego/engines/tremola/data/full/` and seeds
   `data_path`.
 - **Voices:** ten Russian character voices (`diktor` default, `petrovich`,

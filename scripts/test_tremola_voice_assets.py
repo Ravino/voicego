@@ -41,7 +41,7 @@ def _pack_files() -> dict[str, bytes]:
             "sample_rate\t22050",
             "channels\t1",
             "sample_format\ts16le",
-            "version\t1.0.1",
+            "version\t1.0.2",
             f"voices\t{voices}",
         ]
     ) + "\n"
@@ -96,7 +96,10 @@ def _pack_files() -> dict[str, bytes]:
         "voice.pcm": pcm,
     }
     for rel in packer.DICTIONARY_FILES.values():
-        files[rel] = b"word\t1\n"
+        if rel == "dicts/en_front.bin":
+            files[rel] = b"TREMENF1" + b"\x00" * 16
+        else:
+            files[rel] = b"word\t1\n"
     return files
 
 
@@ -110,7 +113,7 @@ def _write_pack(root: Path, **overrides: bytes) -> None:
 
 
 def _lock_for(release_dir: Path, *, mutate_sha: bool = False) -> dict:
-    archive = "tremola-voice-full-1.0.1.tar.gz"
+    archive = "tremola-voice-full-1.0.2.tar.gz"
     data = (release_dir / archive).read_bytes()
     sha = "0" * 64 if mutate_sha else packer._sha256_bytes(data)
     return {
@@ -160,7 +163,7 @@ class TremolaVoicePinTest(unittest.TestCase):
         packer.pack_release(
             pack_dir=src,
             out=release,
-            version="1.0.1",
+            version="1.0.2",
             tag="voicepacks-v1",
         )
         return release
@@ -178,12 +181,12 @@ class TremolaVoicePinTest(unittest.TestCase):
         release = self._release()
         entry = pinner.build_entry("tremola", release, None, None)
         self.assertEqual(entry["ref"], "voicepacks-v1")
-        self.assertEqual(entry["expected_artifacts"][0]["archive"], "tremola-voice-full-1.0.1.tar.gz")
+        self.assertEqual(entry["expected_artifacts"][0]["archive"], "tremola-voice-full-1.0.2.tar.gz")
 
         self._stale_shared_index(release)
         entry = pinner.build_entry("tremola", release, None, None)
         art = entry["expected_artifacts"][0]
-        archive = "tremola-voice-full-1.0.1.tar.gz"
+        archive = "tremola-voice-full-1.0.2.tar.gz"
         data = (release / archive).read_bytes()
         self.assertEqual(art["id"], "tremola-voice-full")
         self.assertEqual(art["archive"], archive)
@@ -201,20 +204,20 @@ class TremolaVoicePinTest(unittest.TestCase):
         release = self._release()
         combined = json.loads((release / "voicepacks-manifest.json").read_text(encoding="utf-8"))
         self._stale_shared_index(release)
-        (release / "voicepacks-manifest-1.0.1.json").write_text(
+        (release / "voicepacks-manifest-1.0.2.json").write_text(
             json.dumps(combined, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        (release / "tremola-voice-full-1.0.1.manifest.json").unlink()
+        (release / "tremola-voice-full-1.0.2.manifest.json").unlink()
         entry = pinner.build_entry("tremola", release, None, None)
-        self.assertEqual(entry["expected_artifacts"][0]["archive"], "tremola-voice-full-1.0.1.tar.gz")
+        self.assertEqual(entry["expected_artifacts"][0]["archive"], "tremola-voice-full-1.0.2.tar.gz")
 
     def test_pin_rejects_stale_index_without_versioned_assets(self) -> None:
         release = self._release()
         self._stale_shared_index(release)
-        (release / "tremola-voice-full-1.0.1.manifest.json").unlink()
+        (release / "tremola-voice-full-1.0.2.manifest.json").unlink()
         with self.assertRaises(pinner.PinError) as ctx:
             pinner.build_entry("tremola", release, None, None)
-        self.assertIn("1.0.1", str(ctx.exception))
+        self.assertIn("1.0.2", str(ctx.exception))
 
 
 class TremolaVoiceAssetsTest(unittest.TestCase):
@@ -232,14 +235,14 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         packer.pack_release(
             pack_dir=src,
             out=release,
-            version="1.0.1",
+            version="1.0.2",
             tag="voicepacks-v1",
         )
         names = sorted(p.name for p in release.iterdir())
         for name in (
-            "tremola-voice-full-1.0.1.tar.gz",
-            "tremola-voice-full-1.0.1.tar.gz.sha256",
-            "tremola-voice-full-1.0.1.manifest.json",
+            "tremola-voice-full-1.0.2.tar.gz",
+            "tremola-voice-full-1.0.2.tar.gz.sha256",
+            "tremola-voice-full-1.0.2.manifest.json",
             "voicepacks-manifest.json",
             "SHA256SUMS",
         ):
@@ -249,11 +252,11 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         packer.pack_release(
             pack_dir=src,
             out=again,
-            version="1.0.1",
+            version="1.0.2",
             tag="voicepacks-v1",
         )
         for name in (
-            "tremola-voice-full-1.0.1.tar.gz",
+            "tremola-voice-full-1.0.2.tar.gz",
             "voicepacks-manifest.json",
             "SHA256SUMS",
         ):
@@ -268,6 +271,14 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         self.assertEqual(
             release_manifest["assets"][0]["voices"], list(packer.EXPECTED_VOICES)
         )
+        self.assertEqual(release_manifest["asset_version"], "1.0.2")
+        per_pack = json.loads(
+            (release / "tremola-voice-full-1.0.2.manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(per_pack["asset_version"], "1.0.2")
+        self.assertEqual(len(per_pack["files"]), 15)
+        self.assertIn("dicts/en_front.bin", [f["path"] for f in per_pack["files"]])
+        self.assertTrue(per_pack["pack"]["has_en_front"])
 
         lock_doc = _lock_for(release)
         lock_path = self.root / "upstreams.lock.json"
@@ -284,8 +295,8 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         )
         catalog_names = sorted(p.name for p in out.iterdir())
         for name in (
-            "tremola-voice-full-1.0.1.tar.gz",
-            "tremola-voice-full-1.0.1.tar.gz.sha256",
+            "tremola-voice-full-1.0.2.tar.gz",
+            "tremola-voice-full-1.0.2.tar.gz.sha256",
             "tremola-voice-data-manifest.json",
         ):
             self.assertIn(name, catalog_names)
@@ -298,13 +309,13 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         asset = manifest["assets"][0]
         self.assertEqual(asset["install_path"], "full")
         self.assertEqual(asset["voice"], "full")
-        self.assertEqual(asset["files"], 14)
+        self.assertEqual(asset["files"], 15)
         self.assertEqual(asset["kind"], "voice")
         self.assertEqual(asset["license_class"], "unknown")
 
         cache = self.root / "cache"
         cache.mkdir(mode=0o755)
-        data = (release / "tremola-voice-full-1.0.1.tar.gz").read_bytes()
+        data = (release / "tremola-voice-full-1.0.2.tar.gz").read_bytes()
         (cache / packer._sha256_bytes(data)).write_bytes(data)
         out_cache = self.root / "catalog-cache"
         packer.build_catalog(
@@ -361,6 +372,9 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
             "pcm_header_mismatch": dict(
                 **{"voice.pcm": bytes(header_mismatch)}
             ),
+            "bad_en_front_magic": dict(
+                **{"dicts/en_front.bin": b"BADMAGIC" + b"\x00" * 16}
+            ),
             "wrong_sample_rate": dict(
                 **{"meta.tsv": base["meta.tsv"].replace(b"22050", b"16000", 1)}
             ),
@@ -374,7 +388,7 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
                     packer.pack_release(
                         pack_dir=src,
                         out=root / "out",
-                        version="1.0.1",
+                        version="1.0.2",
                         tag="voicepacks-v1",
                     )
 
@@ -385,7 +399,7 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
         packer.pack_release(
             pack_dir=src,
             out=release,
-            version="1.0.1",
+            version="1.0.2",
             tag="voicepacks-v1",
         )
         lock_path = self.root / "tampered.lock.json"
@@ -408,7 +422,7 @@ class TremolaVoiceAssetsTest(unittest.TestCase):
             packer.pack_release(
                 pack_dir=bad_src,
                 out=self.root / "out-extra",
-                version="1.0.1",
+                version="1.0.2",
                 tag="voicepacks-v1",
             )
 

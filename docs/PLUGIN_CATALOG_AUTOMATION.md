@@ -249,7 +249,7 @@ checkout in the main repository:
   (`Ravino/voicego-engine-zarya` `v0.2.0`), `largo-engine`
   (`Ravino/voicego-engine-largo` `v0.2.0`), `kadet-engine`
   (`Ravino/voicego-engine-kadet` `v0.1.0`), `tremola-engine`
-  (`Ravino/voicego-engine-tremola` `v0.1.1`) and `newfon-engine`
+  (`Ravino/voicego-engine-tremola` `v0.1.2`) and `newfon-engine`
   (`Ravino/voicego-engine-newfon` `v0.1.0`) use the same contract. Their data
   lock entries `lumen-voice-packs`, `vesper-voice-packs`,
   `zarya-voice-packs`, `largo-voice-packs`, `kadet-voice-packs` and
@@ -714,7 +714,7 @@ The legacy full-run description below remains the reference checklist for
    workdir mount). It builds the native libraries and cgo engine plugins,
    emits schema-2 bundles (classic espeak 1.1.0, RHVoice 1.1.0, piper 1.2.0
    external staticlibs, espeak-ng 1.0.0, newfon 0.6.0 external staticlib,
-   kadet 1.0.0 external staticlib, tremola 1.0.1 external staticlib) and the
+   kadet 1.0.0 external staticlib, tremola 1.0.2 external staticlib) and the
    schema-2 `granit`
    1.0.0 pilot bundle (pinned
    `libgranit_tts.a`, static `-static-libgcc`),

@@ -13,7 +13,7 @@
 # Configure environment secret VOICEGO_PLUGIN_SIGNING_KEY_PEM and variables
 # VOICEGO_PLUGIN_TRUST_KEY_ID / VOICEGO_PLUGIN_TRUST_KEY_B64 before dispatch.
 # Human ordering for a release: publish the voicego 2.8.1+ core release first
-# (the refreshed catalog gates newfon 0.6.0, kadet 1.0.0, tremola 1.0.1 and
+# (the refreshed catalog gates newfon 0.6.0, kadet 1.0.0, tremola 1.0.2 and
 # espeak-ng 1.0.0 on min_voicego 2.8.1; 2.8.0 hosts keep the previously
 # published catalog), then dispatch this workflow, wait for green sign-publish
 # and verify the served v2 catalog.

@@ -166,7 +166,8 @@ def _metadata_engine_config(engine: str) -> dict[str, Any]:
             "notes": (
                 "Pinned Tremola full ten-voice pack (meta.tsv, pack.json, "
                 "manifest.json, engine.json, frontend_tables.json, voice.pcm, "
-                "builtin_banks.bin, dicts/*.tsv) published as the voicepacks-v1 "
+                "builtin_banks.bin, dicts/*.tsv, dicts/en_front.bin) published as "
+                "the voicepacks-v1 "
                 "data-only release of the external engine repository; consumed "
                 "as a schema-2 catalog data asset installed under the tremola "
                 "engine data_path. The archive is deterministic and contains no "

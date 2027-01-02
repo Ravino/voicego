@@ -22,9 +22,9 @@ Two subcommands are supported:
     by the catalog publish workflow.
 
 The voice pack is a data-only catalog asset installed under the engine's
-``data_path`` as ``full/`` (14 files, 10 voices, 642 units). It is never
-bundled into the plugin archive and never committed to git. Only Python's
-standard library is used.
+``data_path`` as ``full/`` (15 files including ``dicts/en_front.bin``, 10
+voices, 642 units). It is never bundled into the plugin archive and never
+committed to git. Only Python's standard library is used.
 """
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ import resolve_plugin_inputs as resolver  # noqa: E402
 
 PACK_FILES = (
     "builtin_banks.bin",
+    "dicts/en_front.bin",
     "dicts/owndict_stress.tsv",
     "dicts/owndict_yo.tsv",
     "dicts/ru_rules_blocks.tsv",
@@ -96,7 +97,9 @@ DICTIONARY_FILES = {
     "rules_blocks": "dicts/ru_rules_blocks.tsv",
     "owndict": "dicts/owndict_yo.tsv",
     "owndict_stress": "dicts/owndict_stress.tsv",
+    "en_front": "dicts/en_front.bin",
 }
+EN_FRONT_MAGIC = b"TREMENF1"
 CATALOG_MANIFEST_NAME = "tremola-voice-data-manifest.json"
 RELEASE_MANIFEST_NAME = "voicepacks-manifest.json"
 REQUIRED_META_KEYS = (
@@ -292,6 +295,16 @@ def _validate_pack_payload(pack_dir: Path, pack: str, meta: dict[str, Any], labe
     for key, rel in DICTIONARY_FILES.items():
         if not isinstance(rel, str) or not (pack_dir / rel).is_file():
             fail(f"{label}: missing dictionary file {rel!r} ({key})")
+    en_front_path = pack_dir / DICTIONARY_FILES["en_front"]
+    try:
+        with en_front_path.open("rb") as fh:
+            en_front_head = fh.read(len(EN_FRONT_MAGIC))
+    except OSError as exc:
+        fail(f"{label}: cannot read {DICTIONARY_FILES['en_front']}: {exc}")
+    if en_front_head != EN_FRONT_MAGIC:
+        fail(f"{label}: {DICTIONARY_FILES['en_front']} has invalid header magic")
+    if en_front_path.stat().st_size <= len(EN_FRONT_MAGIC):
+        fail(f"{label}: {DICTIONARY_FILES['en_front']} has invalid size")
     for field, expected in (
         ("meta_file", "meta.tsv"),
         ("manifest_file", "manifest.json"),
@@ -378,6 +391,7 @@ def _validate_pack_payload(pack_dir: Path, pack: str, meta: dict[str, Any], labe
             "dictionaries": dict(DICTIONARY_FILES),
             "has_frontend_tables": True,
             "has_builtin_banks": True,
+            "has_en_front": True,
         }
     )
     return result
@@ -792,7 +806,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     rel = sub.add_parser("pack-release", help="build deterministic voice-pack release assets")
-    rel.add_argument("--pack-dir", required=True, type=Path, help="directory with the 14 Tremola pack files")
+    rel.add_argument("--pack-dir", required=True, type=Path, help="directory with the 15 Tremola pack files")
     rel.add_argument("--pack", default="full", help="voice pack id (default: full)")
     rel.add_argument("--out", required=True, type=Path)
     rel.add_argument("--version", default=metadata.TREMOLA_VOICE_ASSET_VERSION)

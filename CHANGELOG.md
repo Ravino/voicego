@@ -1,5 +1,15 @@
 # voicego — Changelog
 
+## Unreleased
+
+- **Tremola engine v0.1.2 and voice pack 1.0.2.** Bumped the `tremola`
+  engine plugin to 1.0.2 linking `Ravino/voicego-engine-tremola` v0.1.2
+  (commit `5197882`, C ABI v1 unchanged), refreshed the pinned engine lock
+  and build revision, and updated the recommended `tremola-voice-full`
+  catalog data asset to 1.0.2 (15-file layout adding `dicts/en_front.bin`,
+  the 246,229-byte English exception dictionary/ruleset table; 22050 Hz
+  PCM unchanged). `voicegod` still links no TTS library.
+
 ## v2.8.9 — 2027-01-02
 
 - **External standard engines and voice-pack data (ADR-0024).** Classic

@@ -22,7 +22,7 @@ const (
 	engineName = "tremola"
 
 	// pluginVersion is the semver of this plugin BINARY.
-	pluginVersion = "1.0.1"
+	pluginVersion = "1.0.2"
 
 	pcmFormat = enginev1.PCMFormat_PCM_S16LE
 

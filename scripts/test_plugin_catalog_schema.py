@@ -1418,7 +1418,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual([t["install_path"] for t in templates], ["full"])
         self.assertEqual([t["voice"] for t in templates], ["full"])
         for template in templates:
-            self.assertEqual(template["asset_version"], "1.0.1")
+            self.assertEqual(template["asset_version"], "1.0.2")
             self.assertEqual(template["language"], "ru")
             self.assertEqual(template["license_class"], "unknown")
             self.assertEqual(template["build_recipe"], "tremola-voice-pack-release-v1")
@@ -1433,7 +1433,7 @@ class CatalogTest(unittest.TestCase):
             "configs/tremola-plugin.json": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
             "docs/ABI.md": {"sha256": "0" * 64, "size": 1, "mode": "0644"},
         }
-        manifest = metadata.manifest_metadata("tremola", "1.0.1", "testrev", files)
+        manifest = metadata.manifest_metadata("tremola", "1.0.2", "testrev", files)
         self.assertEqual(manifest["schema_version"], 2)
         self.assertEqual(manifest["compatibility"]["min_voicego"], "2.8.1")
         keys = [field["key"] for field in manifest["runtime_config"]["fields"]]
@@ -1479,6 +1479,7 @@ class CatalogTest(unittest.TestCase):
                 "voice.pcm",
                 "builtin_banks.bin",
                 "dicts/*.tsv",
+                "dicts/en_front.bin",
             ],
         )
         self.assertEqual(kind["layout"]["forbidden"], ["*.tar*", "*.so*", "lib/"])

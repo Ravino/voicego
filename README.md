@@ -510,7 +510,7 @@ an external engine linking `Ravino/voicego-engine-kadet` v0.1.0
 `libkadet_tts.a`, exposes Russian/Ukrainian with `egor`, enables early
 streaming by default, and installs the recommended `kadet-voice-egor` catalog
 asset under `data_path`. Tremola (`voicego-engine-tremola`, plugin version
-1.0.1) links `Ravino/voicego-engine-tremola` v0.1.1 `libtremola_tts.a` (C ABI
+1.0.2) links `Ravino/voicego-engine-tremola` v0.1.2 `libtremola_tts.a` (C ABI
 v1, no host TTS library), exposes ten Russian character voices (`diktor`
 default plus `petrovich`, `faraon`, `gremlin`, `kingkong`, `mysh`, `elfy`,
 `titan`, `pyero`, `kapitan`) with full rate/pitch/volume/timbre/rate-factor
@@ -549,7 +549,7 @@ Newfon no longer has a local source installer: it is built via
 `build_native.sh`/`build_bundle.py` like the other external engines. The
 catalog assembles schema-2 bundles for piper, RHVoice, classic espeak,
 `espeak-ng`, `newfon` 0.6.0, `granit`, `lumen`, `vesper`, `zarya`, `kadet`
-1.0.0, `largo` and `tremola` 1.0.1; piper model assets 1.1.0 stay hosted on the
+1.0.0, `largo` and `tremola` 1.0.2; piper model assets 1.1.0 stay hosted on the
 engine repository `voicepacks-v1` release. The distributed piper template leaves `default_voice`
 and `default_language` commented out so catalog asset installs can seed them
 once for the installed model. See [`docs/INSTALL.md`](docs/INSTALL.md) §5 and
@@ -618,7 +618,7 @@ variant, or unpack a packed binary with `upx -d`.
   - kadet: external `Ravino/voicego-engine-kadet` v0.1.0 staticlib linked into
     the plugin (C ABI v1); the recommended `kadet-voice-egor` voice pack is a
     catalog asset; built with `make kadet-bundle` (or `make kadet-bundle-arm64`)
-  - tremola: external `Ravino/voicego-engine-tremola` v0.1.1 staticlib linked
+  - tremola: external `Ravino/voicego-engine-tremola` v0.1.2 staticlib linked
     into the plugin (C ABI v1); the recommended `tremola-voice-full` ten-voice
     pack is a catalog asset; built with `make tremola-bundle` (or
     `make tremola-bundle-arm64`)
@@ -923,7 +923,7 @@ recommended Sonya voice pack (`zarya-voice-sonya`) into
 recommended `kadet-voice-egor` pack into
 `$XDG_DATA_HOME/voicego/engines/kadet/data`, Largo 1.0.0 installs two
 recommended LGP1 voice packs (`lina`, `dan`, 44000 Hz) into
-`$XDG_DATA_HOME/voicego/engines/largo/data`, and Tremola 1.0.1 installs the
+`$XDG_DATA_HOME/voicego/engines/largo/data`, and Tremola 1.0.2 installs the
 recommended `tremola-voice-full` ten-voice pack into
 `$XDG_DATA_HOME/voicego/engines/tremola/data/full`, all via the `data_path` seed.
 `plugin search`/`list`/`info` share

@@ -714,11 +714,11 @@ tremola_data="$e/data/voicego/engines/tremola/data"
 grep -qF "data_path = \"$tremola_data\"" "$e/config/voicego/engines/tremola.toml" || \
   fail "tremola data_path was not seeded to $tremola_data"
 check_asset_installed tremola tremola-voice-full "$e"
-for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv; do
+for file in manifest.json pack.json meta.tsv voice.pcm dicts/ru_stress_dict.tsv dicts/en_front.bin; do
   [ -f "$tremola_data/full/$file" ] || fail "tremola asset full $file missing at $tremola_data/full"
 done
 [ -f "$e/config/voicego/engines.d/tremola.toml" ] || fail "tremola drop-in missing"
-"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/tremola/1.0.1" --engine tremola --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
+"$scripts/smoke_plugin_bundle.sh" --dir "$e/data/voicego/plugins/tremola/1.0.2" --engine tremola --arch "$arch" --elfcheck "$bin/smoke-elfcheck"
 start_daemon "$e"
 wait_runtime "$e" tremola 0 0
 "$bin/ssip-probe" -sock "$e/runtime/voicego/voicego.sock" -engine tremola -language ru \
